@@ -1050,6 +1050,16 @@ def _window_mentions_other_drug(prefix: str, alias_lower: str) -> bool:
         normalize_brand_drug_names(str(prefix or "")),
     )
     for index, segment in enumerate(segments):
+        # 剂量/频次片段（每天一片/3mg bid）不是药名（第一百二十九轮 [11]）
+        segment = re.sub(
+            r"(?:每天|每日|每晚|每早|每周|一天|一日)\s*"
+            r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)"
+            r"|[0-9一二两三四五六七八九十半几]+\s*"
+            r"(?:mg|毫克|克|g|片|粒|丸|袋|包|支|瓶|滴|毫升|ml|单位|iu|"
+            r"颗|枚|贴|吸)",
+            "",
+            segment,
+        )
         lowered = segment.lower()
         if not lowered.strip():
             continue
@@ -1139,6 +1149,20 @@ def _third_person_stop_subject(text: str) -> bool:
     ) is not None
 
 
+#: 停药动词前的剂量/频次片段（1颗/每天一片/3mg bid）：不是药名宾语
+_DOSE_FREQ_OBJECT_RE = re.compile(
+    r"^(?:"
+    r"[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?\s*"
+    r"(?:mg|毫克|克|g|片|粒|丸|袋|包|支|瓶|滴|毫升|ml|单位|iu|"
+    r"颗|枚|贴|吸)"
+    r"|(?:每天|每日|每晚|每早|每周|一天|一日)\s*"
+    r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)"
+    r"|qd|bid|tid|qn"
+    r")$",
+    re.IGNORECASE,
+)
+
+
 def _long_stop_applies_to_alias(window: str, alias_lower: str) -> bool:
     """长窗口里的远期停药是否指向当前药（而不是另一种药）。
 
@@ -1187,6 +1211,9 @@ def _long_stop_applies_to_alias(window: str, alias_lower: str) -> bool:
         before = re.sub(
             r"[（(【「『][^）)】」』]{0,20}[）)】」』]\s*$", "", before
         )
+        before = re.sub(
+            r"[（(【「『][^）)】」』（(]*$", "", before
+        )
         before = before.rstrip("，,、;； \t")
         token_match = re.search(r"([一-龥A-Za-z0-9]{2,10})\s*$", before)
         raw_token = token_match.group(1).strip() if token_match else ""
@@ -1196,6 +1223,15 @@ def _long_stop_applies_to_alias(window: str, alias_lower: str) -> bool:
             # 「已经停药半年」「没吃完，已经停药」：没有点名其他药。
             # 但「华法林没吃完，二甲双胍吃了两年，停了一年多了」的
             # 停药属于中间那条药名分句，不能归因到当前药（第八十二轮）
+            if _window_mentions_other_drug(
+                window[: match.start()], alias_lower
+            ):
+                continue
+            return True
+        if raw_token and _DOSE_FREQ_OBJECT_RE.match(raw_token):
+            # 「华法林 每天一片（已停用两年）」：频次/剂量不是药名宾语；
+            # 但窗口里点名了其它药时停药属于那条分句
+            # （第一百二十九轮 [11]）
             if _window_mentions_other_drug(
                 window[: match.start()], alias_lower
             ):
@@ -1449,10 +1485,14 @@ _RECENT_NO_EAT_CONTEXT = re.compile(
     r"[0-9一二两三四五六七八九十]+\s*天)"
     r"[^，。；,.!?！？\n]{0,6}?(?:开始|就|才|已经?)?\s*"
     r"(?:不吃|不吃了|不再吃|不再服用)"
-    # 后置时长：华法林不吃了两天了（第一百二十八轮 [2]）
+    # 后置时长：华法林不吃了两天了（第一百二十八轮 [2]）；
+    # 天/日只认 ≤14 天、周只认 ≤2 周，更久按远期停药
+    # （第一百二十九轮 [13]）
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
-    r"(?:[0-9一二两三四五六七八九十半几]+|好几|几)\s*"
-    r"(?:天|日|周|星期)(?:了)?"
+    r"(?:1[0-4]|[1-9]|[一二两三四五六七八九十]|十[一二三四]?|"
+    r"半|几|好几)\s*(?:天|日)(?:了)?"
+    r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
+    r"(?:[12]|[一两二])\s*(?:个)?\s*(?:周|星期)(?!半)(?:了)?"
 )
 #: 近期停药的任意语序（药名前/后的文本拼接后判断）：
 #: 「停了华法林三天了」「华法林昨天停了」「刚把华法林停了」
@@ -1519,7 +1559,8 @@ _RECENT_STOP_CONTEXT_EN = re.compile(
     r"few|several|many|a\s+few)\s+days?\s+ago"
     r"|(?:1|2|a|an|one|two)\s*weeks?\s+ago)"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
-    r"(?:yesterday|today|last night|last week|this morning|tonight|"
+    r"(?:yesterday|today|last night|last week|this week|"
+    r"this morning|tonight|"
     r"the day before yesterday|a couple of days ago)"
     # stopped X for N days/1-2 weeks、on (last) Monday、N days back
     # 与中文「停了 N 天」同口径（第一百二十七轮 [3]）
@@ -1529,8 +1570,8 @@ _RECENT_STOP_CONTEXT_EN = re.compile(
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"for\s+(?:1|2|a|an|one|two)\s*weeks?"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
-    r"on\s+(?:last\s+)?(?:monday|tuesday|wednesday|thursday|friday|"
-    r"saturday|sunday)"
+    r"(?:on\s+)?(?:last\s+|this\s+)?(?:monday|tuesday|wednesday|"
+    r"thursday|friday|saturday|sunday)\b"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"(?:[1-9]|1[0-4]|a|one|two|three|four|five|six|seven|eight|nine|"
     r"ten|eleven|twelve|thirteen|fourteen)\s+days?\s+back",

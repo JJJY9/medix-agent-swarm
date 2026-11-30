@@ -480,5 +480,5 @@ def test_web_empty_session_keeps_profile_for_restored_inflight():
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     assert "restoredInflightDraft = Boolean(" in source
     # 第一百二十八轮 [5]：保留草稿时改用 else-if 分支并保留补充信息
-    assert "else if (!restoredInflightDraft)" in source
+    assert "else if (!restoredInflightDraft" in source
     assert "刚恢复出在途主诉：保留同一患者的补充信息、档案与下拉" in source

@@ -20930,9 +20930,11 @@ async function restoreCurrentSession(
           // 用户在等待期间正在填写补充信息或刚换档：保留草稿与
           // 档案选择，不覆盖表单，下一轮提问新建会话
           setPendingSessionReset(true);
-        } else if (!restoredInflightDraft) {
+        } else if (!restoredInflightDraft && !sendInFlight) {
           // 深链指向空会话：清掉本标签页上一患者的草稿/档案，避免把
-          // 旧上下文带进这个会话，然后允许正常发送
+          // 旧上下文带进这个会话，然后允许正常发送。提交瞬间的
+          // 补恢复不能清空用户可见的补充信息与档案；消费深链后
+          // 提交仍按当前上下文进行（第一百二十九轮 [9]）
           applyPatientContext({});
           setActiveProfile(data.profile || '');
         } else {
@@ -22381,6 +22383,10 @@ const SINGLE_MODE_KEY = 'medix.singleMode';
 const PROFILES_STORAGE_KEY = 'medix.profiles';
 const PROFILE_STORAGE_KEY = 'medix.activeProfile';
 let profilesCache = Object.create(null);
+// 重命名后待刷新的新档案名：refreshProfileOptions 无参调用时优先
+// 使用它，避免把刚改名的档案当成已删除而清空补充信息
+// （第一百二十九轮 [12]）
+let pendingRenamedProfile = '';
 let activeProfileName = '';
 
 function readPatientContext() {
@@ -22732,9 +22738,15 @@ async function refreshHistoryProfileOptions() {
 
 function refreshProfileOptions(selected = undefined) {
   const profiles = readProfiles();
-  const current = selected === undefined
+  let desired = selected;
+  if (desired === undefined && pendingRenamedProfile) {
+    const renamed = pendingRenamedProfile;
+    pendingRenamedProfile = '';
+    if (profiles[renamed]) desired = renamed;
+  }
+  const current = desired === undefined
     ? (els.profileSelect.value || activeProfileName || readStoredProfile())
-    : selected;
+    : desired;
 
   els.profileSelect.replaceChildren();
   const placeholder = document.createElement('option');
@@ -22749,7 +22761,7 @@ function refreshProfileOptions(selected = undefined) {
     els.profileSelect.appendChild(option);
   }
 
-  if (selected === undefined && current && !profiles[current]) {
+  if (desired === undefined && current && !profiles[current]) {
     // 存储/选中的档案已不存在（在其它标签页或设备被删除）：清掉
     // 表单与补充信息，避免旧患者数据以「未指定档案」写进新会话
     // （第一百二十八轮 [12]）
@@ -22849,6 +22861,9 @@ async function renamePatientProfile() {
     // 会因档案名不符把整段主诉静默丢弃
     updateInflightQuestionProfile(name, data.name);
     updateDraftProfile(name, data.name);
+    // 通知档案刷新使用新名字，避免「旧名字已不存在」清空表单
+    // （第一百二十九轮 [12]）
+    pendingRenamedProfile = data.name;
     await initProfiles();
     if (profileSelectionSeq !== opSeq) {
       // 请求期间用户已切换档案：不能用旧操作的完成回调覆盖

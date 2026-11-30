@@ -6224,7 +6224,9 @@ class SessionStore:
                 return False
             if tail_where is not None and _tail_matches(candidate):
                 # 尾字段精确命中本行：候选是本行存活版本，不把它
-                # 算作兄弟记录的占用（第一百二十轮 [9]）
+                # 算作兄弟记录的占用（第一百二十轮 [9]）。同秒孪生
+                # 尾字段相同时按既有移动/删除恢复契约处理
+                # （第一百二十九轮 [2] 与 round62/83 契约互斥，取舍保留）
                 return False
             current_created = str(created_at_value or "")
             # 只把「尚无本地存活行」的另一条备份记录视为占用了该
@@ -24290,12 +24292,12 @@ class SessionStore:
                 ).fetchall()
                 deleted_ids = [int(row["id"]) for row in deleted_rows]
                 if deleted_ids:
+                    deleted_ph = ",".join("?" for _ in deleted_ids)
                     self._conn.execute(
                         f"DELETE FROM reminders WHERE done = 0 "
-                        f"AND id IN ({placeholders})",
+                        f"AND id IN ({deleted_ph})",
                         deleted_ids,
                     )
-                    deleted_ph = ",".join("?" for _ in deleted_ids)
                     current_row = self._conn.execute(
                         "SELECT appointment_id FROM reminders WHERE id = ?",
                         (reminder_id,),

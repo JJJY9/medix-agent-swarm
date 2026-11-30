@@ -1714,18 +1714,18 @@ _URGENT_HELP_RE = re.compile(
     # 一般肯定式：疑问标记可以在同分句稍后出现（检查一下吗/
     # 去医院么），但计划陈述「明天要去医院体检」不算求助
     # （第一百一十一轮 [14]、第一百一十二轮 [3]）
-    r"(?:需要|要去|要|应该)"
+    r"(?:需要|要去|要|应该|该)"
     r"\s*(?:马上|立刻|立即|赶紧|尽快|现在就|现在|就)?\s*"
     r"(?:去|到)?\s*(?:医院|急诊)(?:看看|检查|就诊|瞧一瞧)?"
     r"(?=[^，。；,.!?！？\n]{0,12}(?:吗(?!丁啉|啡)|嘛|呢)"
     r"|[^，。；,.!?！？\n]{0,12}(?<![什怎那这多要甚])么\s*$)|"
     # 常见求助载体：看医生/看大夫/送医院/叫救护车/打120
     # （第一百一十五轮 [1]）
-    r"(?:需要|要|应该|得)\s*(?:去|到|送|上|叫|打)?\s*"
+    r"(?:需要|要|应该|得|该)\s*(?:去|到|送|上|叫|打)?\s*"
     r"(?:看(?:一下)?医生|看大夫|医生|救护车|急救|120)"
     # 「得去医院吗/要去急诊吗」必须是疑问形态；「明天要去医院
     # 体检/拿药」是计划陈述，不算求助（第一百二十七轮 [2] 修订）
-    r"|(?:需要|要|应该|得)\s*(?:马上|立刻|立即|赶紧|尽快|现在就)?\s*"
+    r"|(?:需要|要|应该|得|该)\s*(?:马上|立刻|立即|赶紧|尽快|现在就)?\s*"
     r"(?:去|到)?\s*(?:医院|急诊)\s*"
     r"(?:看看|检查(?:一下)?|就诊|瞧一瞧|一趟)?\s*(?:吗|嘛|呢|么)"
     # 进行/完成态求助：正在去医院的路上、已经叫救护车了、打了120
@@ -2063,6 +2063,15 @@ def _clean_complaint_clause(
                     or _colloquial_bleeding_positive(stripped)
                 )
             )
+            # 孕产相关主诉无论是否有前文语境都按真实主诉保留，
+            # 与「是什么病」后缀分支同口径（第一百二十九轮 [1]）
+            or any(term in stripped for term in PREGNANCY_TERMS)
+            or any(
+                term in stripped
+                for term in PREGNANCY_BLEEDING_TERMS
+            )
+            or _PREGNANCY_BLEEDING_RE.search(stripped) is not None
+            or _colloquial_bleeding_positive(stripped)
             # 多症状并列与客观读数不是纯科普：与「是什么病」后缀
             # 分支同口径（第一百二十三轮 [1]）
             or _definition_multi_symptom(stripped)
@@ -3503,10 +3512,14 @@ _RECENT_NO_EAT_PATTERN = re.compile(
     r"[0-9一二两三四五六七八九十]+\s*天)"
     r"[^，。；;,.!?！？\n]{0,6}?(?:开始|就|才|已经?)?\s*"
     r"(?:不吃|不吃了|不再吃|不再服用)"
-    # 后置时长：华法林不吃了三天了（第一百二十八轮 [2]）
+    # 后置时长：华法林不吃了三天了（第一百二十八轮 [2]）；
+    # 天/日只认 ≤14 天、周只认 ≤2 周，更久按远期停药
+    # （第一百二十九轮 [14]）
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
-    r"(?:[0-9一二两三四五六七八九十半几]+|好几|几)\s*"
-    r"(?:天|日|周|星期)(?:了)?"
+    r"(?:1[0-4]|[1-9]|[一二两三四五六七八九十]|十[一二三四]?|"
+    r"半|几|好几)\s*(?:天|日)(?:了)?"
+    r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
+    r"(?:[12]|[一两二])\s*(?:个)?\s*(?:周|星期)(?!半)(?:了)?"
 )
 #: 剂量片段（3mg/10毫升/每日一次等）：停药片挂在剂量后时归前药
 _TRIAGE_DOSE_FRAGMENT_RE = re.compile(
@@ -3515,10 +3528,10 @@ _TRIAGE_DOSE_FRAGMENT_RE = re.compile(
     r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
     r"颗|枚|贴|吸)"
     r"(?:\s*/\s*(?:日|天|次))?"
-    r"(?:\s*(?:每日|每天|每晚|每早|一天|一日)\s*"
+    r"(?:\s*(?:每日|每天|每晚|每早|每周|一天|一日)\s*"
     r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)?"
     r"|qd|bid|tid|qn)?"
-    r"|(?:每日|每天|每晚|每早|一天|一日)\s*"
+    r"|(?:每日|每天|每晚|每早|每周|一天|一日)\s*"
     r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)"
     r"|qd|bid|tid|qn"
     r")$",
@@ -5312,7 +5325,13 @@ def _active_medical_text(
                         )
                         if piece_stop is not None:
                             leading = item[: piece_stop.start()].strip()
-                            if not leading or re.match(
+                            if (
+                                not leading
+                                or _TRIAGE_DOSE_FRAGMENT_RE.match(
+                                    leading
+                                )
+                                is not None
+                                or re.match(
                                 r"^[0-9一二两三四五六七八九十半几./]*"
                                 r"\s*(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|"
                                 r"mg|毫克|克|g|单位|iu|日|天|次|晚)?"
@@ -5323,6 +5342,7 @@ def _active_medical_text(
                                 r"(?:qd|bid|tid|qn))?$",
                                 leading,
                                 re.IGNORECASE,
+                                )
                             ):
                                 # 「华法林 3mg（已停用两年）」：标注挂在
                                 # 剂量片段上，剔除前一药名
@@ -5528,6 +5548,20 @@ _PATIENT_SUBJECT_SAFE = (
 )
 
 
+def _adult_bare_child_clause(clause: str) -> bool:
+    """成人档案下以裸「孩子/小孩/宝宝」为主语的家属分句。"""
+    return (
+        any(
+            term in clause
+            for term in ("孩子", "小孩", "宝宝", "娃", "大宝", "二宝")
+        )
+        and "我" not in clause
+        and not any(
+            term in clause for term in ("本人", "患者", "患儿")
+        )
+    )
+
+
 def _strip_family_narration(
     clause: str, allow_object: bool = True
 ) -> str:
@@ -5630,6 +5664,10 @@ def _patient_only_text(
                 pass
             else:
                 continue
+        if not child_patient and _adult_bare_child_clause(clause):
+            # 成人档案下「孩子头磕到桌角/孩子发烧」是家属描述
+            # （第一百二十九轮 [6]）
+            continue
         kept.append(clause)
     return "；".join(kept)
 
@@ -5708,6 +5746,9 @@ def _patient_pattern_mention(
                 pass
             else:
                 continue
+        if not child_patient and _adult_bare_child_clause(clause):
+            # 成人档案下裸「孩子」分句属于家属（第一百二十九轮 [6]）
+            continue
         for match in pattern.finditer(clause):
             prefix = _clause_prefix(clause, match.start())
             suffix = _clause_suffix(clause, match.end())
@@ -5750,6 +5791,9 @@ def _patient_head_trauma_mention(
                 pass
             else:
                 continue
+        if not child_patient and _adult_bare_child_clause(clause):
+            # 成人档案下裸「孩子」分句属于家属（第一百二十九轮 [6]）
+            continue
         swell = _HEAD_SWELLING_RE.search(clause)
         if swell is not None:
             prefix = _clause_prefix(clause, swell.start())
