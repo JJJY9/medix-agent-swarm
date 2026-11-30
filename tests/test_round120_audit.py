@@ -428,7 +428,8 @@ def test_web_launch_session_switch_check():
     start = source.index("async function send(")
     block = source[start:start + 2400]
     assert "launchSessionSnapshot" in block
-    assert "会话已切换，刚才的主诉未提交" in block
+    # 等待超时统一按「未提交」结束（第一百三十三轮 [12]）
+    assert "新建会诊仍在准备中，刚才的主诉未提交" in block
 
 
 def test_web_open_session_restores_owned_draft():

@@ -5222,7 +5222,7 @@ function closeHistory(restoreFocus = false) {
 function renderStoredMessages(messages, activeSessionId = sessionId, profile = '', options = {}) {
   // 打开历史会话/深链前先处理输入框草稿归属：另一位患者的草稿不能
   // 留在这次会话页面上
-  settleDraftForSession(activeSessionId);
+  settleDraftForSession(activeSessionId, profile);
   renderedSessionId = activeSessionId || '';
   els.thread.replaceChildren(els.empty);
   els.empty.hidden = messages.length > 0;
@@ -5429,7 +5429,7 @@ async function openSession(id) {
     const incomingDraftOwner = safeSessionGet(DRAFT_OWNER_KEY);
     const incomingDraftText = safeSessionGet(DRAFT_KEY) || '';
     const incomingDraftProfile = safeSessionGet(DRAFT_PROFILE_KEY);
-    settleDraftForSession(id);
+    settleDraftForSession(id, data.profile || '');
     sessionId = id;
     if (
       incomingDraftText
@@ -21333,23 +21333,16 @@ async function send(question, composerSubmit = false) {
     } finally {
       launchSendQueued = false;
     }
-    if (
-      !launchedNewSession
-      && (
-        sessionId !== launchSessionSnapshot
-        || openSessionSeq !== launchOpenSeq
-      )
-    ) {
-      // 等待期间用户打开了其它会话：主诉不能落进别人的会话
-      // （第一百二十轮 [13]）。与其它接管分支一致保留提交时的
-      // 档案归属，并标记脱离的输入框文本，避免 openSession 的
-      // 草稿结算把它清空或按新档案放行（第一百二十三轮 [11]、
-      // 第一百二十四轮 [11]）
+    if (!launchedNewSession) {
+      // 新建会话在等待窗口内未完成：继续发送会落进旧会话
+      // （用户可能已切到其它会话，或仍在旧会话），违背「新建
+      // 会诊」语义（第一百三十三轮 [12]）。与其它接管分支一致
+      // 保留提交时的档案归属与脱离文本
       restoreComposer(question);
       detachedComposerText = els.input.value || question;
       preserveDraftProfile(launchDraftProfile, question);
       pendingComposerProfile = null;
-      window.alert('会话已切换，刚才的主诉未提交。');
+      window.alert('新建会诊仍在准备中，刚才的主诉未提交，请稍后重试。');
       return;
     }
   }
@@ -21408,6 +21401,42 @@ async function send(question, composerSubmit = false) {
         // 隐私模式忽略
       }
       return;
+    }
+    if (
+      (
+        submittedProfile
+        || composerText === question.trim()
+        || draftText === question.trim()
+      )
+      && draftProfile === UNASSIGNED_DRAFT_PROFILE
+    ) {
+      // 未选档案时输入的草稿：不得静默按当前会话档案发送
+      // （第一百三十三轮 [13]）
+      if (!currentProfile) {
+        window.alert('输入框草稿尚未选择档案，请先选择档案后再发送。');
+        if (!els.input.value.trim()) {
+          els.input.value = question;
+        }
+        autoGrow();
+        return;
+      }
+      if (
+        !window.confirm(
+          `输入框草稿未选择档案，是否按当前档案「${currentProfile}」发送？`
+        )
+      ) {
+        if (!els.input.value.trim()) {
+          els.input.value = question;
+        }
+        autoGrow();
+        return;
+      }
+      draftProfileMemory = currentProfile;
+      try {
+        safeSessionSet(DRAFT_PROFILE_KEY, currentProfile);
+      } catch {
+        // 隐私模式忽略
+      }
     }
     if (
       (
@@ -23233,6 +23262,7 @@ let draftProfileMemory = null;
 //: 在文本被整体替换之前，input 监听器不能把草稿归属改写成新档案
 let switchDraftSnapshot = null;
 const DELETED_DRAFT_PROFILE = '已删除档案';
+const UNASSIGNED_DRAFT_PROFILE = '__unassigned_draft__';
 let draftTimer = null;
 
 function draftProfileSnapshot() {
@@ -23487,7 +23517,7 @@ function clearDraft() {
   }
 }
 
-function settleDraftForSession(targetId) {
+function settleDraftForSession(targetId, sessionProfile = '') {
   // 打开的会话与草稿归属不一致时丢弃草稿：上一位患者的主诉不能
   // 出现在另一位患者的会话页面，更不能按回车写进该会话
   const target = targetId || '';
@@ -23515,9 +23545,18 @@ function settleDraftForSession(targetId) {
   const hasText = Boolean(els.input.value.trim());
   if (owner === '' && target && hasText) {
     // 本页尚无会话时输入的主诉：打开历史会话/深链恢复不能静默
-    // 清空，把归属改挂到打开的会话（发送入口的跨档案守卫仍会
-    // 拦截档案不符的草稿），与 ADOPTED 分支同策略
-    // （第九十四轮 [17]）
+    // 清空；目标会话若绑定档案，草稿改挂会造成未归属文本按该
+    // 档案静默发送——标记为未归属草稿，发送时要求用户确认
+    // （第一百三十三轮 [13]）
+    if (sessionProfile) {
+      try {
+        safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      } catch {
+        // 隐私模式忽略
+      }
+      return;
+    }
     safeSessionSet(DRAFT_OWNER_KEY, target);
     return;
   }

@@ -6420,14 +6420,21 @@ class SessionStore:
                         return values[index]
             return None
 
-        @staticmethod
-        def _note_edit_related(local_note: str, expected_note: str) -> bool:
-            """备注是否为另一条备注的编辑形态（前缀追加/截断）。"""
+        def _note_edit_strength(local_note: str, expected_note: str) -> int:
+            """备注编辑关系的强度：共享前缀长度（非同源时为 0）。"""
             mine = str(local_note or "")
             want = str(expected_note or "")
             if not mine or not want or mine == want:
-                return False
-            return mine.startswith(want) or want.startswith(mine)
+                return 0
+            if mine.startswith(want):
+                return len(want)
+            if want.startswith(mine):
+                return len(mine)
+            return 0
+
+        def _note_edit_related(local_note: str, expected_note: str) -> bool:
+            """备注是否为另一条备注的编辑形态（前缀追加/截断）。"""
+            return _note_edit_strength(local_note, expected_note) > 0
 
         def _affinity_score(candidate: int, target_raw_id: int) -> float:
             """候选与本备份行的归属亲和度（内容+尾字段+备注编辑关系）。"""
@@ -6442,10 +6449,46 @@ class SessionStore:
                 local_note = _local_note_key(candidate)
                 if expected is not None and local_note is not None:
                     note_index = tail_columns.index("note")
-                    if _note_edit_related(
+                    score += 0.1 * _note_edit_strength(
                         local_note, expected[note_index]
-                    ):
-                        score += 0.5
+                    )
+            # 标题/名称等软字段命中与同档案归属同样是强证据：
+            # 只凭到期日/数值列相同就把另一条记录的改期行认领给
+            # 被删记录会永久丢失被删行（第一百三十三轮 [2]）。
+            # 比较对象是目标备份行自身的软字段指纹与档案，而不是
+            # 当前行的 soft_where（兄弟行比较时二者不同）
+            soft_columns = IMPORT_SOFT_COLUMNS.get(table)
+            expected_soft = (backup_softs or {}).get(target_raw_id)
+            if soft_columns and expected_soft is not None:
+                try:
+                    soft_row = self._conn.execute(
+                        f"SELECT {', '.join(soft_columns)}"
+                        f" FROM {table} WHERE id = ?",
+                        (candidate,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    soft_row = None
+                if soft_row is not None and self._db_content_fingerprint(
+                    soft_row, soft_columns
+                ) == expected_soft:
+                    score += 2.0
+            target_profile = (backup_profiles or {}).get(target_raw_id)
+            if target_profile is not None:
+                try:
+                    profile_row = self._conn.execute(
+                        f"SELECT profile FROM {table} WHERE id = ?",
+                        (candidate,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    profile_row = None
+                if (
+                    profile_row is not None
+                    and _normalize_profile_name(
+                        profile_row["profile"] or ""
+                    )
+                    == _normalize_profile_name(target_profile)
+                ):
+                    score += 2.0
             return score
 
         def _owns_edited_candidate(candidate: int) -> bool:
@@ -6500,6 +6543,61 @@ class SessionStore:
             ]
             return pool[0] if len(pool) == 1 else None
 
+        def _note_survivor_present(
+            other_id: int, candidate: int
+        ) -> bool:
+            """兄弟备份行是否另有备注级存活行（不含候选）。"""
+            other_note = _expected_note_key(other_id)
+            if other_note is None:
+                return False
+            try:
+                candidate_row = self._conn.execute(
+                    f"SELECT profile FROM {table} WHERE id = ?",
+                    (candidate,),
+                ).fetchone()
+                extra_cols = (
+                    ", " + ", ".join(content_columns)
+                    if content_columns else ""
+                )
+                rows = self._conn.execute(
+                    f"SELECT id, profile, note{extra_cols} FROM {table}"
+                    " WHERE created_at = ? AND id != ?",
+                    (created_at_value, candidate),
+                ).fetchall()
+            except sqlite3.Error:
+                return False
+            for row in rows:
+                local_id = int(row["id"])
+                if local_id in moved or local_id in matched:
+                    continue
+                if (
+                    candidate_row is not None
+                    and _normalize_profile_name(
+                        row["profile"] or ""
+                    )
+                    != _normalize_profile_name(
+                        candidate_row["profile"] or ""
+                    )
+                ):
+                    continue
+                if (
+                    content_columns
+                    and backup_contents
+                    and self._db_content_fingerprint(
+                        row, content_columns
+                    ) != (backup_contents.get(other_id) or ())
+                ):
+                    # 幸存行还必须内容与本备份行一致：同秒同档案的
+                    # 其它记录不能当存活证据
+                    continue
+                local_note = self._tail_value_key(row["note"])
+                if (
+                    local_note == other_note
+                    or _note_edit_related(local_note, other_note)
+                ):
+                    return True
+            return False
+
         def _note_owned_by_other(candidate: int) -> bool:
             """候选的 note 是否属于同秒另一条孪生备份行。
 
@@ -6514,6 +6612,7 @@ class SessionStore:
             local_note = _local_note_key(candidate)
             if local_note is None or local_note == own_note:
                 return False
+            own_strength = _note_edit_strength(local_note, own_note)
             created_key = str(created_at_value or "")
             for other_id in (backup_contents or {}):
                 if other_id == raw_id:
@@ -6523,22 +6622,25 @@ class SessionStore:
                     and backup_created.get(other_id) != created_key
                 ):
                     continue
-                if (
-                    backup_profiles
-                    and row_profile is not None
-                    and _normalize_profile_name(
-                        backup_profiles.get(other_id) or ""
-                    )
-                    != _normalize_profile_name(row_profile)
-                ):
-                    continue
                 other_note = _expected_note_key(other_id)
                 if other_note is None:
                     continue
-                if other_note == local_note or _note_edit_related(
-                    local_note, other_note
-                ):
-                    return True
+                if other_note == local_note:
+                    other_strength = 1000
+                else:
+                    other_strength = _note_edit_strength(
+                        local_note, other_note
+                    )
+                if other_strength < own_strength:
+                    continue
+                if other_strength == own_strength and other_note != local_note:
+                    # 前缀强度打平：优先本行（第一百三十三轮 [16]）
+                    continue
+                if _note_survivor_present(other_id, candidate):
+                    # 兄弟备份行另有备注级存活行：候选不可能是它的
+                    # 版本（第一百三十三轮 [7]）
+                    continue
+                return True
             return False
 
         def _note_matching_edited_candidate(
@@ -6893,7 +6995,9 @@ class SessionStore:
                 ) != expected:
                     continue
                 if (
-                    table in ("conditions", "visit_records")
+                    table in (
+                        "conditions", "visit_records", "care_items"
+                    )
                     and tail_columns
                     and want_tail is not None
                 ):
@@ -9038,6 +9142,9 @@ class SessionStore:
                         and _owns_edited_candidate(sole)
                         and not _content_owned_by_other(sole)
                         and not _candidate_from_other_backup(sole)
+                        # 候选备注属于（更强前缀关系上）兄弟备份行时
+                        # 不认领（第一百三十三轮 [2][7]）
+                        and not _note_owned_by_other(sole)
                     ):
                         # 唯一候选被本地编辑且归属证据严格偏向本行：
                         # 直接认领，不再被只适用于「未编辑/无法归属」
@@ -10011,6 +10118,9 @@ class SessionStore:
                             and not _foreign_claim_blocked(
                                 min(candidates)
                             )
+                            and not _note_owned_by_other(
+                                min(candidates)
+                            )
                         ):
                             # 同 anchor 的唯一候选被本地编辑（改期/
                             # 改读数/改备注）且归属证据严格偏向本行：
@@ -10107,7 +10217,14 @@ class SessionStore:
                         and (
                             soft_where is None
                             or _soft_matches(sole)
-                            or _candidate_edited(sole)
+                            or (
+                                _candidate_edited(sole)
+                                # 软字段不符时只有归属证据严格偏向
+                                # 本行才认领：否则候选是兄弟备份行被
+                                # 改期/改数值后的存活行，认领会让被删
+                                # 本行永久丢失（第一百三十三轮 [2]）
+                                and _owns_edited_candidate(sole)
+                            )
                         )
                     ):
                         return _claim(sole, mark_moved=True)
@@ -10868,6 +10985,10 @@ class SessionStore:
         if _foreign_claim_blocked(sole):
             # 末位兜底同样不能吞掉另一来源的继承记录
             # （第一百二十一轮 [2][8]）
+            return _ambiguous()
+        if _note_owned_by_other(sole):
+            # 备注属于（或以更强前缀关系属于）被删兄弟时不能认领，
+            # 否则被删备注永久丢失（第一百三十三轮 [8]）
             return _ambiguous()
         return _claim(sole)
 
@@ -14848,31 +14969,54 @@ class SessionStore:
                             appt_day = str(
                                 appt_row["scheduled_at"] or ""
                             )[:10]
-                            # 强线索：标题/备注与预约标题完全相等，或备注
-                            # 里的「复诊 YYYY-MM-DD」与预约日精确一致。
-                            # 只凭到期日接近会把提醒挂到同号无关预约
+                            # 强线索：标题/备注与预约标题完全相等；
+                            # 备注日期只在与同号预约同日、且同日无同标题
+                            # 其它预约（或只有这一条同日预约）时兜底。
+                            # 只凭日期命中同号无关预约会被其取消/改期
+                            # 静默删除提醒（第一百三十三轮 [9]）
                             note_day = re.search(
                                 r"复诊\s*(\d{4}-\d{2}-\d{2})",
                                 reminder_note,
                             )
-                            hint_ok = bool(
-                                (
-                                    appt_title
-                                    and (
-                                        reminder_title.strip()
-                                        == appt_title.strip()
-                                        or reminder_note.strip()
-                                        == appt_title.strip()
-                                    )
+                            title_ok = bool(
+                                appt_title
+                                and (
+                                    reminder_title.strip()
+                                    == appt_title.strip()
+                                    or reminder_note.strip()
+                                    == appt_title.strip()
                                 )
-                                or (
+                            )
+                            chosen_appt = 0
+                            if title_ok:
+                                chosen_appt = int(appt_row["id"])
+                            else:
+                                same_day = self._conn.execute(
+                                    "SELECT id, title FROM appointments"
+                                    " WHERE profile = ?"
+                                    " AND status = 'upcoming'"
+                                    " AND substr(scheduled_at, 1, 10)"
+                                    " = ?",
+                                    (profile, appt_day),
+                                ).fetchall() if appt_day else []
+                                by_title = [
+                                    int(row["id"]) for row in same_day
+                                    if str(row["title"] or "").strip()
+                                    == reminder_title.strip()
+                                ]
+                                if len(by_title) == 1:
+                                    chosen_appt = by_title[0]
+                                elif (
                                     note_day
                                     and appt_day
                                     and note_day.group(1) == appt_day
-                                )
-                            )
-                            if hint_ok:
-                                appointment_id = int(appt_row["id"])
+                                    and len(same_day) == 1
+                                ):
+                                    chosen_appt = int(
+                                        same_day[0]["id"]
+                                    )
+                            if chosen_appt:
+                                appointment_id = chosen_appt
                     done = 1 if raw.get("done") in (1, True, "1") else 0
                     reminder_dropped = False
                     if appointment_id and not done:

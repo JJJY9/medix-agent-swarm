@@ -648,7 +648,7 @@ def test_detach_marks_pending_reset_before_await():
 def test_draft_is_scoped_to_session():
     app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
     assert "DRAFT_OWNER_KEY" in app_js
-    assert "settleDraftForSession(activeSessionId);" in app_js
+    assert "settleDraftForSession(activeSessionId, profile);" in app_js
     load_start = app_js.index("function loadDraft()")
     load_end = app_js.index("/* ---------- 语音输入", load_start)
     assert "owner !== (sessionId || '')" in app_js[load_start:load_end]
