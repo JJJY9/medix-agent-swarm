@@ -207,7 +207,7 @@ IMPORT_TAIL_COLUMNS = {
     "visit_records": (
         "facility", "advice", "prescription", "next_followup_date",
     ),
-    "conditions": ("icd10", "status", "severity"),
+    "conditions": ("icd10", "status", "severity", "note"),
     "reminders": ("note", "advance_days", "repeat_days", "repeat_until", "done"),
 }
 
@@ -6094,10 +6094,47 @@ class SessionStore:
                 # 不是改挂存活版本，应交给正常配对
                 # （第一百零七轮 [10]）
                 return False
-            return (
+            if (
                 _normalize_profile_name(other_profile)
-                != _normalize_profile_name(current_profile)
-            )
+                == _normalize_profile_name(current_profile)
+            ):
+                return False
+            # 候选内容还必须确实属于主键对应的备份行：内容属于另一条
+            # 备份记录的编辑行不是改挂副本，不能被判给那条记录
+            # （第一百二十八轮 [9]）
+            if backup_contents and content_columns:
+                expected = backup_contents.get(candidate)
+                try:
+                    row = self._conn.execute(
+                        f"SELECT {', '.join(content_columns)}"
+                        f" FROM {table} WHERE id = ?",
+                        (candidate,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    row = None
+                if expected is not None and row is not None:
+                    local = self._db_content_fingerprint(
+                        row, content_columns
+                    )
+                    if local != expected:
+                        identity_names = (
+                            IMPORT_IDENTITY_NAME_COLUMNS.get(table, ())
+                        )
+                        for index, (mine, want) in enumerate(
+                            zip(local, expected)
+                        ):
+                            if mine == want:
+                                continue
+                            column = content_columns[index]
+                            expr = re.match(
+                                r"IFNULL\(\s*(\w+)", column
+                            )
+                            name = expr.group(1) if expr else column
+                            if name in identity_names:
+                                # 身份名（药名/症状名/标题）都与主键对应
+                                # 的备份行不符：候选属于另一条记录
+                                return False
+            return True
 
         def _candidate_owns_unprocessed_backup_row(candidate: int) -> bool:
             """候选是否其实是另一条尚未处理的同源备份行的存活版本。
@@ -6207,7 +6244,9 @@ class SessionStore:
                 for other_id, contents in backup_contents.items()
             )
 
-        def _local_holes_are_backup_ids() -> bool:
+        def _local_holes_are_backup_ids(
+            local_ids_override: Optional[set] = None,
+        ) -> bool:
             """本地缺失的主键是否正好落在备份主键集合里。
 
             新库导入旧备份后自增 id 会重新编号：若备份主键范围内丢失
@@ -6217,14 +6256,23 @@ class SessionStore:
             """
             if not backup_ids:
                 return True
-            try:
-                rows = self._conn.execute(
-                    f"SELECT id FROM {table} WHERE id <= ?",
-                    (max(backup_ids),),
-                ).fetchall()
-            except sqlite3.Error:
-                return False
-            local_ids = {int(row["id"]) for row in rows}
+            if local_ids_override is not None:
+                # 导入中途本轮新插入的行会改变 id 空间：用导入前的
+                # 主键集合判断对齐（第一百二十八轮 [4][9]）
+                local_ids = {
+                    int(value)
+                    for value in local_ids_override
+                    if int(value) <= int(max(backup_ids))
+                }
+            else:
+                try:
+                    rows = self._conn.execute(
+                        f"SELECT id FROM {table} WHERE id <= ?",
+                        (max(backup_ids),),
+                    ).fetchall()
+                except sqlite3.Error:
+                    return False
+                local_ids = {int(row["id"]) for row in rows}
             # 「本地缺失的 id 是否都在备份主键集合里」用计数判断：
             # 备份 id 由文件提供，物化 set(range(1, max+1)) 会被
             # 伪造超大 id 放大成内存耗尽（第八十一轮）
@@ -6233,6 +6281,34 @@ class SessionStore:
                 return True
             fillable = len(set(backup_ids) - local_ids)
             return missing_count <= fillable
+
+        def _local_backup_id_holes_exist(
+            local_ids_override: Optional[set] = None,
+        ) -> bool:
+            """备份主键空间内是否确有本地缺失 id（导入前的口径）。
+
+            本地组已满（无空位）时不存在「被删记录留下的洞」，
+            主键相等的编辑行不能据此按本行认领（第八十七轮口径）。
+            """
+            if not backup_ids:
+                return False
+            max_id = int(max(backup_ids))
+            if local_ids_override is not None:
+                local_ids = {
+                    int(value)
+                    for value in local_ids_override
+                    if int(value) <= max_id
+                }
+            else:
+                try:
+                    rows = self._conn.execute(
+                        f"SELECT id FROM {table} WHERE id <= ?",
+                        (max_id,),
+                    ).fetchall()
+                except sqlite3.Error:
+                    return False
+                local_ids = {int(row["id"]) for row in rows}
+            return max_id - len(local_ids) > 0
 
         def _candidate_edited(candidate: int) -> bool:
             try:
@@ -6257,7 +6333,22 @@ class SessionStore:
                 ).fetchone()
             except sqlite3.Error:
                 return False
-            return row is not None
+            if row is not None:
+                return True
+            if (
+                table == "conditions"
+                and _candidate_content_matches_backup(candidate)
+                and _candidate_edited(candidate)
+            ):
+                # 编辑行仅备注不同：它是本行的存活版本，不能因为
+                # note 纳入尾字段而被按被删记录补插
+                # （第一百二十八轮 [10]）
+                expected = (backup_tails or {}).get(raw_id)
+                if expected is not None and len(expected) >= 2:
+                    score = _tail_match_score(candidate, raw_id)
+                    if score == len(expected) - 1:
+                        return True
+            return False
 
         def _tail_match_score(
             candidate: int, target_raw_id: int
@@ -6522,9 +6613,18 @@ class SessionStore:
                 backup_profiles.get(other_id)
                 if backup_profiles else None
             )
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table) or ()
+            want_tail = (backup_tails or {}).get(other_id)
+            select_columns = list(content_columns)
+            if tail_columns:
+                select_columns.extend(
+                    column
+                    for column in tail_columns
+                    if column not in content_columns
+                )
             try:
                 rows = self._conn.execute(
-                    f"SELECT id, profile, {', '.join(content_columns)}"
+                    f"SELECT id, profile, {', '.join(select_columns)}"
                     f" FROM {table} WHERE created_at = ? AND id != ?",
                     (created_key, candidate),
                 ).fetchall()
@@ -6547,8 +6647,20 @@ class SessionStore:
                     continue
                 if self._db_content_fingerprint(
                     row, content_columns
-                ) == expected:
-                    return True
+                ) != expected:
+                    continue
+                if (
+                    table == "conditions"
+                    and tail_columns
+                    and want_tail is not None
+                ):
+                    if self._db_content_fingerprint(
+                        row, tail_columns
+                    ) != want_tail:
+                        # 内容相同的同秒孪生：只有尾字段也一致才算
+                        # 该备份行的独立存活行（第一百二十八轮 [10]）
+                        continue
+                return True
             return False
 
         def _tail_preferred_survive(candidate: int) -> bool:
@@ -7424,11 +7536,12 @@ class SessionStore:
                             " AND created_at = ? AND id != ?)"
                             # 兄弟备份行可能被改挂到第三个档案：同主键
                             # 且内容一致的存活行同样是它在世证据
-                            # （第一百零八轮 [7]）
-                            " OR id = ?",
+                            # （第一百零八轮 [7]）。候选自身不能算作
+                            # 兄弟行的存活证据（第一百二十八轮 [4]）
+                            " OR (id = ? AND id != ?)",
                             (
                                 candidate_profile, created_key, candidate,
-                                other_id,
+                                other_id, candidate,
                             ),
                         ).fetchall()
                     except sqlite3.Error:
@@ -7447,9 +7560,15 @@ class SessionStore:
                             sibling_count += 1
                     if sum(
                         1 for row in rows
-                        if self._db_content_fingerprint(
-                            row, content_columns
-                        ) == expected
+                        if (
+                            (
+                                pre_existing_ids is None
+                                or int(row["id"]) in pre_existing_ids
+                            )
+                            and self._db_content_fingerprint(
+                                row, content_columns
+                            ) == expected
+                        )
                     ) >= sibling_count:
                         # 每个同指纹兄弟备份行都各有独立存活行：
                         # 候选确属当前行（例如成员改挂后内容未变）
@@ -10307,7 +10426,20 @@ class SessionStore:
             and not (
                 content_where
                 and _candidate_content_matches_backup(sole)
-                and not _candidate_edited(sole)
+                and (
+                    not _candidate_edited(sole)
+                    # 主键空间仍与备份对齐（洞都在备份主键集合里）：
+                    # 本地行就是本备份行的编辑版本，照常认领
+                    # （第一百二十八轮 [4]）
+                    or (
+                        _local_holes_are_backup_ids(
+                            pre_existing_ids
+                        )
+                        and _local_backup_id_holes_exist(
+                            pre_existing_ids
+                        )
+                    )
+                )
             )
         ):
             # 漂移库中本地编号恰等于备份主键只是巧合：尾字段对不上
@@ -13554,11 +13686,13 @@ class SessionStore:
                             ),
                             tail_where=(
                                 "COALESCE(icd10, '') = ? AND status = ?"
-                                " AND severity = ?",
+                                " AND severity = ?"
+                                " AND COALESCE(note, '') = ?",
                                 (
                                     normalized["icd10"],
                                     normalized["status"],
                                     normalized["severity"],
+                                    normalized["note"],
                                 ),
                             ),
                             backup_group_size=condition_group_sizes.get(
@@ -24052,12 +24186,37 @@ class SessionStore:
                 int(reminder_row["appointment_id"] or 0)
                 if reminder_row is not None else 0
             )
+            chain_rows = self._conn.execute(
+                """
+                WITH RECURSIVE chain(id) AS (
+                    SELECT id FROM reminders WHERE repeats_from = ?
+                    UNION
+                    SELECT r.id FROM reminders r
+                      JOIN chain c ON r.repeats_from = c.id
+                )
+                SELECT id FROM chain
+                """,
+                (reminder_id,),
+            ).fetchall()
+            chain_ids = [
+                int(row["id"])
+                for row in chain_rows
+                if int(row["id"]) != reminder_id
+            ]
             if linked_appointment:
+                chain_clause = ""
+                chain_params: Tuple[Any, ...] = ()
+                if chain_ids:
+                    chain_clause = (
+                        " AND id NOT IN ("
+                        + ",".join("?" for _ in chain_ids) + ")"
+                    )
+                    chain_params = tuple(chain_ids)
                 duplicate_pending = self._conn.execute(
                     "SELECT 1 FROM reminders"
                     " WHERE appointment_id = ? AND done = 0 AND id != ?"
-                    " LIMIT 1",
-                    (linked_appointment, reminder_id),
+                    f"{chain_clause} LIMIT 1",
+                    (linked_appointment, reminder_id, *chain_params),
                 ).fetchone()
                 if duplicate_pending is not None:
                     # 该预约已有新的待办（改期重建）：旧提醒恢复为独立
@@ -24121,27 +24280,46 @@ class SessionStore:
                                 reminder_id,
                             ),
                         )
-            rows = self._conn.execute(
-                """
-                WITH RECURSIVE chain(id) AS (
-                    SELECT id FROM reminders WHERE repeats_from = ?
-                    UNION
-                    SELECT r.id FROM reminders r
-                      JOIN chain c ON r.repeats_from = c.id
-                )
-                SELECT id FROM chain
-                """,
-                (reminder_id,),
-            ).fetchall()
-            ids = [row["id"] for row in rows]
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
+            if chain_ids:
+                placeholders = ",".join("?" for _ in chain_ids)
                 # 排除被恢复的提醒本身：异常数据里 repeats_from 可能指向自己
-                self._conn.execute(
-                    f"DELETE FROM reminders WHERE done = 0 "
+                deleted_rows = self._conn.execute(
+                    f"SELECT id FROM reminders WHERE done = 0 "
                     f"AND id IN ({placeholders}) AND id != ?",
-                    [*ids, reminder_id],
-                )
+                    [*chain_ids, reminder_id],
+                ).fetchall()
+                deleted_ids = [int(row["id"]) for row in deleted_rows]
+                if deleted_ids:
+                    self._conn.execute(
+                        f"DELETE FROM reminders WHERE done = 0 "
+                        f"AND id IN ({placeholders})",
+                        deleted_ids,
+                    )
+                    deleted_ph = ",".join("?" for _ in deleted_ids)
+                    current_row = self._conn.execute(
+                        "SELECT appointment_id FROM reminders WHERE id = ?",
+                        (reminder_id,),
+                    ).fetchone()
+                    still_linked = bool(
+                        current_row is not None
+                        and int(current_row["appointment_id"] or 0)
+                    )
+                    if still_linked:
+                        # 被恢复的提醒重新成为预约待办：就诊链接改指它，
+                        # 不留悬空 followup_reminder_id
+                        self._conn.execute(
+                            "UPDATE visit_records"
+                            " SET followup_reminder_id = ?"
+                            f" WHERE followup_reminder_id IN ({deleted_ph})",
+                            [reminder_id, *deleted_ids],
+                        )
+                    else:
+                        self._conn.execute(
+                            "UPDATE visit_records"
+                            " SET followup_reminder_id = 0"
+                            f" WHERE followup_reminder_id IN ({deleted_ph})",
+                            deleted_ids,
+                        )
             return True
 
     def delete_reminder(

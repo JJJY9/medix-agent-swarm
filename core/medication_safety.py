@@ -1449,6 +1449,10 @@ _RECENT_NO_EAT_CONTEXT = re.compile(
     r"[0-9一二两三四五六七八九十]+\s*天)"
     r"[^，。；,.!?！？\n]{0,6}?(?:开始|就|才|已经?)?\s*"
     r"(?:不吃|不吃了|不再吃|不再服用)"
+    # 后置时长：华法林不吃了两天了（第一百二十八轮 [2]）
+    r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
+    r"(?:[0-9一二两三四五六七八九十半几]+|好几|几)\s*"
+    r"(?:天|日|周|星期)(?:了)?"
 )
 #: 近期停药的任意语序（药名前/后的文本拼接后判断）：
 #: 「停了华法林三天了」「华法林昨天停了」「刚把华法林停了」
@@ -1673,7 +1677,8 @@ def _restart_tail_is_other(tail: str, alias_lower: str) -> bool:
     """续用宾语是否是另一种药/非药物对象（True=他药）。"""
     tail = re.sub(
         r"^[0-9一二两三四五六七八九十半几]+\s*"
-        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)\s*",
+        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
+        r"颗|枚|贴|吸)\s*",
         "",
         tail,
         flags=re.IGNORECASE,
@@ -1689,6 +1694,9 @@ def _restart_tail_is_other(tail: str, alias_lower: str) -> bool:
     if lowered in (
         "这个", "那个", "它", "这种", "那种", "这些", "那些", "药",
         "同样的药", "一样的药",
+        # 泛称宾语：吃了点药/些药/片药（第一百二十八轮 [6]）
+        "点药", "些药", "片药", "颗药", "点", "些",
+        "一些药", "一点药",
     ) or pronoun in (
         "这个", "那个", "它", "这种", "那种", "这些", "那些",
         "同样的", "一样的", "同样", "一样", "这", "该", "此",
@@ -1925,12 +1933,29 @@ def _clause_bounds(text: str, start: int, end: int) -> tuple:
 
 
 _DOSE_BEFORE_STOP_RE = re.compile(
-    r"^\s*(?:[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?\s*"
-    r"(?:mg|毫克|克|g|片|粒|丸|袋|包|支|瓶|滴|毫升|ml|单位|iu))"
+    r"^\s*(?:"
+    r"[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?\s*"
+    r"(?:mg|毫克|克|g|片|粒|丸|袋|包|支|瓶|滴|毫升|ml|单位|iu|"
+    r"颗|枚|贴|吸)"
     r"\s*(?:(?:每日|每天|每晚|每早|一天|一日)\s*"
-    r"[一二两三四五六七八九十0-9]*\s*次?|qd|bid|tid|qn)?\s*"
-    r"(?:已|已经)?\s*"
+    r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)?|"
+    r"qd|bid|tid|qn)?"
+    # 频次在前：华法林 每天一片 已停用两年（第一百二十八轮 [13]）
+    r"|(?:每日|每天|每晚|每早|一天|一日)\s*"
+    r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)"
+    r"|qd|bid|tid|qn"
+    r")\s*(?:已|已经)?\s*"
     r"(?:停用|停药|停服|停了|停止服用|停止使用|不吃了)",
+    re.IGNORECASE,
+)
+#: 英文「药名 剂量 stopped」：warfarin 3mg stopped two years ago
+#: （第一百二十八轮 [14]）
+_EN_DOSE_STOP_RE = re.compile(
+    r"^\s*[0-9.]+\s*(?:mg|g|mcg|μg|µg|iu|units?|tablets?|pills?)\s*"
+    r"(?:(?:daily|bid|tid|qd|once\s+(?:a\s+)?day|"
+    r"twice\s+(?:a\s+)?day)\s*)?"
+    r"(?:(?:was|is|are|has\s+been|have\s+been|had\s+been|been)\s+)?"
+    r"(?:stopped|discontinued|ceased|quit)\b",
     re.IGNORECASE,
 )
 
@@ -2069,6 +2094,7 @@ def _alias_matches(text: str, alias: str) -> bool:
                 )
                 or _PAST_USE_SUFFIX.search(suffix)
                 or _STOPPED_USE_SUFFIX_EN.search(suffix)
+                or _EN_DOSE_STOP_RE.search(suffix)
                 or (
                     _BRACKET_STOP_SUFFIX.search(suffix)
                     and not _bracket_stop_is_recent(suffix)

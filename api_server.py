@@ -5663,20 +5663,24 @@ _NON_DRUG_SEGMENT_RE = re.compile(
     # （第一百二十一轮 [16]）
     r"[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?\s*"
     r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|"
-    r"mg|毫克|克|g|单位|iu)\s*[／/]\s*(?:日|天|次)"
+    r"mg|毫克|克|g|单位|iu|颗|枚|贴|吸)\s*[／/]\s*(?:日|天|次)"
     # 「3片每日一次」「两粒每晚一次」：剂量与频次粘连同样
     # 不是药名（第一百二十三轮 [17]）
     r"|[0-9一二两三四五六七八九十半几]+\s*"
-    r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)"
+    r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
+    r"颗|枚|贴|吸)"
     r"\s*(?:每天|每日|一天|一日|每晚|每早|每周|隔日)"
-    r"\s*(?:一次|两次|三次|[0-9一二两三四五六七八九十]+\s*次)?"
+    r"\s*(?:一次|两次|三次|一片|两片|半片|"
+    r"[0-9一二两三四五六七八九十]+\s*(?:次|片|粒|颗))?"
     # 小数/分数剂量（0.5g/1／2片）与裸单位同样不是药名
     r"|[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?"
     r"(?:[／/][0-9]+)?\s*"
-    r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)?"
+    r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
+    r"颗|枚|贴|吸)?"
     r"|(?:mg|毫克|g|克|ml|毫升|单位|iu)"
     r"|(?:每天|每日|一天|一日|每晚|每早|每周|隔日|qd|bid|tid|qn)"
-    r"(?:一次|两次|三次|1次|2次|3次)?"
+    r"(?:一次|两次|三次|1次|2次|3次|一片|两片|半片|"
+    r"[0-9一二两三四五六七八九十]+\s*(?:片|粒|颗))?"
     r"|(?:早上|上午|中午|下午|晚上|睡前|饭前|饭后|随餐|空腹)"
     # 相对时长（两个月前/半年前）与被空格拆开的裸剂型片段同样是
     # 非药名说明（阿司匹林 两个月前已停用/1 片已停用）
@@ -5691,7 +5695,7 @@ _NON_DRUG_SEGMENT_RE = re.compile(
     r"|(?:半年|大半年|好几年|好久|很久|数月|几个月|一段时间)"
     r"(?:多)?(?:前|以前)?"
     r"|(?:个月|月|天|日|周|星期|年)(?:前|后|以前|以后|左右)"
-    r"|(?:片|粒|丸|袋|包|支|瓶|滴)"
+    r"|(?:片|粒|丸|袋|包|支|瓶|滴|颗|枚|贴|吸)"
     r"|[0-9]{4}\s*年(?:[0-9一二]{1,2}\s*月)?"
     r")$",
     re.IGNORECASE,
@@ -10729,6 +10733,34 @@ def _build_health_insights(
                     if str(item.get("metric") or "") == "bp"
                     and int(item.get("over") or 0) > 0
                 }
+                # 已产出 warning 级血压目标告警的成员：单次峰值提示
+                # 不再重复输出（与单档案分支同级抑制同口径，
+                # 第一百二十八轮 [15]）
+                bp_warning_members = set()
+                for item in report.get("member_metric_alerts") or []:
+                    if str(item.get("metric") or "") != "bp":
+                        continue
+                    try:
+                        over_n = int(item.get("over") or 0)
+                    except (TypeError, ValueError):
+                        over_n = 0
+                    peak1 = item.get("peak1") or {}
+                    peak2 = item.get("peak2") or {}
+                    try:
+                        sys_peak = float(
+                            peak1.get("value1")
+                            if isinstance(peak1, dict) else peak1 or 0
+                        )
+                        dia_peak = float(
+                            peak2.get("value2")
+                            if isinstance(peak2, dict) else peak2 or 0
+                        )
+                    except (TypeError, ValueError):
+                        sys_peak = dia_peak = 0.0
+                    if over_n >= 2 or sys_peak >= 160 or dia_peak >= 100:
+                        bp_warning_members.add(
+                            str(item.get("profile") or "")
+                        )
                 for member_key in sorted(member_peaks):
                     if (
                         member_key in bp_target_members
@@ -10739,6 +10771,11 @@ def _build_health_insights(
                         # 总览/目标卡片同口径，不再按通用阈值发
                         # warning；严格高于标准 160/100 的重度读数
                         # 仍保留提示（第八十一轮）
+                        continue
+                    if member_key in bp_warning_members:
+                        # 该成员的血压已由目标告警按 warning 提示：
+                        # 家庭洞察不再重复输出单次峰值条目
+                        # （第一百二十八轮 [15]）
                         continue
                     reading = _bp_peak_reading(member_peaks[member_key])
                     if reading is None:

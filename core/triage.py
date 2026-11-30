@@ -1615,6 +1615,18 @@ _DEFINITION_KEEP_CUES = (
     "一侧", "单侧", "半边", "偏侧", "肢体",
     "加剧", "越来越", "加重",
 )
+#: 定义问句里出现即按真实主诉保留的急性修饰：后缀「是什么病」与
+#: 「见于什么病/的原因有哪些」两个分支共用（第一百二十八轮 [1]）
+_DEFINITION_ACUTE_CUES = (
+    "突发", "突然", "剧烈", "加重", "无法", "不能",
+    "大量", "持续", "反复",
+    "放射", "压榨", "撕裂", "大汗", "冷汗", "冒汗",
+    "难忍", "濒死", "躺不平", "不能平卧", "端坐呼吸",
+    "闷痛", "绞痛", "刀割", "难以忍受", "受不了",
+    "像石头", "像刀割", "针扎", "压着", "翻白眼",
+    "左侧", "右侧", "左边", "右边", "左胸", "右胸",
+    "左肩", "右肩", "胸前区",
+)
 
 
 _COURSE_MARKERS = (
@@ -1714,7 +1726,8 @@ _URGENT_HELP_RE = re.compile(
     # 「得去医院吗/要去急诊吗」必须是疑问形态；「明天要去医院
     # 体检/拿药」是计划陈述，不算求助（第一百二十七轮 [2] 修订）
     r"|(?:需要|要|应该|得)\s*(?:马上|立刻|立即|赶紧|尽快|现在就)?\s*"
-    r"(?:去|到)?\s*(?:医院|急诊)\s*(?:吗|嘛|呢|么)"
+    r"(?:去|到)?\s*(?:医院|急诊)\s*"
+    r"(?:看看|检查(?:一下)?|就诊|瞧一瞧|一趟)?\s*(?:吗|嘛|呢|么)"
     # 进行/完成态求助：正在去医院的路上、已经叫救护车了、打了120
     # （第一百二十七轮 [2]）
     r"|(?:正在|已经|在)?\s*(?:去|送|前往)?\s*医院(?:的)?路上"
@@ -2057,6 +2070,12 @@ def _clean_complaint_clause(
                 r"[、和及与]|伴|合并|并发", stripped
             ) is not None
             or re.search(r"\d", stripped) is not None
+            # 场景/急性修饰与「是什么病」后缀分支同口径：一侧肢体无力
+            # 见于什么病、活动后胸痛的原因有哪些是真实主诉
+            # （第一百二十八轮 [1]）
+            or any(cue in stripped for cue in _DEFINITION_KEEP_CUES)
+            or any(cue in stripped for cue in _DEFINITION_ACUTE_CUES)
+            or any(cue in stripped for cue in _POST_POSITIVE_CUES)
         )
         if not keep_context:
             return ""
@@ -2178,20 +2197,12 @@ def _clean_complaint_clause(
             # 「胸痛是什么病啊，痛得我直冒冷汗」：后置分句的严重度/
             # 病程线索说明前一句是真实主诉（第九十四轮 [1]）
             or (course_follows and _is_red_flag_text(prefix))
-            or (not experiential_definition and any(
-                word in prefix
-                for word in (
-                    "突发", "突然", "剧烈", "加重", "无法", "不能",
-                    "大量", "持续", "反复",
-                    # 典型急症修饰：放射/压榨/冷汗等同样说明是真实主诉
-                    "放射", "压榨", "撕裂", "大汗", "冷汗", "冒汗",
-                    "难忍", "濒死", "躺不平", "不能平卧", "端坐呼吸",
-                    "闷痛", "绞痛", "刀割", "难以忍受", "受不了",
-                    "像石头", "像刀割", "针扎", "压着", "翻白眼",
-                    "左侧", "右侧", "左边", "右边", "左胸", "右胸",
-                    "左肩", "右肩", "胸前区",
+            or (
+                not experiential_definition
+                and any(
+                    word in prefix for word in _DEFINITION_ACUTE_CUES
                 )
-            ))
+            )
             # 枚举/后置阳性线索（越来越/加剧/恶化…）与场景修饰
             # （活动后/夜间/走路时…）同样说明是在描述真实主诉
             or any(word in prefix for word in _POST_POSITIVE_CUES)
@@ -3492,12 +3503,25 @@ _RECENT_NO_EAT_PATTERN = re.compile(
     r"[0-9一二两三四五六七八九十]+\s*天)"
     r"[^，。；;,.!?！？\n]{0,6}?(?:开始|就|才|已经?)?\s*"
     r"(?:不吃|不吃了|不再吃|不再服用)"
+    # 后置时长：华法林不吃了三天了（第一百二十八轮 [2]）
+    r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
+    r"(?:[0-9一二两三四五六七八九十半几]+|好几|几)\s*"
+    r"(?:天|日|周|星期)(?:了)?"
 )
 #: 剂量片段（3mg/10毫升/每日一次等）：停药片挂在剂量后时归前药
 _TRIAGE_DOSE_FRAGMENT_RE = re.compile(
-    r"^[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?\s*"
-    r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)"
-    r"(?:\s*/\s*(?:日|天|次))?$",
+    r"^(?:"
+    r"[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?\s*"
+    r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
+    r"颗|枚|贴|吸)"
+    r"(?:\s*/\s*(?:日|天|次))?"
+    r"(?:\s*(?:每日|每天|每晚|每早|一天|一日)\s*"
+    r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)?"
+    r"|qd|bid|tid|qn)?"
+    r"|(?:每日|每天|每晚|每早|一天|一日)\s*"
+    r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)"
+    r"|qd|bid|tid|qn"
+    r")$",
     re.IGNORECASE,
 )
 #: 动词在前的停药片（已停用两年/停用三天/已停用），可单独成片
@@ -3591,7 +3615,10 @@ _ENGLISH_STOP_ACTIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _ENGLISH_STOP_PASSIVE_RE = re.compile(
-    r"\b([A-Za-z][A-Za-z\-]{2,})\s+(?:(?:was|is|are|has\s+been|"
+    r"\b([A-Za-z][A-Za-z\-]{2,})\s+"
+    # 药名与 stopped 之间可夹剂量：warfarin 3mg stopped（第一百二十八轮 [14]）
+    r"(?:[0-9.]+\s*(?:mg|g|mcg|μg|µg|iu|units?|tablets?|pills?)\s+)?"
+    r"(?:(?:was|is|are|has\s+been|"
     r"have\s+been|had\s+been|got)\s+)?"
     r"(?:stopped(?!\s+working)|discontinued|ceased|quit)\b",
     re.IGNORECASE,
@@ -3917,7 +3944,52 @@ def _stop_clause_names_other_drug(
             clause,
         )
         if after is None:
-            return False
+            # 英文停药分句：aspirin was stopped 2 years ago 同样点名
+            # 了另一种药（第一百二十八轮 [3]）
+            if _ENGLISH_STOP_RE.search(clause):
+                for pattern in (
+                    _ENGLISH_STOP_PASSIVE_RE, _ENGLISH_STOP_ACTIVE_RE,
+                ):
+                    for em in pattern.finditer(clause):
+                        obj = str(em.group(1) or "").lower()
+                        if obj in (
+                            "work", "working", "smoking", "drinking",
+                            "alcohol", "coffee", "sugar", "meat",
+                            "salt", "diet", "exercising", "it",
+                        ):
+                            continue
+                        if obj and obj not in str(
+                            current_clause or ""
+                        ).lower():
+                            return True
+                return False
+            # 裸「阿司匹林已停两年」（第一百二十八轮 [3]）
+            bare = re.search(
+                r"([一-龥A-Za-z0-9]{2,10}?)\s*"
+                r"(?:已经?|已|早就|早|都)?\s*"
+                r"停(?!(?:经|机|工|课|业|车|电|水|职|赛|战|学|产|"
+                r"航|手|留|靠|放|歇))\s*(?:了)?\s*"
+                r"(?:[0-9一二两三四五六七八九十半几]+(?:个)?(?:多)?"
+                r"(?:年|月|天|周|日|星期)|半年(?:多)?|大半年|多年|"
+                r"很久|好久)",
+                clause,
+            )
+            if bare is None:
+                return False
+            raw_token = bare.group(1).strip()
+            if _stop_token_is_determiner(raw_token):
+                return False
+            token = _normalize_stop_token(raw_token)
+            if _STOP_TIME_OBJECT_RE.match(token or raw_token):
+                return False
+            if len(token) < 2 or token in _STOP_SELF_REFERENCES:
+                return False
+            hints = _STOP_CATEGORY_HINTS.get(token)
+            if hints is not None:
+                return not any(
+                    hint in current_clause for hint in hints
+                )
+            return token not in current_clause
         raw_token = after.group(1).strip()
         if _stop_token_is_determiner(raw_token):
             return False
@@ -4281,6 +4353,9 @@ _RESTART_OBJECT_RE = re.compile(
 _RESTART_OBJECT_IGNORE = (
     "这个", "那个", "这种", "那种", "这些", "那些", "同样", "原来",
     "之前", "它", "药",
+    # 泛称宾语：吃了点药/些药/片药（第一百二十八轮 [6]）
+    "点药", "些药", "片药", "颗药", "点", "些",
+    "一些药", "一点药",
 )
 #: 剥掉尾部「药/药物/药片」后的代词宾语：这药/该药/此药/一样的药
 #: 同样指本药（第一百零六轮 [13]，与 medication_safety 口径一致）
@@ -4353,7 +4428,8 @@ def _restart_names_other_medication(follow: str, clause: str) -> bool:
     # 「又吃了两片」才是同一药物的剂量续用
     obj = re.sub(
         r"^[0-9一二两三四五六七八九十半几]+\s*"
-        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)\s*",
+        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
+        r"颗|枚|贴|吸)\s*",
         "",
         obj,
         flags=re.IGNORECASE,
@@ -4394,7 +4470,8 @@ def _restart_object_non_medication(follow: str, clause: str) -> bool:
     obj = re.split(r"[，。；,.!?！？\n和及与、]", match.group(1))[0]
     obj = re.sub(
         r"^[0-9一二两三四五六七八九十半几]+\s*"
-        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)\s*",
+        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
+        r"颗|枚|贴|吸)\s*",
         "",
         obj,
         flags=re.IGNORECASE,

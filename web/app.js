@@ -20930,16 +20930,21 @@ async function restoreCurrentSession(
           // 用户在等待期间正在填写补充信息或刚换档：保留草稿与
           // 档案选择，不覆盖表单，下一轮提问新建会话
           setPendingSessionReset(true);
-        } else {
+        } else if (!restoredInflightDraft) {
           // 深链指向空会话：清掉本标签页上一患者的草稿/档案，避免把
           // 旧上下文带进这个会话，然后允许正常发送
           applyPatientContext({});
-          if (!restoredInflightDraft) {
-            setActiveProfile(data.profile || '');
+          setActiveProfile(data.profile || '');
+        } else {
+          // 刚恢复出在途主诉：保留同一患者的补充信息、档案与下拉
+          // 显示，清空表单会让重发的主诉缺少年龄/既往史/过敏史，
+          // 且下拉与实际发送档案不一致（第一百二十八轮 [5]）
+          applyPatientContext(readPatientContext());
+          if (els.profileSelect && !els.profileSelect.value) {
+            els.profileSelect.value = (
+              activeProfileName || readStoredProfile() || ''
+            );
           }
-          // 刚恢复出在途主诉时必须保留原档案与草稿归属：清空档案
-          // 会让跨档案发送守卫永久拦截，主诉再也发不出去
-          // （第一百二十七轮 [10]）
         }
         consumeDeepLink();
         contextUserEdited = false;
@@ -22744,6 +22749,14 @@ function refreshProfileOptions(selected = undefined) {
     els.profileSelect.appendChild(option);
   }
 
+  if (selected === undefined && current && !profiles[current]) {
+    // 存储/选中的档案已不存在（在其它标签页或设备被删除）：清掉
+    // 表单与补充信息，避免旧患者数据以「未指定档案」写进新会话
+    // （第一百二十八轮 [12]）
+    applyPatientContext({});
+    markContextCleared();
+    setVitals('warn', '所选档案已不存在，已清空补充信息，请重新选择档案');
+  }
   setActiveProfile(profiles[current] ? current : '');
   refreshHistoryProfileOptions();
 }
