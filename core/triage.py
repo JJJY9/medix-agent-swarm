@@ -257,7 +257,24 @@ def _trailing_negation_in_clause(
     limit = len(text)
     while boundary < limit and text[boundary] not in "，。；！？,.!?;\n":
         boundary += 1
-    return _trailing_negation_covers(text[end:boundary])
+    if not _trailing_negation_covers(text[end:boundary]):
+        return False
+    # 后续分句的复发描述撤销后置否定：「胸痛没有了，现在又疼了」
+    # （第一百三十四轮 [3]）
+    follow_end = boundary
+    sentences = 0
+    while follow_end < limit and sentences < 2:
+        if text[follow_end] in "。！？!?\n":
+            sentences += 1
+        follow_end += 1
+    follow = text[boundary:follow_end]
+    if re.search(
+        r"(?:又|再次|重新|复发|又开始|又出现|又发作)"
+        r"(?:疼|痛|犯|发作|出现|开始|来|了)?",
+        follow,
+    ):
+        return False
+    return True
 
 
 def _is_negated_with_trailing(prefix: str, suffix: str) -> bool:
@@ -470,7 +487,9 @@ def _pregnancy_evidence(text: str) -> bool:
     if _PREGNANCY_EVIDENCE_RE.search(text):
         return True
     for match in _BARE_STRIP_EVIDENCE_RE.finditer(text):
-        window = text[max(0, match.start() - 12):match.start()]
+        window = text[
+            max(0, match.start() - 20):match.end() + 20
+        ]
         if _NON_PREGNANCY_STRIP_CONTEXT_RE.search(window):
             continue
         return True
@@ -569,7 +588,7 @@ _COLLOQUIAL_BLEEDING_RE = re.compile(
     r"[^，。；,;！!？?\n]{0,6}"
     r"(?<![贫缺抽验查化测尿])"
     r"血(?!常规|压|糖|脂|型|沉|氧|液|管|检|培养|友|蛋白|小板|栓|肿|红蛋白|红素|细胞|尿)"
-    r"|(?:有一点|有一些|有点|有些|少量|少许|带有?|擦到|看到|见到|"
+    r"|(?:有一点|一点点|一点|一丁点|几滴|有一些|有点|有些|少量|少许|带有?|擦到|看到|见到|"
     r"流了?|出了?|有)"
     r"[^，。；,;！!？?\n]{0,3}"
     r"(?<![贫缺抽验查化测尿])"
@@ -1651,6 +1670,11 @@ _DEFINITION_ACUTE_CUES = (
     "像石头", "像刀割", "针扎", "压着", "翻白眼",
     "左侧", "右侧", "左边", "右边", "左胸", "右胸",
     "左肩", "右肩", "胸前区",
+    # 口语放射与夜间痛醒同样是高危 ACS 描述
+    # （第一百三十四轮 [2]）
+    "到后背", "后背", "连着", "牵扯", "窜",
+    "疼醒", "痛醒", "疼得睡不着", "痛得睡不着",
+    "不敢大口喘气",
 )
 
 

@@ -596,9 +596,11 @@ def test_degraded_swarm_summary_skipped():
 
 def test_frontend_round58_guards():
     app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    send_start = app_js.index(
+        "async function send(question, composerSubmit = false)"
+    )
     send = app_js[
-        app_js.index("async function send(question, composerSubmit = false)"):
-        app_js.index("async function send(question, composerSubmit = false)") + 8600
+        send_start:app_js.index("async function retryAfterReconnect", send_start)
     ]
     # 首屏恢复等待后的会话接管复核与恢复失败处理
     assert "const takeover = Boolean(" in send
