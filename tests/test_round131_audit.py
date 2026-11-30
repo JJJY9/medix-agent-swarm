@@ -354,11 +354,11 @@ def test_web_resolve_rename_syncs_draft_and_inflight():
     start = source.index("async function resolveRenamedActiveProfile()")
     end = source.index("async function initProfiles()", start)
     body = source[start:end]
-    assert "updateInflightQuestionProfile(stored, data.name);" in body
-    assert "updateDraftProfile(stored, data.name);" in body
-    assert body.index("updateInflightQuestionProfile") < body.index(
-        "setActiveProfile(data.name)"
-    )
+    assert "updateInflightQuestionProfile(name, data.name);" in body
+    assert "updateDraftProfile(name, data.name);" in body
+    assert body.index(
+        "updateInflightQuestionProfile(name, data.name);"
+    ) < body.index("setActiveProfile(data.name)")
 
 
 # ---------------------------------------------------------------- [13]

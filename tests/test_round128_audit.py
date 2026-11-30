@@ -460,6 +460,7 @@ def test_web_deleted_profile_clears_context():
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     assert "所选档案已不存在，已清空补充信息，请重新选择档案" in source
     start = source.index("function refreshProfileOptions(")
-    seg = source[start:start + 1400]
+    # round132 在外删分支增加了草稿/在途哨兵同步：窗口相应放宽
+    seg = source[start:start + 2200]
     assert "markContextCleared();" in seg
     assert "applyPatientContext({});" in seg

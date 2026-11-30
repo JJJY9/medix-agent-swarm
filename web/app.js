@@ -22682,25 +22682,68 @@ async function migrateLegacyProfiles() {
 async function resolveRenamedActiveProfile() {
   // 跨标签页/设备改名：本地仍存旧名时先向服务端解析改名链，
   // 命中则切换为新名并保留表单，避免被当成「档案已删除」清场
-  // （第一百三十轮 [14]）
+  // （第一百三十轮 [14]）。解析范围覆盖活动档案、草稿、在途
+  // 主诉与暂存槽：其它档案被改名后其草稿/在途也不能永久被拦截
+  // （第一百三十二轮 [13]）
   const stored = readStoredProfile();
-  if (!stored || profilesCache[stored]) return;
+  const candidates = new Set();
+  const addCandidate = (name) => {
+    const text = String(name || '').trim();
+    if (
+      !text
+      || text === DELETED_DRAFT_PROFILE
+      || profilesCache[text]
+    ) {
+      return;
+    }
+    candidates.add(text);
+  };
+  addCandidate(stored);
   try {
-    const res = await fetch(
-      `/api/profiles/resolve?name=${encodeURIComponent(stored)}`
-    );
-    if (!res.ok) return;
-    const data = await res.json().catch(() => ({}));
-    if (data && data.renamed && data.name && profilesCache[data.name]) {
-      // 草稿与在途主诉的档案归属同步改名，否则发送/刷新恢复
-      // 会按旧名判定「档案已不存在」并拦截或丢弃
-      // （第一百三十一轮 [12]）
-      updateInflightQuestionProfile(stored, data.name);
-      updateDraftProfile(stored, data.name);
-      setActiveProfile(data.name);
+    addCandidate(safeSessionGet(DRAFT_PROFILE_KEY));
+  } catch {
+    // 隐私模式忽略
+  }
+  try {
+    const raw = safeSessionGet(INFLIGHT_QUESTION_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed) addCandidate(parsed.profile);
     }
   } catch {
-    // 网络失败保持原状，由恢复流程处理
+    // 损坏记录忽略
+  }
+  for (const record of readOtherInflightRecords()) {
+    addCandidate(record && record.profile);
+  }
+  for (const key of deferredDraftStorageKeys()) {
+    try {
+      const payload = JSON.parse(safeSessionGet(key) || 'null');
+      if (payload) addCandidate(payload.profile);
+    } catch {
+      // 损坏记录忽略
+    }
+  }
+  for (const name of candidates) {
+    try {
+      const res = await fetch(
+        `/api/profiles/resolve?name=${encodeURIComponent(name)}`
+      );
+      if (!res.ok) continue;
+      const data = await res.json().catch(() => ({}));
+      if (
+        !(data && data.renamed && data.name && profilesCache[data.name])
+      ) {
+        continue;
+      }
+      // 草稿/在途/暂存槽的档案归属同步改名，否则发送/刷新恢复
+      // 会按旧名判定「档案已不存在」并拦截或丢弃
+      updateInflightQuestionProfile(name, data.name);
+      updateDraftProfile(name, data.name);
+      if (name === stored) setActiveProfile(data.name);
+    } catch {
+      // 网络失败保持原状，由恢复流程处理
+    }
   }
 }
 
@@ -22825,7 +22868,11 @@ function refreshProfileOptions(selected = undefined) {
   if (desired === undefined && current && !profiles[current]) {
     // 存储/选中的档案已不存在（在其它标签页或设备被删除）：清掉
     // 表单与补充信息，避免旧患者数据以「未指定档案」写进新会话
-    // （第一百二十八轮 [12]）
+    // （第一百二十八轮 [12]）。草稿/在途主诉同步写入已删除哨兵：
+    // 同名档案复建后旧患者草稿不能混进新档案
+    // （第一百三十二轮 [12]）
+    updateDraftProfile(current, '');
+    updateInflightQuestionProfile(current, '');
     applyPatientContext({});
     markContextCleared();
     setVitals('warn', '所选档案已不存在，已清空补充信息，请重新选择档案');
@@ -23578,10 +23625,55 @@ function preserveDraftProfile(profile, text) {
   }, 260);
 }
 
+function deferredDraftStorageKeys() {
+  // 暂存槽 key 带会话编号，无法从固定 key 读出：遍历 sessionStorage
+  const keys = [];
+  try {
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const key = sessionStorage.key(i);
+      if (key && key.indexOf('medix.deferredDraft.') === 0) {
+        keys.push(key);
+      }
+    }
+  } catch {
+    // 隐私模式忽略
+  }
+  return keys;
+}
+
+function updateDeferredDraftProfiles(oldName, newName) {
+  // 暂存槽草稿的档案归属随改名/删除同步：否则回到原会话时
+  // 草稿按旧档案名被拦截或错记到新档案（第一百三十二轮 [16]）
+  const oldKey = String(oldName || '');
+  const replacement = newName || DELETED_DRAFT_PROFILE;
+  for (const key of deferredDraftStorageKeys()) {
+    let payload = null;
+    try {
+      payload = JSON.parse(safeSessionGet(key) || 'null');
+    } catch {
+      payload = null;
+    }
+    if (
+      !payload
+      || typeof payload !== 'object'
+      || String(payload.profile || '') !== oldKey
+    ) {
+      continue;
+    }
+    payload.profile = replacement;
+    try {
+      safeSessionSet(key, JSON.stringify(payload));
+    } catch {
+      // 隐私模式忽略
+    }
+  }
+}
+
 function updateDraftProfile(oldName, newName) {
   // 重命名/删除档案时同步草稿的档案归属：否则输入框里的草稿
   // 会被误判为旧档案（已不存在）并持续拦截发送。删除时写哨兵值：
   // 直接移除会让下一次选档案把旧患者主诉改记成新档案草稿
+  updateDeferredDraftProfiles(oldName, newName);
   try {
     const stored = safeSessionGet(DRAFT_PROFILE_KEY);
     const memoryMatches = draftProfileMemory === oldName;
@@ -24257,6 +24349,11 @@ function consumeDeferredDraftForSession(targetId) {
   safeSessionRemove('medix.deferredDraft.' + targetId);
   els.input.value = payload.text;
   draftProfileMemory = payload.profile || null;
+  // 注入的草稿属于原会话档案：主草稿槽同步归属，避免按当前
+  // 新档案放行旧患者文本（第一百三十二轮 [16]）
+  if (payload.profile) {
+    safeSessionSet(DRAFT_PROFILE_KEY, payload.profile);
+  }
   autoGrow();
 }
 

@@ -455,7 +455,10 @@ def _recent_amenorrhea_positive(text: str) -> bool:
 #: 其它明确的妊娠证据：验孕阳性、自然流产/流产了；血/尿 HCG 阳性、
 #: 「两道杠/一深一浅」等口语写法；「自然流产史」是既往史，不算当前妊娠
 _PREGNANCY_EVIDENCE_RE = re.compile(
-    r"(?:(?:(?:验孕|早孕)(?:棒|试纸)?|(?<!排卵)试纸)(?:呈|显示)?"
+    r"(?:(?:(?:验孕|早孕)(?:棒|试纸)?|"
+    r"(?<!排卵)(?<!新冠)(?<!抗原)(?<!血糖)(?<!尿糖)"
+    r"(?<!甲流)(?<!乙流)(?<!乙肝)(?<!梅毒)(?<!HIV)试纸)"
+    r"(?:呈|显示)?"
     r"(?:阳性|弱阳性|浅阳性|两条杠|两道杠|双杠|一深一浅)|"
     r"胎心(?:搏动)?|胎芽|胎停|"
     r"(?:血|血清|尿|β-?|b-?)?\s*hcg\s*(?:呈|显示|为)?\s*(?:阳性|升高)|"
@@ -2621,6 +2624,12 @@ def _severity_follow_clause(text_follow: str) -> bool:
                 cue in text_follow
                 for cue in _CURRENT_COURSE_CUES
             )
+            # 「胸痛是什么病，压榨性的疼」：定义问句之后的 ACS
+            # 修饰同样是患者证据（第一百三十二轮 [1]）
+            or any(
+                cue in text_follow
+                for cue in _DEFINITION_ACUTE_CUES
+            )
             # 「出了好多汗/浑身是汗」不含字面「出汗」cue，
             # 但强度出汗本身就是患者证据（第九十九轮 [3]）
             or _sweat_intensity_positive(text_follow)
@@ -3095,11 +3104,21 @@ def _has_head_trauma(text: str) -> bool:
 #: 「我也有一只猫」「我也有高血压」不能把家属的药名算到患者头上
 _CONTINUATION_USE_RE = re.compile(
     r"我[^，。；;?？]{0,6}?"
-    r"(?:也|同样|都|跟他(?:们)?(?:一样|一起)?|跟她(?:们)?(?:一样|一起)?|"
+    # 「我也在吃」与「我还在吃/仍在吃/一直吃/继续吃」都是患者
+    # 本人对同一药物的续用（第一百三十二轮 [2]）
+    r"(?:也|同样|都|还(?:在)?|仍(?:在|然)?|一直(?:在)?|继续(?:在)?|"
+    r"跟他(?:们)?(?:一样|一起)?|跟她(?:们)?(?:一样|一起)?|"
     r"和他(?:们)?(?:一样|一起)?|和她(?:们)?(?:一样|一起)?|"
     r"跟他们一样|跟她们一样)"
     r"[^，。；;?？]{0,8}?(?:在|还|一直)?\s*"
     r"(?:吃|服用|服|用)([^，。；;?？]{0,16})"
+)
+#: 英文续用：I also/still take it（第一百三十二轮 [2]）
+_CONTINUATION_USE_EN_RE = re.compile(
+    r"\bi\s+(?:also|still|too)\s+"
+    r"(?:take|use|took|am\s+taking|am\s+on)\s*"
+    r"([^,.!?;]{0,24})",
+    re.I,
 )
 _CONTINUATION_ALLERGY_RE = re.compile(
     r"我[^，。；;?？]{0,6}?"
@@ -3136,6 +3155,11 @@ def continuation_object_matches(obj: str, clause: str) -> bool:
     if (
         not obj
         or obj in ("药", "药物", "这种", "那种", "这些", "那些")
+        # 英文代词宾语（I also take it/them/the same）同样指向前药
+        # （第一百三十二轮 [2]）
+        or obj.lower() in (
+            "it", "them", "this", "that", "the same", "same", "one",
+        )
         or any(word in obj for word in _PRONOUN_OBJECTS)
     ):
         return True
@@ -3153,7 +3177,10 @@ def continuation_same_as_clause(follow: str, clause: str) -> bool:
         return False
     if _CONTINUATION_SAME_RE.search(follow):
         return True
-    for pattern in (_CONTINUATION_USE_RE, _CONTINUATION_ALLERGY_RE):
+    for pattern in (
+        _CONTINUATION_USE_RE, _CONTINUATION_ALLERGY_RE,
+        _CONTINUATION_USE_EN_RE,
+    ):
         match = pattern.search(follow)
         if match and continuation_object_matches(match.group(1), clause):
             return True
@@ -3973,7 +4000,7 @@ def _stop_clause_names_other_drug(
             r"(?:停用|停药|停了|停的|停掉|停掉了|停服|停止服用|不吃了?)"
             r"\s*(?:了)?\s*"
             r"([一-龥A-Za-z]{2,8}?)"
-            r"(?=\s*(?:[0-9一二两三四五六七八九十半几]+(?:个)?"
+            r"(?=\s*(?:[0-9一二两三四五六七八九十半几零]+(?:个)?"
             r"(?:多)?(?:年|月|天|周|日|星期)|半年(?:多)?|大半年|多月|"
             r"多年|很久|好久|了|，|。|；|$))",
             clause,
@@ -5576,10 +5603,13 @@ _ADULT_CHILD_TERMS = (
 )
 #: 孩子称谓前允许的时间/程度铺垫（「今天孩子发烧」「最近宝宝咳嗽」）
 _ADULT_CHILD_SUBJECT_PREFIX_RE = re.compile(
-    r"^\s*(?:(?:今天|今日|昨天|昨晚|前天|大前天|明天|"
-    r"上周|这周|本周|周末|上周末|"
-    r"早上|上午|中午|下午|晚上|夜里|凌晨|睡前|今早|"
+    r"^\s*(?:(?:今天|今日|昨天|昨晚|昨夜|前天|大前天|明天|"
+    r"(?:上|这|本)?周[一二三四五六日天]|周末|上周末|"
+    r"早上|上午|中午|下午|晚上|夜里|半夜|深夜|傍晚|清晨|"
+    r"凌晨|一大早|睡前|今早|今晨|"
+    r"[0-9一二两三四五六七八九十]+点(?:多|半)?|"
     r"刚才|刚刚|最近|近来|近期|这几天|这两天|最近几天)"
+    r"(?:起来|醒来)?(?:发现|看到|看见)?"
     r"(?:的|这|那)?\s*[，,]?\s*)*$"
 )
 #: 「我的宝宝/我家孩子」等定语前缀同样是家属
