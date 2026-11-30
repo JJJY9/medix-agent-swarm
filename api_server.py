@@ -20141,6 +20141,23 @@ async def list_profile_names():
     return {"profiles": names}
 
 
+@app.get("/api/profiles/resolve")
+async def resolve_profile_name(name: str = ""):
+    """把已改名档案的旧名称解析到新名称（跨标签页改名识别）。"""
+    from memory import get_session_store
+
+    raw = str(name or "").strip()
+    if not raw or len(raw) > 40:
+        return {"name": "", "renamed": False}
+    store = get_session_store()
+    resolved = await asyncio.to_thread(
+        store.resolve_profile_alias, raw
+    )
+    if not resolved or resolved == raw:
+        return {"name": resolved or "", "renamed": False}
+    return {"name": resolved, "renamed": True}
+
+
 @app.patch("/api/sessions/{session_id}/tags")
 async def set_session_tags(session_id: str, request: TagsRequest):
     """覆盖会话标签（最多 5 个，每个最长 20 字）。"""

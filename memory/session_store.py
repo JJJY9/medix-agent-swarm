@@ -206,6 +206,7 @@ IMPORT_TAIL_COLUMNS = {
     "care_items": ("last_done_at", "next_due_at", "active"),
     "visit_records": (
         "facility", "advice", "prescription", "next_followup_date",
+        "note",
     ),
     "conditions": ("icd10", "status", "severity", "note"),
     "reminders": ("note", "advance_days", "repeat_days", "repeat_until", "done"),
@@ -5521,7 +5522,7 @@ class SessionStore:
             row_profile = str(match_where[1][0])
         if (
             raw_id <= 0
-            and backup_tails
+            and (backup_tails or backup_contents)
             and backup_profiles
             and created_at_value
         ):
@@ -5550,7 +5551,7 @@ class SessionStore:
                 )
             synth_match = None
             synth_fallback = None
-            for synth_id in backup_tails:
+            for synth_id in (backup_tails or backup_profiles):
                 if str(backup_created.get(synth_id) or "") != created_key:
                     continue
                 if _normalize_profile_name(
@@ -6338,7 +6339,7 @@ class SessionStore:
             if row is not None:
                 return True
             if (
-                table == "conditions"
+                table in ("conditions", "visit_records")
                 and _candidate_content_matches_backup(candidate)
                 and _candidate_edited(candidate)
             ):
@@ -6652,7 +6653,7 @@ class SessionStore:
                 ) != expected:
                     continue
                 if (
-                    table == "conditions"
+                    table in ("conditions", "visit_records")
                     and tail_columns
                     and want_tail is not None
                 ):
@@ -11282,6 +11283,16 @@ class SessionStore:
                     metric_valid_rows, IMPORT_LIST_LIMITS["health_metrics"],
                     "health_metrics",
                 )
+                #: 本备份内各读数的创建时间集合：本地内容相同但创建时间
+                #: 属于本备份其它行的读数不是「跨来源已存在」证据
+                #: （第一百三十轮 [3]）
+                metric_backup_created = {
+                    str(value or "")[:40]
+                    for value in (
+                        metric_backup_meta.get("created") or {}
+                    ).values()
+                    if str(value or "").strip()
+                }
                 for raw in self._import_rows(
                     "health_metrics", raw_metrics,
                     IMPORT_LIST_LIMITS["health_metrics"],
@@ -11428,15 +11439,13 @@ class SessionStore:
                         # 内容计数兜底：跨来源恢复（创建时间不同）按
                         # 内容数量判重，同一条读数不重复插入
                         if metric_key not in existing_metric_counts:
-                            count_row = self._conn.execute(
-                                """
-                                SELECT COUNT(*) AS total FROM health_metrics
-                                 WHERE profile = ? AND metric = ?
-                                   AND measured_at = ?
-                                   AND value1 = ?
-                                   AND IFNULL(value2, -1) = IFNULL(?, -1)
-                                   AND note = ? AND context = ?
-                                """,
+                            count_rows = self._conn.execute(
+                                "SELECT created_at FROM health_metrics"
+                                " WHERE profile = ? AND metric = ?"
+                                "   AND measured_at = ?"
+                                "   AND value1 = ?"
+                                "   AND IFNULL(value2, -1) = IFNULL(?, -1)"
+                                "   AND note = ? AND context = ?",
                                 (
                                     normalized["profile"],
                                     normalized["metric"],
@@ -11446,9 +11455,12 @@ class SessionStore:
                                     normalized["note"],
                                     normalized["context"],
                                 ),
-                            ).fetchone()
-                            existing_metric_counts[metric_key] = int(
-                                count_row["total"] if count_row else 0
+                            ).fetchall()
+                            existing_metric_counts[metric_key] = sum(
+                                1
+                                for count_row in count_rows
+                                if str(count_row["created_at"] or "")[:40]
+                                not in metric_backup_created
                             )
                         seen = imported_metric_counts.get(metric_key, 0)
                         imported_metric_counts[metric_key] = seen + 1
@@ -13471,12 +13483,14 @@ class SessionStore:
                                 "COALESCE(facility, '') = ?"
                                 " AND COALESCE(advice, '') = ?"
                                 " AND COALESCE(prescription, '') = ?"
-                                " AND COALESCE(next_followup_date, '') = ?",
+                                " AND COALESCE(next_followup_date, '') = ?"
+                                " AND COALESCE(note, '') = ?",
                                 (
                                     normalized["facility"],
                                     normalized["advice"],
                                     normalized["prescription"],
                                     normalized["next_followup_date"],
+                                    normalized["note"],
                                 ),
                             ),
                             backup_group_size=visit_group_sizes.get(
@@ -15257,7 +15271,7 @@ class SessionStore:
                                 self._conn.execute(
                                     "DELETE FROM reminders"
                                     " WHERE id = ? AND done = 0"
-                                    " AND appointment_id = ?",
+                                    " AND appointment_id IN (0, ?)",
                                     (
                                         target,
                                         int(followup_appointment_id),
@@ -18017,14 +18031,33 @@ class SessionStore:
                         except ValueError:
                             day_delta = None
                     pending_due_rows = self._conn.execute(
-                        "SELECT id, due_at FROM reminders"
+                        "SELECT id, due_at, note FROM reminders"
                         " WHERE done = 0 AND appointment_id = ?",
                         (int(appointment_id),),
                     ).fetchall()
                     updated_count = 0
                     for due_row in pending_due_rows:
+                        note_text = str(due_row["note"] or "")
+                        auto_followup_note = re.match(
+                            r"^(?:复诊|就诊)\s*\d{4}-\d{2}-\d{2}",
+                            note_text,
+                        ) is not None
                         shifted_due = ""
-                        if day_delta:
+                        if auto_followup_note and new_day:
+                            # 自动复诊/就诊文案的提醒与预约日绑定：
+                            # 按新日期重算，避免历史钳制后的偏移继续
+                            # 平移（第一百三十轮 [13]）
+                            try:
+                                new_date = datetime.fromisoformat(
+                                    new_day
+                                ).date()
+                                shifted_due = max(
+                                    new_date - timedelta(days=1),
+                                    datetime.now().date(),
+                                ).strftime("%Y-%m-%d")
+                            except (ValueError, OverflowError):
+                                shifted_due = ""
+                        elif day_delta:
                             raw_due = str(due_row["due_at"] or "")
                             try:
                                 due_day = datetime.fromisoformat(

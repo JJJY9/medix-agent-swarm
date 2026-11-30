@@ -2063,15 +2063,22 @@ def _clean_complaint_clause(
                     or _colloquial_bleeding_positive(stripped)
                 )
             )
-            # 孕产相关主诉无论是否有前文语境都按真实主诉保留，
-            # 与「是什么病」后缀分支同口径（第一百二十九轮 [1]）
-            or any(term in stripped for term in PREGNANCY_TERMS)
-            or any(
-                term in stripped
-                for term in PREGNANCY_BLEEDING_TERMS
+            # 孕产相关主诉（症状在先）无论是否有前文语境都按真实
+            # 主诉保留；前置定义问句「什么病会引起/导致…」仍按
+            # 科普丢弃（第一百二十九轮 [1]、第一百三十轮 [12]）
+            or (
+                mid_q is not None
+                and (
+                    any(term in stripped for term in PREGNANCY_TERMS)
+                    or any(
+                        term in stripped
+                        for term in PREGNANCY_BLEEDING_TERMS
+                    )
+                    or _PREGNANCY_BLEEDING_RE.search(stripped)
+                    is not None
+                    or _colloquial_bleeding_positive(stripped)
+                )
             )
-            or _PREGNANCY_BLEEDING_RE.search(stripped) is not None
-            or _colloquial_bleeding_positive(stripped)
             # 多症状并列与客观读数不是纯科普：与「是什么病」后缀
             # 分支同口径（第一百二十三轮 [1]）
             or _definition_multi_symptom(stripped)
@@ -3513,13 +3520,16 @@ _RECENT_NO_EAT_PATTERN = re.compile(
     r"[^，。；;,.!?！？\n]{0,6}?(?:开始|就|才|已经?)?\s*"
     r"(?:不吃|不吃了|不再吃|不再服用)"
     # 后置时长：华法林不吃了三天了（第一百二十八轮 [2]）；
-    # 天/日只认 ≤14 天、周只认 ≤2 周，更久按远期停药
-    # （第一百二十九轮 [14]）
+    # 天/日只认 ≤14 天（含两三天/三四天范围）、周只认 ≤2 周
+    # （含一周半/半周），更久按远期停药（第一百二十九/一百三十轮）
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
     r"(?:1[0-4]|[1-9]|[一二两三四五六七八九十]|十[一二三四]?|"
-    r"半|几|好几)\s*(?:天|日)(?:了)?"
+    r"[一二两三四五六七八九][一二两三四五六七八九]|半|几|好几)"
+    r"\s*(?:天|日)(?:了)?"
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
-    r"(?:[12]|[一两二])\s*(?:个)?\s*(?:周|星期)(?!半)(?:了)?"
+    r"(?:(?:1|一)\s*(?:个)?\s*(?:周|星期|礼拜)\s*(?:半)?"
+    r"|半\s*(?:个)?\s*(?:周|星期|礼拜)"
+    r"|(?:2|两|二)\s*(?:个)?\s*(?:周|星期|礼拜)(?!半))(?:了)?"
 )
 #: 剂量片段（3mg/10毫升/每日一次等）：停药片挂在剂量后时归前药
 _TRIAGE_DOSE_FRAGMENT_RE = re.compile(
@@ -3528,11 +3538,15 @@ _TRIAGE_DOSE_FRAGMENT_RE = re.compile(
     r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
     r"颗|枚|贴|吸)"
     r"(?:\s*/\s*(?:日|天|次))?"
-    r"(?:\s*(?:每日|每天|每晚|每早|每周|一天|一日)\s*"
-    r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)?"
+    r"(?:\s*(?:每日|每天|每晚|每早|每周|每次|隔天|隔日|每两天|"
+    r"一天|一日)\s*"
+    r"(?:[一二两三四五六七八九十0-9]+(?:\.[0-9]+)?|半)\s*"
+    r"(?:次|片|粒|颗)?"
     r"|qd|bid|tid|qn)?"
-    r"|(?:每日|每天|每晚|每早|每周|一天|一日)\s*"
-    r"[一二两三四五六七八九十0-9]*\s*(?:次|片|粒|颗)"
+    r"|(?:每日|每天|每晚|每早|每周|每次|隔天|隔日|每两天|"
+    r"一天|一日)\s*"
+    r"(?:[一二两三四五六七八九十0-9]+(?:\.[0-9]+)?|半)\s*"
+    r"(?:次|片|粒|颗)"
     r"|qd|bid|tid|qn"
     r")$",
     re.IGNORECASE,
@@ -4959,6 +4973,14 @@ def _active_medical_text(
         clause = clause.strip()
         if not clause:
             continue
+        if (
+            not child_patient
+            and _adult_bare_child_clause(clause)
+            and not re.search(r"(?:出生|生下|产后|生完|生了)", clause)
+        ):
+            # 成人档案下「我的宝宝吃华法林/宝宝停药」是家属用药
+            # （第一百三十轮 [15]）
+            continue
         if any(marker in clause for marker in _FAMILY_HISTORY_MARKERS):
             # 病史提取不做宾语剥离：「陪我妈化疗/照顾我爸吃药」不是
             # 患者本人在用药
@@ -4974,17 +4996,7 @@ def _active_medical_text(
                 continue
             elif _has_patient_subject(clause) and not (
                 not child_patient
-                and any(
-                    term in clause
-                    for term in (
-                        "孩子", "小孩", "宝宝", "娃", "大宝", "二宝",
-                    )
-                )
-                and "我" not in clause
-                and not any(
-                    term in clause
-                    for term in ("本人", "患者", "患儿")
-                )
+                and _adult_bare_child_clause(clause)
             ):
                 # 「我和我爸都吃华法林/都在化疗」：患者是并列主语，
                 # 不能因为家属称谓整句丢弃；成人档案下「孩子在吃
@@ -5548,18 +5560,53 @@ _PATIENT_SUBJECT_SAFE = (
 )
 
 
+_ADULT_CHILD_TERMS = (
+    "孩子", "小孩", "宝宝", "娃", "大宝", "二宝",
+)
+#: 孩子称谓前允许的时间/程度铺垫（「今天孩子发烧」「最近宝宝咳嗽」）
+_ADULT_CHILD_SUBJECT_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:今天|今日|昨天|昨晚|今早|刚才|刚刚|最近|近来|"
+    r"这几天|这两天|最近几天)\s*[，,]?\s*)*$"
+)
+#: 「我的宝宝/我家孩子」等定语前缀同样是家属
+_ADULT_CHILD_POSSESSIVE_RE = re.compile(
+    r"(?:我|俺)(?:的)?(?:家(?:里)?(?:的)?)?\s*$"
+)
+
+
 def _adult_bare_child_clause(clause: str) -> bool:
-    """成人档案下以裸「孩子/小孩/宝宝」为主语的家属分句。"""
-    return (
-        any(
-            term in clause
-            for term in ("孩子", "小孩", "宝宝", "娃", "大宝", "二宝")
-        )
-        and "我" not in clause
-        and not any(
-            term in clause for term in ("本人", "患者", "患儿")
-        )
+    """成人档案下以「孩子/孩子」为主语的家属分句。
+
+    只在孩子称谓作分句主语（「孩子发烧」「我的宝宝咳嗽」
+    「今天孩子头磕到桌角」）时成立；「哄孩子时头撞到柜子」
+    「带孩子/给孩子喂奶」这类患者本人作动作主语的照护语境
+    仍属于患者（第一百三十轮 [1][5][15]）。
+    """
+    text = clause.strip()
+    if not text:
+        return False
+    if any(term in text for term in ("本人", "患者", "患儿")):
+        return False
+    # 剥离「我的宝宝/我家孩子/我孩子」等定语前缀后，句子里仍有独立
+    # 的「我」则是并列/患者主语（我和孩子都吃华法林）
+    text = re.sub(
+        r"(?:我|俺)(?:的)?(?:家(?:里)?(?:的)?)?\s*"
+        r"(?=(?:孩子|小孩|宝宝|娃|大宝|二宝))",
+        "",
+        text,
     )
+    if "我" in text:
+        return False
+    for term in _ADULT_CHILD_TERMS:
+        start = text.find(term)
+        while start != -1:
+            before = text[:start]
+            if _ADULT_CHILD_SUBJECT_PREFIX_RE.match(before) or (
+                _ADULT_CHILD_POSSESSIVE_RE.search(before)
+            ):
+                return True
+            start = text.find(term, start + len(term))
+    return False
 
 
 def _strip_family_narration(

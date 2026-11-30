@@ -22387,6 +22387,9 @@ let profilesCache = Object.create(null);
 // 使用它，避免把刚改名的档案当成已删除而清空补充信息
 // （第一百二十九轮 [12]）
 let pendingRenamedProfile = '';
+// 发起重命名时的选择序号：期间用户切换档案则标记失效
+// （第一百三十轮 [11]）
+let pendingRenamedProfileSeq = -1;
 let activeProfileName = '';
 
 function readPatientContext() {
@@ -22650,10 +22653,31 @@ async function migrateLegacyProfiles() {
   if (migrated) await fetchProfiles();
 }
 
+async function resolveRenamedActiveProfile() {
+  // 跨标签页/设备改名：本地仍存旧名时先向服务端解析改名链，
+  // 命中则切换为新名并保留表单，避免被当成「档案已删除」清场
+  // （第一百三十轮 [14]）
+  const stored = readStoredProfile();
+  if (!stored || profilesCache[stored]) return;
+  try {
+    const res = await fetch(
+      `/api/profiles/resolve?name=${encodeURIComponent(stored)}`
+    );
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    if (data && data.renamed && data.name && profilesCache[data.name]) {
+      setActiveProfile(data.name);
+    }
+  } catch {
+    // 网络失败保持原状，由恢复流程处理
+  }
+}
+
 async function initProfiles() {
   try {
     await fetchProfiles();
     await migrateLegacyProfiles();
+    await resolveRenamedActiveProfile();
     refreshProfileOptions();
   } catch {
     // 服务暂不可用时不阻塞主界面；恢复后刷新页面即可重新加载
@@ -22741,8 +22765,14 @@ function refreshProfileOptions(selected = undefined) {
   let desired = selected;
   if (desired === undefined && pendingRenamedProfile) {
     const renamed = pendingRenamedProfile;
+    const renamedSeq = pendingRenamedProfileSeq;
     pendingRenamedProfile = '';
-    if (profiles[renamed]) desired = renamed;
+    pendingRenamedProfileSeq = -1;
+    // 期间用户已切换档案（或在其它路径刷新过）：标记失效，
+    // 不能把用户新选的档案改回重命名名（第一百三十轮 [11]）
+    if (renamedSeq === profileSelectionSeq && profiles[renamed]) {
+      desired = renamed;
+    }
   }
   const current = desired === undefined
     ? (els.profileSelect.value || activeProfileName || readStoredProfile())
@@ -22861,9 +22891,10 @@ async function renamePatientProfile() {
     // 会因档案名不符把整段主诉静默丢弃
     updateInflightQuestionProfile(name, data.name);
     updateDraftProfile(name, data.name);
-    // 通知档案刷新使用新名字，避免「旧名字已不存在」清空表单
-    // （第一百二十九轮 [12]）
+    // 通知档案刷新使用新名字，避免「旧名字已不存在」清空表单；
+    // 标记携带发起时的选择序号（第一百二十九轮 [12]、第一百三十轮 [11]）
     pendingRenamedProfile = data.name;
+    pendingRenamedProfileSeq = opSeq;
     await initProfiles();
     if (profileSelectionSeq !== opSeq) {
       // 请求期间用户已切换档案：不能用旧操作的完成回调覆盖
@@ -22876,6 +22907,8 @@ async function renamePatientProfile() {
     loadHomeGlance();
     setVitals('idle', '档案已重命名');
   } catch (err) {
+    pendingRenamedProfile = '';
+    pendingRenamedProfileSeq = -1;
     window.alert(`重命名档案失败：${err.message || err}`);
   }
 }
@@ -22941,6 +22974,10 @@ async function deletePatientProfile() {
 async function applySelectedProfile() {
   const name = els.profileSelect.value;
   const previous = activeProfileName;
+  // 用户主动换档：放弃未消费的重命名刷新标记，避免之后的
+  // 重连/备份刷新把档案改回重命名后的名字（第一百三十轮 [11]）
+  pendingRenamedProfile = '';
+  pendingRenamedProfileSeq = -1;
 
   if (name === previous) {
     if (name && readProfiles()[name]) {
