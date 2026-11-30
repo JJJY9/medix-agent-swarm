@@ -562,5 +562,10 @@ def test_frontend_round44_guards():
     ]
     assert "if (sendInFlight)" in submit_block
 
-    # 刷新时若待重置标记命中，共享会话指针保持失效
-    assert "if (sessionId) safeStorageRemove('medix.session');" in app_js
+    # 刷新时若待重置标记命中，共享会话指针保持失效；仅在它仍指向
+    # 被放弃的会话时删除，避免误删其它标签页的指针（round131 [17]）
+    assert (
+        "if (sessionId && safeStorageGet('medix.session') === sessionId) {"
+        in app_js
+    )
+    assert "safeStorageRemove('medix.session');" in app_js

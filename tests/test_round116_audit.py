@@ -476,6 +476,8 @@ def test_web_launch_new_session_waits():
     assert "pendingLaunchNewSession" in source
     assert "resolveLaunchNewSession(Boolean(created));" in source
     start = source.index("async function send(")
-    block = source[start:start + 1400]
+    block = source[
+        start:source.index("async function retryAfterReconnect", start)
+    ]
     assert "await Promise.race([" in block
     assert "pendingLaunchNewSession" in block

@@ -290,7 +290,7 @@ def test_open_session_clears_deleted_persisted_id():
         app_js.index("function clearDeletedSession("):
         app_js.index("function clearDeletedSession(") + 900
     ]
-    assert "clearPersistedSessionId()" in helper
+    assert "clearPersistedSessionId(id)" in helper
 
 
 def test_bulk_requests_are_chunked():

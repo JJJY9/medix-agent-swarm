@@ -552,7 +552,7 @@ def test_restore_session_handles_deleted_404():
         app_js.index("function clearDeletedSession("):
         app_js.index("function clearDeletedSession(") + 900
     ]
-    assert "clearPersistedSessionId()" in helper
+    assert "clearPersistedSessionId(id)" in helper
     assert "setSessionUrl(null)" in helper
 
 
