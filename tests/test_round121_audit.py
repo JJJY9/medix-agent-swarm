@@ -460,7 +460,9 @@ def test_web_launch_new_session_not_switch():
         ROOT / "web" / "app.js"
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     start = source.index("async function send(")
-    block = source[start:start + 1600]
+    block = source[
+        start:source.index("async function retryAfterReconnect", start)
+    ]
     assert "launchedNewSession" in block
     assert "!launchedNewSession" in block
 

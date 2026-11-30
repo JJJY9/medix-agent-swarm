@@ -419,7 +419,7 @@ def test_session_flow_guards_are_present():
         )
     ]
     assert "if (pendingSessionReset)" in send_body
-    assert "clearPersistedSessionId()" in send_body
+    assert "clearPersistedSessionId(resetSession)" in send_body
     assert "setPendingSessionReset(false)" in send_body
 
 

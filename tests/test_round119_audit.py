@@ -312,7 +312,9 @@ def _app_js():
 def test_web_launch_wait_persists_inflight():
     source = _app_js()
     start = source.index("async function send(")
-    block = source[start:start + 1400]
+    block = source[
+        start:source.index("async function retryAfterReconnect", start)
+    ]
     persist_at = block.find("INFLIGHT_QUESTION_KEY")
     await_at = block.find("await Promise.race([")
     assert persist_at != -1 and await_at != -1

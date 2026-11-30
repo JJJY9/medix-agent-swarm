@@ -918,8 +918,11 @@ try {
       pendingSessionReset = true;
       // 启动时若 URL 带 ?session=，上面的 persistSessionId 会把
       // 已放弃的会话重新写回共享指针：这里再次失效，避免刷新后
-      // 新标签页/PWA 冷启动复活旧档案会话
-      if (sessionId) safeStorageRemove('medix.session');
+      // 新标签页/PWA 冷启动复活旧档案会话。指针已被其它标签页
+      // 改写时保留（第一百三十一轮 [17]）
+      if (sessionId && safeStorageGet('medix.session') === sessionId) {
+        safeStorageRemove('medix.session');
+      }
     } else {
       safeSessionRemove(PENDING_RESET_KEY);
     }
@@ -5680,13 +5683,14 @@ async function toggleArchive(item) {
 
 function clearCurrentSession() {
   // 同时作废在途的历史读取，防止被删会话的旧响应重新渲染
+  const abandonedSession = sessionId;
   openSessionSeq += 1;
   setPendingSessionReset(false);
   consumeDeepLink();
   sessionId = null;
   lastServerMessageId = 0;
   renderedSessionId = '';
-  clearPersistedSessionId();
+  clearPersistedSessionId(abandonedSession);
   setSessionUrl(null);
   // 无会话页面的草稿归属空串：刷新时不会被当成其它会话的草稿删除
   reassignDraftToCurrentSession();
@@ -5708,7 +5712,7 @@ function clearDeletedSession(id, notice = '') {
   sessionId = null;
   lastServerMessageId = 0;
   renderedSessionId = '';
-  clearPersistedSessionId();
+  clearPersistedSessionId(id);
   setSessionUrl(null);
   reassignDraftToCurrentSession();
   // 已删除会话的历史与悬空提问不能留在界面上，否则会与新会话混排
@@ -6912,9 +6916,19 @@ function persistSessionId(id) {
   safeStorageSet('medix.session', id);
 }
 
-function clearPersistedSessionId() {
+function clearPersistedSessionId(target) {
+  // 本标签页的会话指针总是清掉；共享的 medix.session 只在仍指向
+  // 被放弃的会话时才移除，否则会误删其它标签页正在使用的指针
+  // （第一百三十一轮 [17]）
   safeSessionRemove('medix.session.tab');
-  safeStorageRemove('medix.session');
+  const abandoned = String(target || '');
+  try {
+    if (!abandoned || safeStorageGet('medix.session') === abandoned) {
+      safeStorageRemove('medix.session');
+    }
+  } catch {
+    safeStorageRemove('medix.session');
+  }
 }
 
 function pendingResetStorageKey(id) {
@@ -6937,8 +6951,11 @@ function setPendingSessionReset(active) {
       safeSessionSet(PENDING_RESET_AT_KEY, String(Date.now()));
       // 关闭标签页意味着 sessionStorage 全部丢失：同时失效所有
       // 标签页共享的会话指针，冷启动不会再把已放弃的旧档案会话
-      // 恢复回来；其它标签页有自己的 sessionStorage 会话，不受影响
-      safeStorageRemove('medix.session');
+      // 恢复回来；其它标签页有自己的 sessionStorage 会话，不受影响。
+      // 共享指针已被其它标签页改写时不能删（第一百三十一轮 [17]）
+      if (sessionId && safeStorageGet('medix.session') === sessionId) {
+        safeStorageRemove('medix.session');
+      }
       safeStorageRemove(pendingResetStorageKey(sessionId));
     } else {
       safeSessionRemove(PENDING_RESET_KEY);
@@ -21272,6 +21289,14 @@ async function send(question, composerSubmit = false) {
     : null;
   if (composerSubmit) pendingComposerProfile = null;
   if (pendingLaunchNewSession && !launchNewSessionSettled) {
+    if (launchSendQueued) {
+      // 早先的提交已排队等待新建会话：第二次提交不能覆盖它的
+      // 在途记录，否则排队中的主诉永久丢失（第一百三十一轮 [13]）
+      restoreComposer(question);
+      pendingComposerProfile = null;
+      window.alert(concurrencyBlockedHint());
+      return;
+    }
     // 「新建会诊」快捷方式还没建好会话：等它完成再发送，主诉不会
     // 落进恢复出来的上一会话（第一百一十六轮 [17]）。等待期间
     // 先落一份在途记录：submit 已清空输入框，刷新/关页不能丢
@@ -21552,7 +21577,7 @@ async function send(question, composerSubmit = false) {
       // 旧会话从未在本页展示且恢复失败：不能把问题写进未知会话，
       // 清掉残留绑定按新会话处理；已成功渲染过的会话（用户从历史
       // 面板打开）不能因一次补恢复失败被静默解绑
-      clearPersistedSessionId();
+      clearPersistedSessionId(sessionId);
       sessionId = null;
       lastServerMessageId = 0;
       setSessionUrl(null);
@@ -21667,9 +21692,10 @@ async function send(question, composerSubmit = false) {
     // 不能复用；这里丢弃本地绑定，由 ensureSession 新建会话
     setPendingSessionReset(false);
     openSessionSeq += 1;
+    const resetSession = sessionId;
     sessionId = null;
     lastServerMessageId = 0;
-    clearPersistedSessionId();
+    clearPersistedSessionId(resetSession);
     setSessionUrl(null);
     els.thread.replaceChildren(els.empty);
     els.empty.hidden = true;
@@ -22666,6 +22692,11 @@ async function resolveRenamedActiveProfile() {
     if (!res.ok) return;
     const data = await res.json().catch(() => ({}));
     if (data && data.renamed && data.name && profilesCache[data.name]) {
+      // 草稿与在途主诉的档案归属同步改名，否则发送/刷新恢复
+      // 会按旧名判定「档案已不存在」并拦截或丢弃
+      // （第一百三十一轮 [12]）
+      updateInflightQuestionProfile(stored, data.name);
+      updateDraftProfile(stored, data.name);
       setActiveProfile(data.name);
     }
   } catch {

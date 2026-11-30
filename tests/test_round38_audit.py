@@ -620,9 +620,11 @@ def test_appointment_writes_refresh_visits():
 
 def test_send_waits_for_deep_link_restore():
     app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    send_start = app_js.index(
+        "async function send(question, composerSubmit = false)"
+    )
     send = app_js[
-        app_js.index("async function send(question, composerSubmit = false)"):
-        app_js.index("async function send(question, composerSubmit = false)") + 7000
+        send_start:app_js.index("async function retryAfterReconnect", send_start)
     ]
     assert "if (deepLinkedSession) {" in send
     assert "await restoreCurrentSession();" in send
