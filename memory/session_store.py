@@ -6387,9 +6387,12 @@ class SessionStore:
             return mismatched == ["note"]
 
         def _local_note_key(candidate: int) -> Optional[str]:
-            """候选行 note 尾字段的归一化值（无 note 尾列时 None）。"""
-            tail_columns = IMPORT_TAIL_COLUMNS.get(table)
-            if not tail_columns or "note" not in tail_columns:
+            """候选行 note 的归一化值（无 note 列时 None）。"""
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table) or ()
+            has_note = "note" in tail_columns or (
+                content_columns and "note" in content_columns
+            )
+            if not has_note:
                 return None
             try:
                 row = self._conn.execute(
@@ -6402,26 +6405,117 @@ class SessionStore:
                 return None
             return self._tail_value_key(row["note"])
 
-        def _note_owned_by_other(candidate: int) -> bool:
-            """候选的 note 是否精确属于同组另一条孪生备份行。
+        def _expected_note_key(target_raw_id: int) -> Optional[str]:
+            """备份行的 note 归一化值（尾字段或内容列）。"""
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table) or ()
+            if "note" in tail_columns:
+                values = (backup_tails or {}).get(target_raw_id)
+                if values is not None and len(values) == len(tail_columns):
+                    return values[tail_columns.index("note")]
+            if content_columns and "note" in content_columns:
+                values = (backup_contents or {}).get(target_raw_id)
+                if values is not None:
+                    index = content_columns.index("note")
+                    if index < len(values):
+                        return values[index]
+            return None
 
-            候选 note 与本行不一致、却精确等于同秒同档案同内容的
-            另一条备份行时，候选是那条记录的存活版本：认领会让被删
-            兄弟的备注永久丢失（第一百三十一轮 [7][15]）。
-            """
+        @staticmethod
+        def _note_edit_related(local_note: str, expected_note: str) -> bool:
+            """备注是否为另一条备注的编辑形态（前缀追加/截断）。"""
+            mine = str(local_note or "")
+            want = str(expected_note or "")
+            if not mine or not want or mine == want:
+                return False
+            return mine.startswith(want) or want.startswith(mine)
+
+        def _affinity_score(candidate: int, target_raw_id: int) -> float:
+            """候选与本备份行的归属亲和度（内容+尾字段+备注编辑关系）。"""
+            content = _content_score(candidate, target_raw_id)
+            tail = _tail_match_score(candidate, target_raw_id)
+            if content < 0 and tail < 0:
+                return -1.0
+            score = float(max(content, 0)) + float(max(tail, 0))
             tail_columns = IMPORT_TAIL_COLUMNS.get(table)
-            if not tail_columns or "note" not in tail_columns:
+            if tail_columns and "note" in tail_columns:
+                expected = (backup_tails or {}).get(target_raw_id)
+                local_note = _local_note_key(candidate)
+                if expected is not None and local_note is not None:
+                    note_index = tail_columns.index("note")
+                    if _note_edit_related(
+                        local_note, expected[note_index]
+                    ):
+                        score += 0.5
+            return score
+
+        def _owns_edited_candidate(candidate: int) -> bool:
+            """候选有编辑证据且归属证据严格偏向本备份行。
+
+            同 anchor 的唯一候选被本地编辑（改期/改读数/改备注）后，
+            需要它来认领存活行、由其它备份行补插缺行；归属比较覆盖
+            同秒同档案的兄弟备份行，避免把兄弟的存活行认领走
+            （第一百三十二轮 [3][4][9][10]）。
+            """
+            # 只认严格的本地编辑（updated_at != created_at）：同秒
+            # 相等不算编辑，否则未编辑的终态孪生会被认领而不是补插
+            # （round123 契约）
+            if not _candidate_edited(candidate):
                 return False
-            expected = (backup_tails or {}).get(raw_id)
-            if expected is None:
+            mine = _affinity_score(candidate, raw_id)
+            if mine <= 0:
                 return False
-            note_index = tail_columns.index("note")
-            local_note = _local_note_key(candidate)
-            if local_note is None or local_note == expected[note_index]:
-                return False
-            expected_content = (backup_contents or {}).get(raw_id)
             created_key = str(created_at_value or "")
-            for other_id, other_tail in backup_tails.items():
+            for other_id in backup_contents or {}:
+                if other_id == raw_id:
+                    continue
+                if (
+                    backup_created
+                    and backup_created.get(other_id) != created_key
+                ):
+                    continue
+                # 跨档案孪生（改挂到另一成员）同样是候选的潜在属主：
+                # 不能只和同档案兄弟比较，否则跨档案候选会被误判为本行
+                # 的编辑版本（round100/104 契约）
+                if _affinity_score(candidate, other_id) >= mine:
+                    return False
+            return True
+
+        def _identity_group_owned_edited() -> Optional[int]:
+            """同身份组里归属证据严格偏向本行的唯一已编辑存活行。"""
+            if raw_id <= 0:
+                return None
+            try:
+                rows = self._conn.execute(
+                    f"SELECT id FROM {table} WHERE {where}",
+                    tuple(values),
+                ).fetchall()
+            except sqlite3.Error:
+                return None
+            pool = [
+                int(row["id"]) for row in rows
+                if int(row["id"]) not in moved
+                and int(row["id"]) not in matched
+                and not _candidate_from_other_backup(int(row["id"]))
+                and _owns_edited_candidate(int(row["id"]))
+            ]
+            return pool[0] if len(pool) == 1 else None
+
+        def _note_owned_by_other(candidate: int) -> bool:
+            """候选的 note 是否属于同秒另一条孪生备份行。
+
+            候选 note 与本行不一致、却等于（或是其编辑形态，如
+            n1e 之于 n1）同秒同档案另一条备份行的 note 时，候选
+            是那条记录的存活版本：认领会让被删兄弟的备注永久丢失
+            （第一百三十一轮 [7][15]、第一百三十二轮 [3][4][10]）。
+            """
+            own_note = _expected_note_key(raw_id)
+            if own_note is None:
+                return False
+            local_note = _local_note_key(candidate)
+            if local_note is None or local_note == own_note:
+                return False
+            created_key = str(created_at_value or "")
+            for other_id in (backup_contents or {}):
                 if other_id == raw_id:
                     continue
                 if (
@@ -6438,13 +6532,12 @@ class SessionStore:
                     != _normalize_profile_name(row_profile)
                 ):
                     continue
-                if (
-                    backup_contents
-                    and expected_content is not None
-                    and backup_contents.get(other_id) != expected_content
-                ):
+                other_note = _expected_note_key(other_id)
+                if other_note is None:
                     continue
-                if other_tail[note_index] == local_note:
+                if other_note == local_note or _note_edit_related(
+                    local_note, other_note
+                ):
                     return True
             return False
 
@@ -6479,7 +6572,14 @@ class SessionStore:
                 ):
                     continue
                 local_note = _local_note_key(candidate_idx)
-                if local_note != expected[note_index]:
+                if not (
+                    local_note == expected[note_index]
+                    or _note_edit_related(
+                        local_note, expected[note_index]
+                    )
+                ):
+                    # 备注的编辑形态（n1e 之于 n1）同样是本行存活行
+                    # 的归属证据（第一百三十二轮 [4]）
                     continue
                 if not (
                     _candidate_edited(candidate_idx)
@@ -8586,6 +8686,11 @@ class SessionStore:
                     # 漂移库中本地编号恰等于备份主键只是巧合：
                     # 尾字段对不上时本行按被删记录补插（第八十七轮）
                     claimable = False
+                if claimable and _note_owned_by_other(candidate):
+                    # 候选备注属于（或是其编辑形态）同秒另一条孪生
+                    # 备份行：它是兄弟的存活版本，不能认领
+                    # （第一百三十二轮 [3][4]）
+                    claimable = False
                 if claimable:
                     # 同一候选行不能再被任何身份组（目标档案的内容配对
                     # 与兜底）重复认领，否则被删的同秒记录会被当成
@@ -8928,6 +9033,16 @@ class SessionStore:
                 if len(candidates) == 1:
                     sole = min(candidates)
                     skip_sole = False
+                    if (
+                        not _foreign_claim_blocked(sole)
+                        and _owns_edited_candidate(sole)
+                        and not _content_owned_by_other(sole)
+                        and not _candidate_from_other_backup(sole)
+                    ):
+                        # 唯一候选被本地编辑且归属证据严格偏向本行：
+                        # 直接认领，不再被只适用于「未编辑/无法归属」
+                        # 候选的歧义守卫拦下（第一百三十二轮 [4]）
+                        return _claim(sole, mark_moved=True)
                     if (
                         not _tail_matches(sole)
                         and _backup_soft_shared_with_sibling()
@@ -9412,11 +9527,15 @@ class SessionStore:
                         raw_id <= 0
                         and local_group_size < backup_group_size
                         and not _tail_matches(candidate)
+                        and not _owns_edited_candidate(candidate)
                     ):
                         # 无 id 的备份行没有元数据可用：组内确有缺行、
                         # 候选尾字段又对不上时，先按本行补插完整数据，
                         # 存活行稍后自行认领，避免被删记录丢失；候选
-                        # 被编辑过也不能作为归属证据（第八十五/八十七轮）
+                        # 被编辑过也不能作为归属证据（第八十五/八十七轮）。
+                        # 但归属证据（内容+尾字段+备注编辑关系）明确
+                        # 偏向本行的已编辑候选仍要认领
+                        # （第一百三十二轮 [10]）
                         continue
                     if (
                         candidate == raw_id
@@ -9661,6 +9780,12 @@ class SessionStore:
                 twin
             ):
                 return _claim(twin, mark_moved=True)
+            # 锚点/内容都被编辑过（提醒改期、读数改值）时内容候选
+            # 为空：同身份组里归属证据严格偏向本行的唯一已编辑
+            # 存活行仍要认领（第一百三十二轮 [9][10]）
+            owned = _identity_group_owned_edited()
+            if owned is not None:
+                return _claim(owned, mark_moved=True)
             state[identity] = claimed
             return None
         if fallback_where is not None:
@@ -9690,6 +9815,9 @@ class SessionStore:
                         and _candidate_edited(raw_id)
                         and not _candidate_from_other_backup(raw_id)
                         and not _content_prefers_sibling(raw_id)
+                        # 主键上的行备注属于兄弟备份行时它是兄弟的
+                        # 存活版本（第一百三十二轮 [9]）
+                        and not _note_owned_by_other(raw_id)
                     ):
                         return _claim(raw_id)
                     if (
@@ -9872,6 +10000,26 @@ class SessionStore:
                         # 的缺行消耗后为已齐全的锚点再插一条重复读数
                         # （补插计数由 _ambiguous 统一维护）
                         if (
+                            len(candidates) == 1
+                            and _owns_edited_candidate(min(candidates))
+                            and not _content_owned_by_other(
+                                min(candidates)
+                            )
+                            and not _candidate_from_other_backup(
+                                min(candidates)
+                            )
+                            and not _foreign_claim_blocked(
+                                min(candidates)
+                            )
+                        ):
+                            # 同 anchor 的唯一候选被本地编辑（改期/
+                            # 改读数/改备注）且归属证据严格偏向本行：
+                            # 认领存活行，缺行由其它备份行补插
+                            # （第一百三十二轮 [3][4][9][10]）
+                            return _claim(
+                                min(candidates), mark_moved=True
+                            )
+                        if (
                             raw_id <= 0
                             and len(candidates) == 1
                             and _candidate_content_matches_backup(
@@ -9906,6 +10054,11 @@ class SessionStore:
                         not _foreign_claim_blocked(sole)
                         and (
                             _candidate_content_matches_backup(sole)
+                            # 唯一候选被本地编辑（改期/改读数/改备注）
+                            # 且备注等归属证据严格偏向本行：认领存活
+                            # 行而不是补插编辑前的旧副本
+                            # （第一百三十二轮 [3][4][9][10]）
+                            or _owns_edited_candidate(sole)
                             # 改期后的存活行差异只在可编辑列且软字段
                             # 能区分孪生时，补足缺行后应认领而不是补插
                             # 旧副本（第一百一十一轮 [8]）；同软字段
@@ -9958,6 +10111,12 @@ class SessionStore:
                         )
                     ):
                         return _claim(sole, mark_moved=True)
+                    # 现有候选都不像本行存活版本时，再看同身份组里
+                    # 归属证据严格偏向本行的已编辑行（第一百三十二轮
+                    # [4][9]），避免补插编辑前的旧副本
+                    owned = _identity_group_owned_edited()
+                    if owned is not None:
+                        return _claim(owned, mark_moved=True)
                     return _ambiguous()
             if not candidates:
                 # 兜底锚点未命中：可能是本地编辑了锚点字段。先回到锚点
@@ -10075,6 +10234,12 @@ class SessionStore:
                 twin
             ):
                 return _claim(twin, mark_moved=True)
+            # 锚点/内容都被编辑过（提醒改期、读数改值）时内容候选
+            # 为空：同身份组里归属证据严格偏向本行的唯一已编辑
+            # 存活行仍要认领（第一百三十二轮 [9][10]）
+            owned = _identity_group_owned_edited()
+            if owned is not None:
+                return _claim(owned, mark_moved=True)
             state[identity] = claimed
             return None
         if soft_where is not None and candidates:
@@ -14344,6 +14509,25 @@ class SessionStore:
                         (int(local_owner), int(appointment_key)),
                     )
 
+            #: 备份就诊记录指明的提醒归属：followup_reminder_id →
+            #: followup_appointment_id。脱钩自动提醒的墓碑核对只认
+            #: 这条预约，避免同档案同日其它预约的墓碑误杀
+            #: （第一百三十二轮 [11]）
+            raw_reminder_owner_appointments: Dict[int, int] = {}
+            if isinstance(raw_visit_records, list):
+                for raw_visit in raw_visit_records:
+                    if not isinstance(raw_visit, dict):
+                        continue
+                    raw_fr = _safe_db_id(
+                        raw_visit.get("followup_reminder_id")
+                    )
+                    raw_fa = _safe_db_id(
+                        raw_visit.get("followup_appointment_id")
+                    )
+                    if raw_fr > 0 and raw_fa > 0:
+                        raw_reminder_owner_appointments.setdefault(
+                            raw_fr, raw_fa
+                        )
             reminders_imported = 0
             imported_reminder_ids: set = set()
             reminder_links: List[Tuple[int, int]] = []
@@ -15004,20 +15188,49 @@ class SessionStore:
                                 str(note or ""),
                             )
                             if auto_day is not None:
-                                tombstone_blocked = self._conn.execute(
-                                    "SELECT 1 FROM app_state s"
-                                    " JOIN appointments a"
-                                    " ON s.key ="
-                                    " 'reminder_deleted_' || a.id"
-                                    " WHERE a.profile = ?"
-                                    " AND a.status = 'upcoming'"
-                                    " AND substr(a.scheduled_at, 1, 10)"
-                                    " = ? LIMIT 1",
-                                    (
-                                        profile,
-                                        auto_day.group(1),
-                                    ),
-                                ).fetchone() is not None
+                                owner_raw = (
+                                    raw_reminder_owner_appointments.get(
+                                        reminder_id, 0
+                                    )
+                                )
+                                owner_local = (
+                                    raw_appointment_id_map.get(owner_raw, 0)
+                                    if owner_raw else 0
+                                )
+                                if owner_raw:
+                                    # 就诊链接已指明归属预约：只认那条
+                                    # 预约的墓碑，同日其它预约的墓碑
+                                    # 不能误杀这条提醒
+                                    # （第一百三十二轮 [11]）
+                                    tombstone_blocked = bool(
+                                        owner_local
+                                        and self._conn.execute(
+                                            "SELECT 1 FROM app_state"
+                                            " WHERE key = ?",
+                                            (
+                                                "reminder_deleted_"
+                                                f"{int(owner_local)}",
+                                            ),
+                                        ).fetchone() is not None
+                                    )
+                                else:
+                                    tombstone_blocked = (
+                                        self._conn.execute(
+                                            "SELECT 1 FROM app_state s"
+                                            " JOIN appointments a"
+                                            " ON s.key ="
+                                            " 'reminder_deleted_' || a.id"
+                                            " WHERE a.profile = ?"
+                                            " AND a.status = 'upcoming'"
+                                            " AND substr("
+                                            "a.scheduled_at, 1, 10) = ?"
+                                            " LIMIT 1",
+                                            (
+                                                profile,
+                                                auto_day.group(1),
+                                            ),
+                                        ).fetchone() is not None
+                                    )
                         if tombstone_blocked:
                             # 用户主动删除过该预约的自动复诊提醒：恢复
                             # 旧备份不能把它重新挂回
@@ -18320,7 +18533,15 @@ class SessionStore:
                                 ).strftime("%Y-%m-%d")
                             except (ValueError, OverflowError):
                                 shifted_due = ""
-                        if shifted_due and shifted_due < str(now)[:10]:
+                        if (
+                            shifted_due
+                            and shifted_due < str(now)[:10]
+                            # 预约本身已在过去时不钳制：保留原始偏移，
+                            # 否则改回未来日期时会以钳制值再平移造成
+                            # due 漂移（第一百三十二轮 [15]）
+                            and new_day
+                            and new_day >= str(now)[:10]
+                        ):
                             # 平移结果不能早于今天：与其它提醒日期
                             # 计算路径的 max(…, 今天) 钳制一致
                             # （第九十五轮 [17]）

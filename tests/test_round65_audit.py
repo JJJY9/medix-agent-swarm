@@ -184,7 +184,10 @@ def test_twin_reminder_rename_and_note_edit_restores_deleted(store):
     assert store.import_data(backup).get("reminders") == 2
     store.update_reminder(1, title="复查（已约）", note="空腹，提前一天")
     store.delete_reminder(2)
-    assert store.import_data(backup).get("reminders") == 2
+    # 备注的编辑形态（空腹，提前一天 之于 空腹）精确指向存活行：
+    # 只补回被删的「带报告」孪生，不再补插编辑前的旧副本
+    # （第一百三十二轮 [3] 收紧后）
+    assert store.import_data(backup).get("reminders") == 1
     notes = [
         row["note"] for row in store._conn.execute(
             "SELECT note FROM reminders ORDER BY id"
@@ -192,6 +195,8 @@ def test_twin_reminder_rename_and_note_edit_restores_deleted(store):
     ]
     # 被删的「带报告」孪生必须补回；改名+改备注的存活行保持编辑后状态
     assert "带报告" in notes
+    assert "空腹，提前一天" in notes
+    assert "空腹" not in notes
     assert store.import_data(backup).get("reminders") == 0
 
 
