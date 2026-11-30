@@ -269,10 +269,15 @@ def _trailing_negation_in_clause(
         follow_end += 1
     follow = text[boundary:follow_end]
     if re.search(
-        r"(?:又|再次|重新|复发|又开始|又出现|又发作)"
-        r"(?:疼|痛|犯|发作|出现|开始|来|了)?",
+        r"(?:又|再次|重新|又开始|又出现|又发作)"
+        r"\s*(?:开始)?\s*"
+        r"(?:疼|痛|犯|发作|出现|咳嗽|咳|喘|发烧|发热|出血|晕|"
+        r"吐|拉稀|腹泻|肿|麻)"
+        r"|复发(?:了|疼|痛|发作)?",
         follow,
     ):
+        # 只有紧接复发类谓语才算复发；「又复查/又去上班/又过了」
+        # 等无关「又」不撤销否定（第一百三十五轮 [4][13]）
         return False
     return True
 
@@ -475,6 +480,14 @@ def _recent_amenorrhea_positive(text: str) -> bool:
 _BARE_STRIP_EVIDENCE_RE = re.compile(
     r"试纸(?:呈|显示)?(?:阳性|弱阳性|浅阳性|两条杠|两道杠|双杠|一深一浅)"
 )
+#: 试纸后置「测的是新冠/查的排卵」这类检验对象说明
+_NON_PREG_STRIP_TEST_RE = re.compile(
+    r"(?:测|查|检测|化验)(?:的|出来)?(?:是|为)?"
+    r"[^，。；;！!？?\n]{0,6}?"
+    r"(?:新冠|冠状病毒|抗原|排卵|血糖|尿糖|甲流|乙流|流感|乙肝|"
+    r"艾滋|丙肝|戊肝|核酸|毒品|幽门|潜血|大便|梅毒|HIV)",
+    re.IGNORECASE,
+)
 _NON_PREGNANCY_STRIP_CONTEXT_RE = re.compile(
     r"排卵|新冠|冠状病毒|抗原|血糖|尿糖|甲流|乙流|流感|乙肝|艾滋|"
     r"丙肝|戊肝|核酸|毒品|幽门螺杆菌|潜血|大便|梅毒|HIV",
@@ -487,10 +500,14 @@ def _pregnancy_evidence(text: str) -> bool:
     if _PREGNANCY_EVIDENCE_RE.search(text):
         return True
     for match in _BARE_STRIP_EVIDENCE_RE.finditer(text):
-        window = text[
-            max(0, match.start() - 20):match.end() + 20
-        ]
-        if _NON_PREGNANCY_STRIP_CONTEXT_RE.search(window):
+        pre_window = text[max(0, match.start() - 20):match.start()]
+        post_window = text[match.end():match.end() + 8]
+        if _NON_PREGNANCY_STRIP_CONTEXT_RE.search(pre_window):
+            continue
+        if _NON_PREG_STRIP_TEST_RE.search(post_window):
+            # 后置只认「测的是新冠/查的排卵」这类检验对象说明；
+            # 后续分句提及血糖/流感等自身状况不算非孕语境
+            # （第一百三十五轮 [3]）
             continue
         return True
     return False
@@ -923,6 +940,16 @@ def _colloquial_bleeding_positive(text: str) -> bool:
             # 「抽血时见到血我就紧张」不是出血描述
             # （第一百一十五轮 [17]）
             continue
+        draw_prefix = text[max(0, match.start() - 8):match.start()]
+        if re.search(
+            r"(?:抽|验|查|化|测|采)(?:了|过|个)?"
+            r"[^，。；;,.!?！？\n]{0,4}$"
+            r"|(?:打针|针眼|输液|体检)[^，。；;,.!?！？\n]{0,6}$",
+            draw_prefix,
+        ):
+            # 「抽了一点血/打针出了一点点血」是采血场景
+            # （第一百三十五轮 [5]）
+            continue
         prefix = _clause_prefix(text, match.start())
         prefix_item = re.split(
             r"[，。；;,.!?！？、\n]|和|及|与", prefix
@@ -1265,7 +1292,7 @@ _POST_DURATION_RE = re.compile(
     r"(?:已|已经|有)?\s*(?:持续|发作|反复)?\s*"
     r"[0-9一二两三四五六七八九十半几]+\s*"
     r"(?:个)?(?:多|来)?\s*"
-    r"(?:分钟|小时|天|日|周|个?月|年)"
+    r"(?:分钟|小时|天|日|周|星期|礼拜|个?月|年)"
 )
 #: 出血量/发作次数也是阳性证据（无发热、咯血约50毫升/咯血一口）
 _POST_QUANTITY_RE = re.compile(
@@ -1641,7 +1668,7 @@ _COURSE_MARKER_RE = re.compile(
     # 在一小时内最需要急诊，不能因写法不同整句丢弃）
     r"[0-9一二两三四五六七八九十半几]+\s*"
     r"(?:个[来多]?|来|多|余)?\s*"
-    r"(?:分钟|小时|钟头|天|日|周|星期|个月|月|年)"
+    r"(?:分钟|小时|钟头|天|日|周|星期|礼拜|个月|月|年)"
 )
 #: 定义问句前缀里出现这些场景/程度修饰时按真实主诉保留
 #: （「活动后胸痛是什么病」「胸痛越来越重是什么病」「一侧肢体
@@ -1697,6 +1724,8 @@ _COURSE_MARKERS = (
     # （第一百三十一轮 [3]）
     "一整天", "整天", "一晚上", "一整晚", "整晚", "一夜", "一宿",
     "一整夜", "整宿",
+    # 「礼拜」是口语周单位（第一百三十五轮 [1]）
+    "上礼拜", "这礼拜", "前礼拜", "下礼拜",
 )
 
 
@@ -2590,7 +2619,7 @@ def _symptom_context_clause(clause: str) -> bool:
 _STRICT_COURSE_DURATION_RE = re.compile(
     r"[0-9一二两三四五六七八九十半]+\s*"
     r"(?:个[来多]?|来|多|余)?\s*"
-    r"(?:分钟|小时|钟头|天|日|周|星期|个月|月|年)"
+    r"(?:分钟|小时|钟头|天|日|周|星期|礼拜|个月|月|年)"
 )
 
 
@@ -5657,6 +5686,9 @@ _ADULT_CHILD_SUBJECT_PREFIX_RE = re.compile(
     r"早上|上午|中午|下午|晚上|夜里|半夜|深夜|傍晚|清晨|"
     r"凌晨|一大早|睡前|今早|今晨|"
     r"[0-9一二两三四五六七八九十]+点(?:多|半)?|"
+    r"(?:上|这|本)周|去年|前年|上个月|上月|"
+    r"那天(?:晚上)?|吃饭时|吃早饭|吃午饭|吃晚饭|"
+    r"(?:[0-9一二两三四五六七八九十]+|多|几)(?:个)?(?:多)?(?:月|年)(?:前)?|"
     r"[0-9一二两三四五六七八九十半几]+(?:个)?"
     r"(?:分钟|小时|钟头|天|周|星期)(?:以前|前)?|"
     r"刚起床|刚醒|醒来|"

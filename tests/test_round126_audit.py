@@ -198,7 +198,11 @@ def test_web_launch_draft_snapshot_used():
     launch_pos = block.find("const launchDraftProfile")
     assert launch_pos >= 0
     assert "submittedProfileSnapshot" in block[launch_pos:launch_pos + 200]
-    assert "profile: submittedProfileSnapshot" in block
+    # 在途档案先经哨兵清洗再写入（第一百三十五轮 [11]）
+    raw_pos = block.find("const inflightProfileRaw")
+    assert raw_pos >= 0
+    assert "submittedProfileSnapshot" in block[raw_pos:raw_pos + 200]
+    assert "profile: inflightProfile," in block
 
 
 # ---------------------------------------------------------------- [9][10]

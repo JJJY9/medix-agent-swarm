@@ -6585,7 +6585,9 @@ class SessionStore:
                 return False
             for row in rows:
                 local_id = int(row["id"])
-                if local_id in moved or local_id in matched:
+                if (
+                    local_id in moved or local_id in matched
+                ) and claim_owner.get(local_id) != other_id:
                     continue
                 if (
                     candidate_row is not None
@@ -6636,13 +6638,22 @@ class SessionStore:
             if local_note is None or local_note == own_note:
                 return False
             own_strength = _note_edit_strength(local_note, own_note)
-            if candidate == raw_id and own_strength > 0:
-                # 主键未漂移且候选就是本行的编辑版本：不判兄弟归属
+            if (
+                candidate == raw_id
+                and own_strength > 0
+                and _same_backup_origin()
+            ):
+                # 同源主键未漂移且候选就是本行的编辑版本：不判兄弟
+                # 归属（漂移库中本地 id 撞号只是巧合）
                 return False
             # 主键未漂移时，候选行 id 恰等于某条兄弟备份行的原始主键
             # 且备注编辑关系指向它：候选就是那条记录的存活版本
             # （第一百三十四轮 [8][16]）
-            if candidate != raw_id and candidate in (backup_contents or {}):
+            if (
+                candidate != raw_id
+                and _same_backup_origin()
+                and candidate in (backup_contents or {})
+            ):
                 candidate_note = _expected_note_key(candidate)
                 if (
                     candidate_note is not None
@@ -6650,7 +6661,11 @@ class SessionStore:
                         local_note == candidate_note
                         or _note_edit_related(local_note, candidate_note)
                     )
+                    and not _note_survivor_present(candidate, candidate)
                 ):
+                    # 主键相等只在 id 未漂移时可信；若兄弟备份行另有
+                    # 精确存活行，则候选其实是本行的漂移后版本
+                    # （第一百三十五轮 [6]）
                     return True
             created_key = str(created_at_value or "")
             for other_id in (backup_contents or {}):
@@ -7599,9 +7614,9 @@ class SessionStore:
                     try:
                         covered_rows = self._conn.execute(
                             f"SELECT id, {', '.join(content_columns)}"
-                            f" FROM {table} WHERE profile = ?"
-                            " AND created_at = ? AND id != ?",
-                            (candidate_profile, created_key, candidate),
+                            f" FROM {table}"
+                            " WHERE created_at = ? AND id != ?",
+                            (created_key, candidate),
                         ).fetchall()
                     except sqlite3.Error:
                         covered_rows = []
@@ -11430,6 +11445,30 @@ class SessionStore:
         backup_exported_at = str(data.get("exported_at") or "").strip()[:40]
         data = self._remap_import_aliases(data, backup_exported_at)
 
+        #: 同一备份内重复主键：后续重复行按无 id 行处理，避免
+        #: 元数据后写覆盖前写导致一条记录静默丢失
+        #: （第一百三十五轮 [15]）
+        for dedupe_key in (
+            "health_metrics", "symptoms", "medications", "vaccinations",
+            "appointments", "lab_results", "allergies", "care_items",
+            "visit_records", "conditions", "reminders",
+        ):
+            dedupe_items = data.get(dedupe_key)
+            if not isinstance(dedupe_items, list):
+                continue
+            seen_ids: set = set()
+            cleaned_items = []
+            for dedupe_item in dedupe_items:
+                if isinstance(dedupe_item, dict):
+                    item_id = _safe_db_id(dedupe_item.get("id"))
+                    if item_id > 0:
+                        if item_id in seen_ids:
+                            dedupe_item = dict(dedupe_item)
+                            dedupe_item["id"] = 0
+                        else:
+                            seen_ids.add(item_id)
+                cleaned_items.append(dedupe_item)
+            data[dedupe_key] = cleaned_items
         #: 导入来源：合并多份备份进同一库时，按「该行由哪份备份创建」
         #: 阻断跨备份的编辑行认领（第一百零九轮 [3][8]）
         backup_source = str(data.get("source_id") or "").strip()[:64]
@@ -21592,6 +21631,7 @@ class SessionStore:
                 linked_reminder = _safe_db_id(
                     old_row["followup_reminder_id"]
                 )
+                released_reminders: list = []
                 if linked_appointment:
                     owner_row = self._conn.execute(
                         "SELECT owner_visit_id FROM appointments"
@@ -21614,14 +21654,17 @@ class SessionStore:
                             " AND id != ?",
                             (linked_appointment, int(visit_id)),
                         ).fetchall()
+                        # 先解除链接、再统一清理提醒：清理时本就诊的
+                        # 旧链接可能仍指向同一提醒，提前清理会留下
+                        # 无引用幽灵（第一百三十五轮 [16]）
                         for cleared_link in cleared_links:
                             cleared_reminder = int(
                                 cleared_link["followup_reminder_id"] or 0
                             )
                             if cleared_reminder:
-                                self._clean_unlinked_detached_reminder(
-                                    cleared_reminder,
-                                    int(cleared_link["id"]),
+                                released_reminders.append(
+                                    (cleared_reminder,
+                                     int(cleared_link["id"]))
                                 )
                         self._conn.execute(
                             "UPDATE visit_records"
@@ -21756,8 +21799,8 @@ class SessionStore:
                             other_link["followup_reminder_id"] or 0
                         )
                         if other_reminder:
-                            self._clean_unlinked_detached_reminder(
-                                other_reminder, int(other_link["id"])
+                            released_reminders.append(
+                                (other_reminder, int(other_link["id"]))
                             )
                     self._conn.execute(
                         "UPDATE visit_records"
@@ -21820,6 +21863,12 @@ class SessionStore:
                         int(visit_id), f"%{marker_text}%",
                     ),
                 )
+                for released_reminder, released_owner in (
+                    released_reminders
+                ):
+                    self._clean_unlinked_detached_reminder(
+                        released_reminder, released_owner
+                    )
             # 复诊日期变化后撤销旧的自动预约/提醒：只清关联编号会留下
             # 幽灵预约和仍会到期的旧提醒，再次安排时两套并存
             if (
@@ -22089,25 +22138,22 @@ class SessionStore:
                 str(visit_row["profile"] or "")
             )
 
+            released_reminders: list = []
+
             def _release_other_links(owner_id: int) -> None:
                 """解除其它就诊指向该预约的悬空链接并清理脱钩提醒。
 
                 只清链接会让对方仍挂着的 pending 脱钩提醒失去全部
                 引用，按旧日期继续触发（第九十九轮 [10]）。
+                清理延后到本就诊链接改写完成之后执行，避免本就诊
+                尚未覆盖的旧链接被当成存活引用而留下幽灵提醒
+                （第一百三十五轮 [16]）。
                 """
                 cleared_rows = self._conn.execute(
                     "SELECT id, followup_reminder_id FROM visit_records"
                     " WHERE followup_appointment_id = ? AND id != ?",
                     (appointment, owner_id),
                 ).fetchall()
-                for cleared_row in cleared_rows:
-                    other_reminder = int(
-                        cleared_row["followup_reminder_id"] or 0
-                    )
-                    if other_reminder:
-                        self._clean_unlinked_detached_reminder(
-                            other_reminder, int(cleared_row["id"])
-                        )
                 self._conn.execute(
                     "UPDATE visit_records"
                     " SET followup_appointment_id = 0,"
@@ -22116,6 +22162,14 @@ class SessionStore:
                     " AND id != ?",
                     (appointment, owner_id),
                 )
+                for cleared_row in cleared_rows:
+                    other_reminder = int(
+                        cleared_row["followup_reminder_id"] or 0
+                    )
+                    if other_reminder:
+                        released_reminders.append(
+                            (other_reminder, int(cleared_row["id"]))
+                        )
 
             if appointment:
                 appointment_row = self._conn.execute(
@@ -22210,6 +22264,10 @@ class SessionStore:
                 """,
                 (appointment, reminder, now, int(visit_id)),
             )
+            for released_reminder, released_owner in released_reminders:
+                self._clean_unlinked_detached_reminder(
+                    released_reminder, released_owner
+                )
             return cursor.rowcount > 0
 
     def get_visit_record(
