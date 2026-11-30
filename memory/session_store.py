@@ -6197,7 +6197,9 @@ class SessionStore:
             return any(
                 other_id != raw_id
                 and contents == fingerprint
-                and not _other_backup_row_survives(other_id)
+                and not _other_backup_row_survives(
+                    other_id, exclude_local=candidate
+                )
                 and (
                     not backup_created
                     or backup_created.get(other_id) == current_created
@@ -7962,7 +7964,8 @@ class SessionStore:
             return best_other > own_score
 
         def _other_backup_row_survives(
-            candidate: int, count_own_claims: bool = False
+            candidate: int, count_own_claims: bool = False,
+            exclude_local: int = 0,
         ) -> bool:
             """备份中 raw id == candidate 的那条记录是否另有本地存活行。
 
@@ -7981,11 +7984,15 @@ class SessionStore:
             select_columns = "id, profile"
             if backup_contents and content_columns:
                 select_columns += ", " + ", ".join(content_columns)
+            exclude_clause = " AND id != ?" if exclude_local else ""
+            exclude_params: Tuple[Any, ...] = (
+                (int(exclude_local),) if exclude_local else ()
+            )
             try:
                 rows = self._conn.execute(
                     f"SELECT {select_columns} FROM {table}"
-                    " WHERE created_at = ? AND id != ?",
-                    (created_key, candidate),
+                    f" WHERE created_at = ? AND id != ?{exclude_clause}",
+                    (created_key, candidate, *exclude_params),
                 ).fetchall()
             except sqlite3.Error:
                 return False
@@ -13282,8 +13289,12 @@ class SessionStore:
                             and _safe_db_id(raw.get("id"))
                             != followup_owner_raw
                         ):
+                            # 只清共享预约链接；提醒链接保留给
+                            # visit_link_updates 的归属校验（fa=0 时
+                            # 要求提醒已脱钩，合法待办不会丢；仍挂在
+                            # 归属预约上的提醒由该预约继续引用）
+                            # （第一百二十七轮 [9]）
                             mapped_followup_appointment_id = 0
-                            raw_followup_reminder = 0
                     created_key = str(
                         raw.get("created_at") or ""
                     ).strip()[:40]
@@ -15098,19 +15109,32 @@ class SessionStore:
                         # 用户另建的待办（就诊：…）不能连带删除
                         # （第一百二十六轮 [7]）
                         restored_target = int(followup_reminder_id or 0)
-                        if (
-                            restored_target
-                            and restored_target in imported_reminder_ids
-                        ):
-                            self._conn.execute(
-                                "DELETE FROM reminders"
-                                " WHERE id = ? AND done = 0"
-                                " AND appointment_id = ?",
-                                (
-                                    restored_target,
-                                    int(followup_appointment_id),
-                                ),
+                        current_link = 0
+                        if visit_row is not None:
+                            current_link = int(
+                                visit_row["followup_reminder_id"] or 0
                             )
+                        for target in {
+                            restored_target, current_link
+                        } - {0}:
+                            if target in imported_reminder_ids:
+                                self._conn.execute(
+                                    "DELETE FROM reminders"
+                                    " WHERE id = ? AND done = 0"
+                                    " AND appointment_id = ?",
+                                    (
+                                        target,
+                                        int(followup_appointment_id),
+                                    ),
+                                )
+                            else:
+                                # 重复恢复时提醒按内容去重映射到本地
+                                # 已有行：墓碑命中也必须按脱钩引用
+                                # 清理，不能只清链接留下永久幽灵待办
+                                # （第一百二十七轮 [10]）
+                                self._clean_unlinked_detached_reminder(
+                                    target, visit_id
+                                )
                         followup_reminder_id = 0
                 if apply_links:
                     restored_reminder = followup_reminder_id
@@ -15358,6 +15382,13 @@ class SessionStore:
                                     "DELETE FROM reminders"
                                     " WHERE id = ? AND done = 0",
                                     (int(restored_reminder),),
+                                )
+                            else:
+                                # 映射到的本地已有脱钩提醒同样按引用
+                                # 清理，避免墓碑只清链接留幽灵
+                                # （第一百二十七轮 [10]）
+                                self._clean_unlinked_detached_reminder(
+                                    restored_reminder, visit_id
                                 )
                             restored_reminder = 0
                     if tombstone_link:
@@ -24036,6 +24067,60 @@ class SessionStore:
                         " WHERE id = ?",
                         (reminder_id,),
                     )
+                else:
+                    # 预约仍在待就诊且没有新的待办：按预约当前日期
+                    # 重算 due 与自动文案，旧计划日期不能带到改期后
+                    # 的预约上（第一百二十七轮 [12]）
+                    appt_row = self._conn.execute(
+                        "SELECT scheduled_at FROM appointments"
+                        " WHERE id = ?",
+                        (linked_appointment,),
+                    ).fetchone()
+                    appt_day = (
+                        str(appt_row["scheduled_at"] or "")[:10]
+                        if appt_row is not None else ""
+                    )
+                    due_day = ""
+                    try:
+                        appt_date = datetime.strptime(
+                            appt_day, "%Y-%m-%d"
+                        ).date()
+                    except (ValueError, TypeError):
+                        appt_date = None
+                    if appt_date is not None:
+                        try:
+                            due_day = max(
+                                appt_date - timedelta(days=1),
+                                datetime.now().date(),
+                            ).strftime("%Y-%m-%d")
+                        except OverflowError:
+                            due_day = ""
+                    if due_day:
+                        note_row = self._conn.execute(
+                            "SELECT note FROM reminders WHERE id = ?",
+                            (reminder_id,),
+                        ).fetchone()
+                        note_text = str(
+                            (note_row["note"] if note_row else "") or ""
+                        )
+                        if re.match(
+                            r"复诊 \d{4}-\d{2}-\d{2}", note_text
+                        ):
+                            note_text = re.sub(
+                                r"^复诊 \d{4}-\d{2}-\d{2}",
+                                f"复诊 {appt_day}",
+                                note_text,
+                            )
+                        self._conn.execute(
+                            "UPDATE reminders SET due_at = ?, note = ?,"
+                            " updated_at = ? WHERE id = ?",
+                            (
+                                due_day,
+                                note_text[:MAX_REMINDER_NOTE_LENGTH],
+                                now,
+                                reminder_id,
+                            ),
+                        )
             rows = self._conn.execute(
                 """
                 WITH RECURSIVE chain(id) AS (

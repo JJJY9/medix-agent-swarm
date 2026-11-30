@@ -207,7 +207,8 @@ def test_web_mixed_sentinel_memory_and_detached():
         ROOT / "web" / "app.js"
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     assert "draftProfileMemory = '__mixed_draft__';" in source
-    assert "混合草稿的哨兵不能在脱离清理时丢失" in source
+    # 第一百二十七轮：脱离态同时保留文本与归属，注释契约更新
+    assert "混合草稿的文本、归属与哨兵都不能在脱离清理时丢失" in source
     assert "draftProfileSnapshot() || safeSessionGet(DRAFT_PROFILE_KEY)" in source
 
 
@@ -297,4 +298,6 @@ def test_web_empty_session_restores_inflight():
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     start = source.index("const messages = data.messages || [];")
     seg = source[start:start + 500]
-    assert "restoreInflightForOpenSession(expectedSession, messages);" in seg
+    # 第一百二十七轮：返回值参与 restoredInflightDraft 判断
+    assert "restoreInflightForOpenSession(expectedSession, messages)" in seg
+    assert "restoredInflightDraft = Boolean(" in seg

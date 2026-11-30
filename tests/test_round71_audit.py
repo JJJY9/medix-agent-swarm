@@ -446,18 +446,33 @@ def test_weekly_previous_counts_cross_week_session(
 
     monkeypatch.setattr(memory, "get_session_store", lambda: store)
     store.save_profile("妈妈", {})
+    # 日期相对今天生成：窗口为近 7 天与上一个 7 天，写死日期会随时
+    # 间推移落入窗口外（第一百二十七轮维护）
+    now = datetime.now().replace(microsecond=0)
+    cur_at = (now - timedelta(days=1)).replace(
+        hour=9, minute=0, second=0
+    ).strftime("%Y-%m-%dT%H:%M:%S")
+    cur_reply = (now - timedelta(days=1)).replace(
+        hour=9, minute=1, second=0
+    ).strftime("%Y-%m-%dT%H:%M:%S")
+    prev_at = (now - timedelta(days=9)).replace(
+        hour=9, minute=0, second=0
+    ).strftime("%Y-%m-%dT%H:%M:%S")
+    prev_reply = (now - timedelta(days=9)).replace(
+        hour=9, minute=1, second=0
+    ).strftime("%Y-%m-%dT%H:%M:%S")
+    created_at = (now - timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%S")
     with store._lock, store._conn:
         store._conn.execute(
             "INSERT INTO sessions(id, title, created_at, updated_at,"
             " profile, tags) VALUES (?,?,?,?,?,?)",
-            ("s-old", "长期会话", "2026-10-28T09:00:00",
-             "2026-11-16T09:00:00", "妈妈", "[]"),
+            ("s-old", "长期会话", created_at, cur_at, "妈妈", "[]"),
         )
         for mid, role, content, created in (
-            (1, "user", "上期问题", "2026-11-07T09:00:00"),
-            (2, "assistant", "上期回答", "2026-11-07T09:01:00"),
-            (3, "user", "本期问题", "2026-11-16T09:00:00"),
-            (4, "assistant", "本期回答", "2026-11-16T09:01:00"),
+            (1, "user", "上期问题", prev_at),
+            (2, "assistant", "上期回答", prev_reply),
+            (3, "user", "本期问题", cur_at),
+            (4, "assistant", "本期回答", cur_reply),
         ):
             store._conn.execute(
                 "INSERT INTO messages(session_id, id, role, content,"
