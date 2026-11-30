@@ -454,10 +454,31 @@ def _recent_amenorrhea_positive(text: str) -> bool:
 
 #: 其它明确的妊娠证据：验孕阳性、自然流产/流产了；血/尿 HCG 阳性、
 #: 「两道杠/一深一浅」等口语写法；「自然流产史」是既往史，不算当前妊娠
+#: 裸「试纸+阳性」的妊娠证据（排除非妊娠检测试纸）
+_BARE_STRIP_EVIDENCE_RE = re.compile(
+    r"试纸(?:呈|显示)?(?:阳性|弱阳性|浅阳性|两条杠|两道杠|双杠|一深一浅)"
+)
+_NON_PREGNANCY_STRIP_CONTEXT_RE = re.compile(
+    r"排卵|新冠|冠状病毒|抗原|血糖|尿糖|甲流|乙流|流感|乙肝|艾滋|"
+    r"丙肝|戊肝|核酸|毒品|幽门螺杆菌|潜血|大便|梅毒|HIV",
+    re.IGNORECASE,
+)
+
+
+def _pregnancy_evidence(text: str) -> bool:
+    """是否含妊娠证据：裸试纸需排除新冠/血糖等非妊娠检测语境。"""
+    if _PREGNANCY_EVIDENCE_RE.search(text):
+        return True
+    for match in _BARE_STRIP_EVIDENCE_RE.finditer(text):
+        window = text[max(0, match.start() - 12):match.start()]
+        if _NON_PREGNANCY_STRIP_CONTEXT_RE.search(window):
+            continue
+        return True
+    return False
+
+
 _PREGNANCY_EVIDENCE_RE = re.compile(
-    r"(?:(?:(?:验孕|早孕)(?:棒|试纸)?|"
-    r"(?<!排卵)(?<!新冠)(?<!抗原)(?<!血糖)(?<!尿糖)"
-    r"(?<!甲流)(?<!乙流)(?<!乙肝)(?<!梅毒)(?<!HIV)试纸)"
+    r"(?:(?:(?:验孕|早孕)(?:棒|试纸)?)"
     r"(?:呈|显示)?"
     r"(?:阳性|弱阳性|浅阳性|两条杠|两道杠|双杠|一深一浅)|"
     r"胎心(?:搏动)?|胎芽|胎停|"
@@ -3111,7 +3132,8 @@ _CONTINUATION_USE_RE = re.compile(
     r"和他(?:们)?(?:一样|一起)?|和她(?:们)?(?:一样|一起)?|"
     r"跟他们一样|跟她们一样)"
     r"[^，。；;?？]{0,8}?(?:在|还|一直)?\s*"
-    r"(?:吃|服用|服|用)([^，。；;?？]{0,16})"
+    # 「服」只作服药动词：排除「(不)舒服」「服气」
+    r"(?:吃|服用|(?<!舒)服(?!气)|用)([^，。；;?？]{0,16})"
 )
 #: 英文续用：I also/still take it（第一百三十二轮 [2]）
 _CONTINUATION_USE_EN_RE = re.compile(
@@ -3134,7 +3156,10 @@ _CONTINUATION_NEGATED_RE = re.compile(
     r"(?:吃|服用|服|用|过敏)"
 )
 _CONTINUATION_SAME_RE = re.compile(
+    # 「我也一样」单独成句/后接服药才是同药续用；
+    # 「我也一样头晕」是症状修饰（第一百三十三轮 [11]）
     r"我(?:也|跟他|跟她|跟他们|和他|和她|和他们)?一样"
+    r"(?=\s*(?:[，。；;?？!！]|$|在\s*(?:吃|服)|吃|服用))"
     r"|我也是(?:[，。；;?？]|$)"
 )
 _PRONOUN_OBJECTS = (
@@ -5608,6 +5633,10 @@ _ADULT_CHILD_SUBJECT_PREFIX_RE = re.compile(
     r"早上|上午|中午|下午|晚上|夜里|半夜|深夜|傍晚|清晨|"
     r"凌晨|一大早|睡前|今早|今晨|"
     r"[0-9一二两三四五六七八九十]+点(?:多|半)?|"
+    r"[0-9一二两三四五六七八九十半几]+(?:个)?"
+    r"(?:分钟|小时|钟头|天|周|星期)(?:以前|前)?|"
+    r"刚起床|刚醒|醒来|"
+    r"(?:早|午|晚)?饭(?:后|前)|"
     r"刚才|刚刚|最近|近来|近期|这几天|这两天|最近几天)"
     r"(?:起来|醒来)?(?:发现|看到|看见)?"
     r"(?:的|这|那)?\s*[，,]?\s*)*$"
@@ -6086,7 +6115,7 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
             _pregnancy_term_positive(pregnancy_text, term)
             for term in PREGNANCY_TERMS
         )
-        or _PREGNANCY_EVIDENCE_RE.search(pregnancy_text) is not None
+        or _pregnancy_evidence(pregnancy_text)
         or _recent_amenorrhea_positive(pregnancy_text)
         or _CAESAREAN_RECENT_RE.search(pregnancy_text) is not None
         or _postpartum_recent_positive(pregnancy_text)

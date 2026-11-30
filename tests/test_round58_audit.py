@@ -602,7 +602,7 @@ def test_frontend_round58_guards():
     ]
     # 首屏恢复等待后的会话接管复核与恢复失败处理
     assert "const takeover = Boolean(" in send
-    assert "会话已切换，刚才的主诉未提交" in send
+    assert "新建会诊仍在准备中，刚才的主诉未提交" in send
     assert "initialRestoreOk = Boolean(await restoreCurrentSession());" in send
     assert "resolveInitialSessionRestore(Boolean(ok))" in app_js
     # 等待发送期间禁止新建会话
