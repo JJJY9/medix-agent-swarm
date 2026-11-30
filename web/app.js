@@ -21293,6 +21293,9 @@ async function send(question, composerSubmit = false) {
       // 早先的提交已排队等待新建会话：第二次提交不能覆盖它的
       // 在途记录，否则排队中的主诉永久丢失（第一百三十一轮 [13]）
       restoreComposer(question);
+      // 恢复的草稿保留提交时的档案归属：等待期换档不能把它改挂到
+      // 新档案（第一百三十五轮 [17]）
+      preserveDraftProfile(submittedProfileSnapshot, question);
       pendingComposerProfile = null;
       window.alert(concurrencyBlockedHint());
       return;
@@ -21303,11 +21306,22 @@ async function send(question, composerSubmit = false) {
     // （第一百一十九轮 [9]）；落盘前先备份主槽里属于其它会话的
     // 未落库主诉（第一百二十二轮 [19]）
     preserveOtherSessionInflight('', question);
+    // 哨兵档案（未归属/混合/已删除）不是真实档案名：写进在途记录会
+    // 让刷新后的档案一致性校验永远失败，排队中的主诉无法恢复
+    // （第一百三十五轮 [11]）
+    const inflightProfileRaw = (
+      submittedProfileSnapshot
+      || activeProfileName || readStoredProfile() || ''
+    );
+    const inflightProfile = (
+      inflightProfileRaw === UNASSIGNED_DRAFT_PROFILE
+      || inflightProfileRaw === DELETED_DRAFT_PROFILE
+      || inflightProfileRaw === '__mixed_draft__'
+    ) ? '' : inflightProfileRaw;
     try {
       safeSessionSet(INFLIGHT_QUESTION_KEY, JSON.stringify({
         sessionId: '',
-        profile: submittedProfileSnapshot
-          || activeProfileName || readStoredProfile() || '',
+        profile: inflightProfile,
         question,
         at: Date.now(),
       }));

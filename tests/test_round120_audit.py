@@ -426,7 +426,9 @@ def test_web_launch_send_queued_guard():
 def test_web_launch_session_switch_check():
     source = _app_js()
     start = source.index("async function send(")
-    block = source[start:start + 2400]
+    block = source[start:source.index(
+        "async function retryAfterReconnect", start
+    )]
     assert "launchSessionSnapshot" in block
     # 等待超时统一按「未提交」结束（第一百三十三轮 [12]）
     assert "新建会诊仍在准备中，刚才的主诉未提交" in block
