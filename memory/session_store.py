@@ -5495,6 +5495,7 @@ class SessionStore:
         backup_contents: Optional[Dict[int, tuple]] = None,
         backup_tails: Optional[Dict[int, tuple]] = None,
         backup_softs: Optional[Dict[int, tuple]] = None,
+        note_value: Optional[str] = None,
     ) -> Optional[int]:
         """按「身份 + 内容」配对已存在的记录，返回可复用的行 id（没有则 None）。
 
@@ -5572,6 +5573,21 @@ class SessionStore:
                         )
                     )
                     if mismatch:
+                        continue
+                if note_value is not None and backup_tails:
+                    synth_tail_columns = (
+                        IMPORT_TAIL_COLUMNS.get(table) or ()
+                    )
+                    synth_tail = backup_tails.get(synth_id)
+                    if (
+                        "note" in synth_tail_columns
+                        and synth_tail is not None
+                        and synth_tail[
+                            synth_tail_columns.index("note")
+                        ] != self._tail_value_key(note_value)
+                    ):
+                        # 同内容孪生靠备注区分合成行：不能把另一条
+                        # 孪生的备注行锚到本行（第一百三十四轮 [14]）
                         continue
                 if synth_fallback is None:
                     synth_fallback = synth_id
@@ -6540,6 +6556,7 @@ class SessionStore:
                 and int(row["id"]) not in matched
                 and not _candidate_from_other_backup(int(row["id"]))
                 and _owns_edited_candidate(int(row["id"]))
+                and not _note_owned_by_other(int(row["id"]))
             ]
             return pool[0] if len(pool) == 1 else None
 
@@ -6591,10 +6608,16 @@ class SessionStore:
                     # 其它记录不能当存活证据
                     continue
                 local_note = self._tail_value_key(row["note"])
+                if local_note == other_note:
+                    return True
                 if (
-                    local_note == other_note
-                    or _note_edit_related(local_note, other_note)
+                    other_note
+                    and local_note.startswith(other_note)
+                    and _candidate_edited(local_id)
                 ):
+                    # 只有「备注为被删行备注的延伸且有编辑证据」才是
+                    # 它的编辑版本；更短前缀的补插副本不算
+                    # （第一百三十四轮 [8][14]）
                     return True
             return False
 
@@ -6613,6 +6636,22 @@ class SessionStore:
             if local_note is None or local_note == own_note:
                 return False
             own_strength = _note_edit_strength(local_note, own_note)
+            if candidate == raw_id and own_strength > 0:
+                # 主键未漂移且候选就是本行的编辑版本：不判兄弟归属
+                return False
+            # 主键未漂移时，候选行 id 恰等于某条兄弟备份行的原始主键
+            # 且备注编辑关系指向它：候选就是那条记录的存活版本
+            # （第一百三十四轮 [8][16]）
+            if candidate != raw_id and candidate in (backup_contents or {}):
+                candidate_note = _expected_note_key(candidate)
+                if (
+                    candidate_note is not None
+                    and (
+                        local_note == candidate_note
+                        or _note_edit_related(local_note, candidate_note)
+                    )
+                ):
+                    return True
             created_key = str(created_at_value or "")
             for other_id in (backup_contents or {}):
                 if other_id == raw_id:
@@ -13676,6 +13715,7 @@ class SessionStore:
                             raw_id=_safe_db_id(raw.get("id")),
                             created_at_value=created_key,
                             pre_existing_ids=care_pre_ids,
+                            note_value=normalized["note"],
                             backup_exported_at=backup_exported_at,
                             backup_ids=care_backup_meta["ids"],
                             backup_profiles=care_backup_meta["profiles"],
@@ -14635,6 +14675,7 @@ class SessionStore:
             #: 这条预约，避免同档案同日其它预约的墓碑误杀
             #: （第一百三十二轮 [11]）
             raw_reminder_owner_appointments: Dict[int, int] = {}
+            raw_reminder_linked_visits: set = set()
             if isinstance(raw_visit_records, list):
                 for raw_visit in raw_visit_records:
                     if not isinstance(raw_visit, dict):
@@ -14645,6 +14686,8 @@ class SessionStore:
                     raw_fa = _safe_db_id(
                         raw_visit.get("followup_appointment_id")
                     )
+                    if raw_fr > 0:
+                        raw_reminder_linked_visits.add(raw_fr)
                     if raw_fr > 0 and raw_fa > 0:
                         raw_reminder_owner_appointments.setdefault(
                             raw_fr, raw_fa
@@ -15357,6 +15400,13 @@ class SessionStore:
                                             ),
                                         ).fetchone() is not None
                                     )
+                                elif reminder_id in (
+                                    raw_reminder_linked_visits
+                                ):
+                                    # 有就诊链接但 fa=0：无法确定墓碑
+                                    # 所属预约，不能按同日任意预约宽
+                                    # 匹配误杀（第一百三十四轮 [9]）
+                                    tombstone_blocked = False
                                 else:
                                     tombstone_blocked = (
                                         self._conn.execute(
@@ -21677,6 +21727,46 @@ class SessionStore:
                 # 搬一次；owner 属于另一条就诊时同样不能迁移（与
                 # _drop_visit_followup_locked / _schedule_followup_sync
                 # 的 owner 校验口径一致）
+                migratable_appts = [
+                    int(mig_row["id"])
+                    for mig_row in self._conn.execute(
+                        "SELECT id FROM appointments"
+                        " WHERE status = 'upcoming' AND profile = ?"
+                        "   AND (owner_visit_id = ?"
+                        "        OR (owner_visit_id = 0 AND note LIKE ?))",
+                        (
+                            old_profile, int(visit_id),
+                            f"%{marker_text}%",
+                        ),
+                    ).fetchall()
+                ]
+                for migratable_id in migratable_appts:
+                    # 与直接链接分支同策略：先解除其它就诊指向该
+                    # 预约的遗留共享链接，避免它们继续抑制逾期复诊
+                    # （第一百三十四轮 [15]）
+                    other_links = self._conn.execute(
+                        "SELECT id, followup_reminder_id"
+                        " FROM visit_records"
+                        " WHERE followup_appointment_id = ?"
+                        " AND id != ?",
+                        (migratable_id, int(visit_id)),
+                    ).fetchall()
+                    for other_link in other_links:
+                        other_reminder = int(
+                            other_link["followup_reminder_id"] or 0
+                        )
+                        if other_reminder:
+                            self._clean_unlinked_detached_reminder(
+                                other_reminder, int(other_link["id"])
+                            )
+                    self._conn.execute(
+                        "UPDATE visit_records"
+                        " SET followup_appointment_id = 0,"
+                        " followup_reminder_id = 0, updated_at = ?"
+                        " WHERE followup_appointment_id = ?"
+                        " AND id != ?",
+                        (now, migratable_id, int(visit_id)),
+                    )
                 self._conn.execute(
                     "UPDATE appointments SET profile = ?, updated_at = ?"
                     " WHERE status = 'upcoming' AND profile = ?"

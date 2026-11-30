@@ -21368,7 +21368,7 @@ async function send(question, composerSubmit = false) {
   // 输入框草稿属于另一位档案（换档后未重新输入）：不能按新档案落库
   try {
     const submittedProfile = submittedProfileSnapshot;
-    const draftProfile = (
+    let draftProfile = (
       submittedProfile
       || draftProfileSnapshot()
       || safeSessionGet(DRAFT_PROFILE_KEY) || ''
@@ -21418,6 +21418,14 @@ async function send(question, composerSubmit = false) {
           els.input.value = question;
         }
         autoGrow();
+        try {
+          // 再次回车仍按未归属草稿拦截（第一百三十四轮 [11]）
+          safeSessionSet(DRAFT_KEY, question);
+          safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+          draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+        } catch {
+          // 隐私模式忽略
+        }
         return;
       }
       if (
@@ -21429,8 +21437,21 @@ async function send(question, composerSubmit = false) {
           els.input.value = question;
         }
         autoGrow();
+        try {
+          // 取消确认后保留未归属哨兵，避免下一次回车静默发送
+          // （第一百三十四轮 [11]）
+          safeSessionSet(DRAFT_KEY, question);
+          safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+          draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+        } catch {
+          // 隐私模式忽略
+        }
         return;
       }
+      // 用户已确认按当前档案发送：本地判定值同步更新，否则紧随
+      // 其后的跨档案守卫会用陈旧哨兵再次拦截
+      // （第一百三十四轮 [13]）
+      draftProfile = currentProfile;
       draftProfileMemory = currentProfile;
       try {
         safeSessionSet(DRAFT_PROFILE_KEY, currentProfile);
@@ -23534,7 +23555,17 @@ function settleDraftForSession(targetId, sessionProfile = '') {
   ) {
     // 本页尚无会话时输入的草稿：另一标签页建立共享会话后本页刷新
     // 采纳了它。草稿仍属于本页用户，不能按「其它会话的草稿」清掉；
-    // 改挂到采纳的会话后，后续对账与提交都按该会话处理（第八十四轮）
+    // 改挂到采纳的会话后，后续对账与提交都按该会话处理（第八十四轮）。
+    // 采纳会话绑定档案时同样写未归属哨兵，发送需确认
+    // （第一百三十四轮 [16]）
+    if (sessionProfile && !safeSessionGet(DRAFT_PROFILE_KEY)) {
+      try {
+        safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      } catch {
+        // 隐私模式忽略
+      }
+    }
     safeSessionSet(DRAFT_OWNER_KEY, target);
     return;
   }
