@@ -20913,10 +20913,13 @@ async function restoreCurrentSession(
 
     const messages = data.messages || [];
     if (!messages.length) {
+      let restoredInflightDraft = false;
       if (restorePending && expectedSession && !sendInFlight) {
         // 备份槽里属于本会话的未落库主诉在空会话里同样要放回
         // 输入框，与 openSession 口径一致（第一百二十六轮 [14]）
-        restoreInflightForOpenSession(expectedSession, messages);
+        restoredInflightDraft = Boolean(
+          restoreInflightForOpenSession(expectedSession, messages)
+        );
       }
       if (deepLinkedSession) {
         if (
@@ -20931,7 +20934,12 @@ async function restoreCurrentSession(
           // 深链指向空会话：清掉本标签页上一患者的草稿/档案，避免把
           // 旧上下文带进这个会话，然后允许正常发送
           applyPatientContext({});
-          setActiveProfile(data.profile || '');
+          if (!restoredInflightDraft) {
+            setActiveProfile(data.profile || '');
+          }
+          // 刚恢复出在途主诉时必须保留原档案与草稿归属：清空档案
+          // 会让跨档案发送守卫永久拦截，主诉再也发不出去
+          // （第一百二十七轮 [10]）
         }
         consumeDeepLink();
         contextUserEdited = false;
@@ -21346,6 +21354,29 @@ async function send(question, composerSubmit = false) {
       els.profileSelect.value || activeProfileName
       || readStoredProfile() || ''
     );
+    if (
+      (
+        submittedProfile
+        || composerText === question.trim()
+        || draftText === question.trim()
+      )
+      && draftProfile === '__mixed_draft__'
+    ) {
+      // 混合哨兵不指向具体档案：提示用户整体改写，而不是回显
+      // 内部哨兵或错误档案名（第一百二十七轮 [1]）
+      window.alert('输入框混有两位患者的文本，请整体改写后再发送。');
+      if (!els.input.value.trim()) {
+        els.input.value = question;
+      }
+      autoGrow();
+      try {
+        safeSessionSet(DRAFT_KEY, question);
+        safeSessionSet(DRAFT_PROFILE_KEY, draftProfile);
+      } catch {
+        // 隐私模式忽略
+      }
+      return;
+    }
     if (
       (
         submittedProfile
@@ -23133,23 +23164,28 @@ function saveDraft() {
   draftTimer = setTimeout(() => {
     try {
       if (composerIsDetached()) {
-        safeSessionRemove(DRAFT_KEY);
-        safeSessionRemove(DRAFT_OWNER_KEY);
         if (
           draftProfileMemory === '__mixed_draft__'
           || safeSessionGet(DRAFT_PROFILE_KEY) === '__mixed_draft__'
         ) {
-          // 混合草稿的哨兵不能在脱离清理时丢失，否则跨档案守卫失效
-          // （第一百二十六轮 [10]）
+          // 混合草稿的文本、归属与哨兵都不能在脱离清理时丢失：
+          // 只留哨兵会让页面重开后没有基线文本，首次键入就被
+          // 当前档案覆盖（第一百二十七轮 [1]）
           draftProfileMemory = '__mixed_draft__';
+          if (els.input.value.trim()) {
+            safeSessionSet(DRAFT_KEY, els.input.value);
+            safeSessionSet(DRAFT_OWNER_KEY, ownerSnapshot);
+          }
           try {
             safeSessionSet(DRAFT_PROFILE_KEY, '__mixed_draft__');
           } catch {
             // 隐私模式忽略
           }
-        } else {
-          safeSessionRemove(DRAFT_PROFILE_KEY);
+          return;
         }
+        safeSessionRemove(DRAFT_KEY);
+        safeSessionRemove(DRAFT_OWNER_KEY);
+        safeSessionRemove(DRAFT_PROFILE_KEY);
         return;
       }
       if (els.input.value.trim()) {
@@ -23215,6 +23251,22 @@ function flushDraftNow() {
   clearTimeout(draftTimer);
   try {
     if (composerIsDetached()) {
+      if (
+        draftProfileMemory === '__mixed_draft__'
+        || safeSessionGet(DRAFT_PROFILE_KEY) === '__mixed_draft__'
+      ) {
+        // 与 saveDraft 一致：混合草稿的文本与归属随哨兵一起落盘，
+        // 刷新/关页后仍能按跨档案规则拦截（第一百二十七轮 [1]）
+        draftProfileMemory = '__mixed_draft__';
+        if (els.input.value.trim()) {
+          safeSessionSet(DRAFT_KEY, els.input.value);
+          safeSessionSet(
+            DRAFT_OWNER_KEY, pendingSessionReset ? '' : (sessionId || '')
+          );
+        }
+        safeSessionSet(DRAFT_PROFILE_KEY, '__mixed_draft__');
+        return;
+      }
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
@@ -24217,10 +24269,18 @@ els.input.addEventListener('input', () => {
         const previousDraft = String(safeSessionGet(DRAFT_KEY) || '');
         const stillEditingOwnDraft = Boolean(
           existingOwner
-          && previousDraft
           && (
-            els.input.value.includes(previousDraft)
-            || draftTextSimilarity(previousDraft, els.input.value) >= 0.5
+            (
+              previousDraft
+              && (
+                els.input.value.includes(previousDraft)
+                || draftTextSimilarity(previousDraft, els.input.value) >= 0.5
+              )
+            )
+            // 旧版只在 PROFILE 槽留下混合哨兵（无基线文本）：无法
+            // 证明当前输入已整体替换，保持拦截直到清空重写
+            // （第一百二十七轮 [1]）
+            || (existingOwner === '__mixed_draft__' && !previousDraft)
           )
         );
         if (!stillEditingOwnDraft) {

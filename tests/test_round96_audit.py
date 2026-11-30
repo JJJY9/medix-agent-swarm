@@ -415,7 +415,10 @@ def test_web_restore_session_restores_backup_inflight():
     end = source.index("function restoreComposer(", start)
     block = source[start:end]
     assert "restorePending" in block
-    assert "restoreInflightForOpenSession(expectedSession, messages);" in block
+    assert (
+        "restoreInflightForOpenSession(expectedSession, messages)"
+        in block
+    )
     assert "restoreCurrentSession('', 0, true)" in source
 
 

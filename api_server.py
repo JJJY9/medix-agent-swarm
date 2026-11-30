@@ -14332,8 +14332,14 @@ def _family_attention(
     preview_today = datetime.now().strftime("%Y-%m-%d")
     if preview_worst_started:
         # 产生最差打卡率的药当天新开：样本不足
-        # （第一百二十轮 [19]）
-        preview_sample_ok = preview_worst_started[:10] < preview_today
+        # （第一百二十轮 [19]）；恢复用药当天重启（started_at 被
+        # 重置为今天）仍按历史疗程照常评估，不能被当成新药
+        # （第一百二十七轮 [13]）
+        preview_sample_ok = (
+            preview_worst_started[:10] < preview_today
+            or bool(medications.get("worst_resumed"))
+            or bool(medications.get("resumed_today"))
+        )
     else:
         preview_sample_ok = (
             (

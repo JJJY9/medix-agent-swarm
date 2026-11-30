@@ -1444,6 +1444,7 @@ _RECENT_STOP_SUFFIX = re.compile(
 #: 近期「开始不吃…了」仍按当前用药保守处理（停药 1–2 天内 INR 偏高）
 _RECENT_NO_EAT_CONTEXT = re.compile(
     r"(?:今天|昨天|前天|刚才|刚刚|今早|昨晚|凌晨|前几天|"
+    r"最近|近来|近期|"
     r"[0-9一二两三四五六七八九十]+\s*(?:天|周)前|"
     r"[0-9一二两三四五六七八九十]+\s*天)"
     r"[^，。；,.!?！？\n]{0,6}?(?:开始|就|才|已经?)?\s*"
@@ -1515,7 +1516,20 @@ _RECENT_STOP_CONTEXT_EN = re.compile(
     r"|(?:1|2|a|an|one|two)\s*weeks?\s+ago)"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"(?:yesterday|today|last night|last week|this morning|tonight|"
-    r"the day before yesterday|a couple of days ago)",
+    r"the day before yesterday|a couple of days ago)"
+    # stopped X for N days/1-2 weeks、on (last) Monday、N days back
+    # 与中文「停了 N 天」同口径（第一百二十七轮 [3]）
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"for\s+(?:[1-9]|1[0-4]|one|two|three|four|five|six|seven|eight|"
+    r"nine|ten|eleven|twelve|thirteen|fourteen)\s+days?"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"for\s+(?:1|2|a|an|one|two)\s*weeks?"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"on\s+(?:last\s+)?(?:monday|tuesday|wednesday|thursday|friday|"
+    r"saturday|sunday)"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"(?:[1-9]|1[0-4]|a|one|two|three|four|five|six|seven|eight|nine|"
+    r"ten|eleven|twelve|thirteen|fourteen)\s+days?\s+back",
     re.IGNORECASE,
 )
 #: 英文「off X for N days/until yesterday」：近期停药仍有抗凝作用
@@ -1639,13 +1653,61 @@ _RESTART_USE_SUFFIX = re.compile(
     r"周[一二三四五六日天]|礼拜[一二三四五六日天]?|"
     r"(?:[0-9一二两三四五六七八九十]+)\s*天前)(?:才|就)?"
     r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面)"
-    r"|服用|口服)上了"
+    r"|服用|口服)(?:上了|了)"
     # 「我以前吃华法林，现在也吃/也在吃/目前也吃着」（第一百一十七
     # 轮 [1]）
     r"|(?:现在|目前|当前|如今)(?:也|都|又)?(?:在|还)?"
     r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面)"
     r"|服用|口服|用)(?:着|呢)?)"
 )
+#: 续用核心模式（去掉「^[^。；;！!？?\n]{0,24}」前导窗口）：
+#: 逐个匹配判断每个续用宾语归属，避免整个搜索被最长前导窗口
+#: 带到后面的「今天吃了X」而误判（第一百二十七轮 [2]）
+_RESTART_USE_CORE = re.compile(
+    _RESTART_USE_SUFFIX.pattern[len(r"^[^。；;！!？?\n]{0,24}"):],
+    re.IGNORECASE,
+)
+
+
+def _restart_tail_is_other(tail: str, alias_lower: str) -> bool:
+    """续用宾语是否是另一种药/非药物对象（True=他药）。"""
+    tail = re.sub(
+        r"^[0-9一二两三四五六七八九十半几]+\s*"
+        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)\s*",
+        "",
+        tail,
+        flags=re.IGNORECASE,
+    )
+    tail = re.sub(r"(?:着|呢|啊|呀|吧|了|啦)+$", "", tail).strip()
+    tail = re.sub(
+        r"(?:起来|下去|上来|下来|上去|上|下)$", "", tail
+    ).strip()
+    if not tail:
+        return False
+    lowered = tail.lower()
+    pronoun = re.sub(r"(?:的?药[物片品剂]?)+$", "", lowered).strip()
+    if lowered in (
+        "这个", "那个", "它", "这种", "那种", "这些", "那些", "药",
+        "同样的药", "一样的药",
+    ) or pronoun in (
+        "这个", "那个", "它", "这种", "那种", "这些", "那些",
+        "同样的", "一样的", "同样", "一样", "这", "该", "此",
+        "原来", "之前",
+    ):
+        return False
+    if alias_lower in lowered or lowered in alias_lower:
+        return False
+    if re.fullmatch(
+        r"(?:[0-9一二两三四五六七八九十半几]+\s*(?:个)?\s*"
+        r"(?:多)?\s*(?:天|日|周|星期|个月|月|年)"
+        r"|半年|几天|一段时间|一阵子|长期|好久|很久)"
+        r"(?:的疗程|疗程|左右)?",
+        lowered,
+    ):
+        return False
+    return True
+
+
 #: 宾语前置的续用：「阿司匹林还在吃」。词表与 triage 的
 #: _RESTART_OBJECT_BEFORE_RE 保持同一来源（第九十五/九十六轮）
 _RESTART_OBJECT_BEFORE_RE = re.compile(
@@ -1666,58 +1728,17 @@ def _restart_names_other_medication(
     用药（第八十九轮）。
     """
     text = str(follow or "")
-    match = _RESTART_USE_SUFFIX.search(text)
+    match = _RESTART_USE_CORE.search(text)
     if match is not None:
         tail = re.split(
             r"[，。；,.!?！？\n]", text[match.end():], maxsplit=1
         )[0][:12]
-        tail = re.sub(
-            r"^[0-9一二两三四五六七八九十半几]+\s*"
-            r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)\s*",
-            "",
-            tail,
-            flags=re.IGNORECASE,
-        )
-        tail = re.sub(r"(?:着|呢|啊|呀|吧|了|啦)+$", "", tail).strip()
-        tail = re.sub(
-            r"(?:起来|下去|上来|下来|上去|上|下)$", "", tail
-        ).strip()
-        if tail:
-            lowered = tail.lower()
-            # 代词宾语仍指本药；剥掉尾部「药/药物/药片/药品/药剂」后
-            # 与代词词表比对，覆盖这个药/这个药物/原来的药/这种药片等
-            # 常见形式（第一百零三轮 [3]、第一百零四轮 [14]，
-            # 与 triage 的宾语归一化对齐）
-            pronoun = re.sub(
-                r"(?:的?药[物片品剂]?)+$", "", lowered
-            ).strip()
-            if lowered in (
-                "这个", "那个", "它", "这种", "那种", "这些", "那些", "药",
-                "同样的药", "一样的药",
-            ) or pronoun in (
-                "这个", "那个", "它", "这种", "那种", "这些", "那些",
-                "同样的", "一样的", "同样", "一样", "这", "该", "此",
-                "原来", "之前",
-            ):
-                # 代词宾语仍指本药
-                pass
-            elif alias_lower in lowered or lowered in alias_lower:
-                # 宾语就是本药：正常续用
-                pass
-            elif re.fullmatch(
-                r"(?:[0-9一二两三四五六七八九十半几]+\s*(?:个)?\s*"
-                r"(?:多)?\s*(?:天|日|周|星期|个月|月|年)"
-                r"|半年|几天|一段时间|一阵子|长期|好久|很久)"
-                r"(?:的疗程|疗程|左右)?",
-                lowered,
-            ):
-                # 疗程/时长不是另一种药（继续吃两周）
-                pass
-            else:
-                # 宾语是另一种药（含未登记药名）或明显非药物对象
-                # （电脑/火锅/中药调理）：都不是本药续用
-                # （第一百零二轮 [7][13]）
-                return True
+        if _restart_tail_is_other(tail, alias_lower):
+            # 首个续用说的是另一种药（还在吃阿司匹林/在吃布洛芬）：
+            # 不能复活本药；无宾语续用（昨天吃了/今天开始吃了）仍指
+            # 本药，后一分句的他药宾语不覆盖本药续用
+            # （第一百二十七轮 [2]）
+            return True
     for before in _RESTART_OBJECT_BEFORE_RE.finditer(text):
         obj = re.sub(
             r"(?:这|那|个|种|些|药)+$", "", before.group(1)
@@ -1903,6 +1924,43 @@ def _clause_bounds(text: str, start: int, end: int) -> tuple:
     return left, right
 
 
+_DOSE_BEFORE_STOP_RE = re.compile(
+    r"^\s*(?:[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?\s*"
+    r"(?:mg|毫克|克|g|片|粒|丸|袋|包|支|瓶|滴|毫升|ml|单位|iu))"
+    r"\s*(?:(?:每日|每天|每晚|每早|一天|一日)\s*"
+    r"[一二两三四五六七八九十0-9]*\s*次?|qd|bid|tid|qn)?\s*"
+    r"(?:已|已经)?\s*"
+    r"(?:停用|停药|停服|停了|停止服用|停止使用|不吃了)",
+    re.IGNORECASE,
+)
+
+
+def _dose_stop_suffix(
+    suffix: str, alias_lower: str = ""
+) -> str:
+    """「药名 3mg 已停用两年/停用三天」中剂量片后的停药等级。
+
+    返回 "recent"/"stopped"/""（未命中）；近期与远期口径与
+    _RECENT_STOP_* 一致（第一百二十七轮 [3]）。
+    """
+    match = _DOSE_BEFORE_STOP_RE.match(str(suffix or ""))
+    if match is None:
+        return ""
+    rest = str(suffix or "")[match.end():]
+    tail = re.split(r"[，。；,.!?！？\n]", rest, maxsplit=1)[0][:16]
+    if not tail.strip():
+        # 裸「已停用」时长未知：保持未决，沿用其他条件的保守判定
+        return ""
+    probe = "停用" + tail
+    if (
+        _RECENT_STOP_SUFFIX.search(probe) is not None
+        or _RECENT_STOP_CONTEXT.search(probe) is not None
+        or _RECENT_NO_EAT_CONTEXT.search(probe) is not None
+    ):
+        return "recent"
+    return "stopped"
+
+
 def _alias_matches(text: str, alias: str) -> bool:
     """匹配药名：英文按单词边界、否定语境与短中文别名按用药语境过滤。"""
     alias_lower = alias.lower()
@@ -1983,6 +2041,7 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or _RECENT_STOP_PREFIX.search(prefix)
                 or _RECENT_STOP_PREFIX_EN.search(prefix)
                 or _RECENT_STOP_SUFFIX.search(suffix)
+                or _dose_stop_suffix(suffix, alias_lower) == "recent"
                 or _RECENT_STOP_SUFFIX_EN.search(suffix)
                 or _RECENT_STOP_CONTEXT.search(prefix + suffix)
                 or _RECENT_NO_EAT_CONTEXT.search(prefix + suffix)
@@ -2003,6 +2062,7 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or _STOPPED_USE_PREFIX.search(prefix)
                 or _STOPPED_USE_PREFIX_LONG.search(prefix)
                 or _STOPPED_USE_SUFFIX.search(suffix)
+                or _dose_stop_suffix(suffix, alias_lower) == "stopped"
                 or (
                     _BRACKET_STOP_SUFFIX.search(suffix)
                     and not _bracket_stop_is_recent(suffix)
@@ -2075,6 +2135,7 @@ def _alias_matches(text: str, alias: str) -> bool:
             )
             or _RECENT_STOP_PREFIX.search(prefix)
             or _RECENT_STOP_SUFFIX.search(suffix)
+            or _dose_stop_suffix(suffix, alias_lower) == "recent"
             or _RECENT_STOP_CONTEXT.search(prefix + suffix)
             or _RECENT_NO_EAT_CONTEXT.search(prefix + suffix)
             # 「我之前吃华法林，昨天停药了」：近期停药仍有抗凝作用，
@@ -2104,6 +2165,7 @@ def _alias_matches(text: str, alias: str) -> bool:
             or _STOPPED_USE_PREFIX.search(prefix)
             or _STOPPED_USE_PREFIX_LONG.search(prefix)
             or _STOPPED_USE_SUFFIX.search(suffix)
+            or _dose_stop_suffix(suffix, alias_lower) == "stopped"
             # 「华法林两年前就改成氯吡格雷了」：本药已被换掉；剂量/
             # 频次/服法变化（改成吃半片/隔天一次）不算换药
             # （第一百零九轮 [16]、第一百一十轮 [1][7]）

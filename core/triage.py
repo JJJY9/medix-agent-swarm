@@ -1711,6 +1711,16 @@ _URGENT_HELP_RE = re.compile(
     # （第一百一十五轮 [1]）
     r"(?:需要|要|应该|得)\s*(?:去|到|送|上|叫|打)?\s*"
     r"(?:看(?:一下)?医生|看大夫|医生|救护车|急救|120)"
+    # 「得去医院吗/要去急诊吗」必须是疑问形态；「明天要去医院
+    # 体检/拿药」是计划陈述，不算求助（第一百二十七轮 [2] 修订）
+    r"|(?:需要|要|应该|得)\s*(?:马上|立刻|立即|赶紧|尽快|现在就)?\s*"
+    r"(?:去|到)?\s*(?:医院|急诊)\s*(?:吗|嘛|呢|么)"
+    # 进行/完成态求助：正在去医院的路上、已经叫救护车了、打了120
+    # （第一百二十七轮 [2]）
+    r"|(?:正在|已经|在)?\s*(?:去|送|前往)?\s*医院(?:的)?路上"
+    r"|(?:已经)?\s*叫了?\s*(?:救护车|120)"
+    r"|(?:已经)?\s*打了?\s*120"
+    r"|(?:正在)?\s*送(?:去)?\s*急诊"
     r"|怎么缓解|怎么治疗)"
 )
 
@@ -2064,7 +2074,13 @@ def _clean_complaint_clause(
         and _URGENT_HELP_RE.search(clause) is None
         and re.search(
             r"死|有事|要紧|严重|危险|猝死|救命|急诊|去医院|"
-            r"不管用|没用|没效果|无效|加重|止不住",
+            r"不管用|没用|没效果|无效|加重|止不住|"
+            # 重症病名/ACS 修饰与担忧问句：胸痛伴大汗会不会是心梗、
+            # 咯血会不会是肺癌、抽搐会不会是癫痫（第一百二十七轮 [1][5]）
+            r"大汗|冷汗|放射|压榨|"
+            r"会不会是|会不会得|会是(?:心梗|心绞痛|心肌梗|夹层|"
+            r"肺栓塞|卒中|中风|脑梗|癌|癫痫|哮喘|心衰|宫外孕)|"
+            r"(?:自己)?(?:好|缓解|恢复)",
             clause,
         ) is None
         and _EDUCATIONAL_NO_CONTEXT_RE.search(clause) is not None
@@ -3471,10 +3487,29 @@ _RECENT_STOP_PATTERN = re.compile(
 #: 「昨天开始不吃华法林了」不能整句丢弃。裸「不吃了」仍按已停处理
 _RECENT_NO_EAT_PATTERN = re.compile(
     r"(?:今天|昨天|前天|刚才|刚刚|今早|昨晚|凌晨|前几天|"
+    r"最近|近来|近期|"
     r"[0-9一二两三四五六七八九十]+\s*(?:天|周)前|"
     r"[0-9一二两三四五六七八九十]+\s*天)"
     r"[^，。；;,.!?！？\n]{0,6}?(?:开始|就|才|已经?)?\s*"
     r"(?:不吃|不吃了|不再吃|不再服用)"
+)
+#: 剂量片段（3mg/10毫升/每日一次等）：停药片挂在剂量后时归前药
+_TRIAGE_DOSE_FRAGMENT_RE = re.compile(
+    r"^[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?\s*"
+    r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)"
+    r"(?:\s*/\s*(?:日|天|次))?$",
+    re.IGNORECASE,
+)
+#: 动词在前的停药片（已停用两年/停用三天/已停用），可单独成片
+_VERB_FIRST_STOP_TAIL_RE = re.compile(
+    r"^(?:已|已经)?(?:停用|停药|停服|停了|"
+    r"停的(?!时间|时候|日子|那天|话)|停掉|停掉了|停止了|停止服用|"
+    r"停止使用|不吃了|不再吃了)"
+    r"\s*(?:已经|已有|已|有)?\s*"
+    r"(?:[0-9一二两三四五六七八九十半几]+\s*(?:个)?\s*"
+    r"(?:多|半|来)?\s*(?:天|日|周|星期|个月|月|年)(?:半|多|来)?|"
+    r"大半年|半年(?:\s*多)?|好几年|好久|很久|数月|几个?月|"
+    r"一段时间|去年|前年|上个月|上周|最近)?\s*(?:了|啦)?$"
 )
 #: 明确远期停药（月/年量级）才按已结束处理；裸「停用/停了」保守
 #: 视为仍有抗凝作用（停药 1–2 天内 INR 仍可能偏高）
@@ -4188,7 +4223,7 @@ _RESTART_TEXT_RE = re.compile(
     r"周[一二三四五六日天]|礼拜[一二三四五六日天]?|"
     r"(?:[0-9一二两三四五六七八九十]+)\s*天前)(?:才|就)?"
     r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面)"
-    r"|服用|口服)上了)"
+    r"|服用|口服)(?:上了|了))"
 )
 #: 续用线索的宾语（还在吃阿司匹林）：换药后不能复活既往药
 _RESTART_OBJECT_RE = re.compile(
@@ -4239,7 +4274,7 @@ _RESTART_OBJECT_RE = re.compile(
     r"(?:开始(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|"
     r"汤|粥|面|零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服)(?:了)?"
     r"|(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
-    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服)上了))"
+    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服)(?:上了|了)))"
     r"(?:了)?\s*([一-龥A-Za-z0-9]{1,10})"
 )
 #: 代词/泛称宾语（还在吃这个/那种药）仍指同一药物
@@ -4277,6 +4312,16 @@ def _restart_names_other_medication(follow: str, clause: str) -> bool:
     原来的续用语义。
     """
     match = _RESTART_OBJECT_RE.search(follow)
+    if match is not None:
+        first_text = _RESTART_TEXT_RE.search(follow)
+        if (
+            first_text is not None
+            and first_text.end() <= match.start()
+        ):
+            # 更早出现了不带宾语的无重叠续用（昨天吃了，今天吃了布洛芬）：
+            # 无宾语续用指回本药，后分句他药宾语不覆盖
+            # （第一百二十七轮 [2]）
+            match = None
     if match is None:
         # 宾语前置：「阿司匹林还在吃」说的是另一种药，不能复活
         # 既往分句的药（第八十九轮）。只有宾语确为已知药名时才
@@ -5212,6 +5257,25 @@ def _active_medical_text(
                             _STOP_VERB_PATTERN.search(item)
                             or _LONG_STOP_PATTERN.search(item)
                         ):
+                            if (
+                                _VERB_FIRST_STOP_TAIL_RE.match(item)
+                                and not _RECENT_STOP_PATTERN.search(item)
+                                and not _RECENT_NO_EAT_PATTERN.search(item)
+                                and residual_parts
+                            ):
+                                prev_piece = (
+                                    pieces[piece_index - 1]
+                                    if piece_index else ""
+                                )
+                                if _TRIAGE_DOSE_FRAGMENT_RE.match(
+                                    prev_piece
+                                ) or any(
+                                    term in prev_piece
+                                    for term in _OTHER_STOP_DRUG_TAILS
+                                ):
+                                    # 「华法林 已停用两年」：停药片归属
+                                    # 前一项药名（第一百二十七轮 [3]）
+                                    residual_parts.pop()
                             continue
                         following = (
                             pieces[piece_index + 1]
@@ -5220,6 +5284,18 @@ def _active_medical_text(
                         if following and bare_time_stop.match(following):
                             # 「阿司匹林 两个月前已停用」：空格后的
                             # 时长+停药归属于前一项药名，一起剔除
+                            continue
+                        if (
+                            following
+                            and _VERB_FIRST_STOP_TAIL_RE.match(following)
+                            and not _RECENT_STOP_PATTERN.search(following)
+                            and not _RECENT_NO_EAT_PATTERN.search(following)
+                            and _TRIAGE_DOSE_FRAGMENT_RE.match(item)
+                        ):
+                            # 「华法林 3mg 已停用两年」：剂量片后的停药
+                            # 归属于前一项药名（第一百二十七轮 [3]）
+                            if residual_parts:
+                                residual_parts.pop()
                             continue
                         # 只有确含药名证据的分项才保留
                         # （「和/与/空格」连接与剂量片段拆分后的
