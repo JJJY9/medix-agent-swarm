@@ -20938,6 +20938,17 @@ async function restoreCurrentSession(
           restoreInflightForOpenSession(expectedSession, messages)
         );
       }
+      if (
+        sessionId === expectedSession
+        && safeSessionGet(ADOPTED_SESSION_KEY) === expectedSession
+        && !String(data.profile || '').trim()
+      ) {
+        // 取回成功但会话为空：采纳会话的加载已经完成，不能把
+        // 「从未渲染」当成仍在加载，否则常用主诉与输入会被永久
+        // 拦截（第一百四十一轮 [17]）。不设置 renderedSessionId，
+        // 空会话仍按未知会话处理发送解绑守卫。
+        safeSessionRemove(ADOPTED_SESSION_KEY);
+      }
       if (deepLinkedSession) {
         if (
           contextUserEdited
@@ -24684,13 +24695,26 @@ els.input.addEventListener('input', () => {
             // 证明当前输入已整体替换，保持拦截直到清空重写
             // （第一百二十七轮 [1]）
             || (existingOwner === '__mixed_draft__' && !previousDraft)
+            // 未归属哨兵同样粘性：渲染完成后继续键入不能把它改写成
+            // 当前档案，否则未经确认的草稿按会话档案静默发送
+            //（第一百四十一轮 [11]）
+            || existingOwner === UNASSIGNED_DRAFT_PROFILE
           )
         );
         if (!stillEditingOwnDraft) {
-          draftProfileMemory = (
-            activeProfileName || readStoredProfile() || ''
-          );
-          safeSessionSet(DRAFT_PROFILE_KEY, draftProfileMemory);
+          if (adoptedSessionUnrenderedDraft()) {
+            // 采纳的其它标签页会话仍在恢复：此刻键入的草稿可能
+            // 属于另一位患者，必须在输入发生时固化未归属哨兵。
+            // 防抖回调/提交时再判断时渲染可能已完成，届时会把空
+            // 归属写回并按该会话档案静默发送（第一百四十一轮 [11]）
+            draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+            safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+          } else {
+            draftProfileMemory = (
+              activeProfileName || readStoredProfile() || ''
+            );
+            safeSessionSet(DRAFT_PROFILE_KEY, draftProfileMemory);
+          }
         }
       }
     } else {

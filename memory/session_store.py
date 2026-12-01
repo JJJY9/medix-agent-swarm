@@ -216,6 +216,21 @@ IMPORT_TAIL_COLUMNS = {
 
 #: 各表参与「软字段归属」判断的列：软字段精确等于另一条同秒备份
 #: 记录时，候选属于那条记录的存活版本（如被改挂提醒的标题命中兄弟行）
+#: 自动复诊/就诊提醒备注的计划日：兼容「复诊 2026-12-10」与按钮生成的
+#: 「2026-12-10 09:00 …」两种形态（与运行期自动文案判定同口径）
+_AUTO_REMINDER_PLAN_RE = re.compile(
+    r"^(?:(?:复诊|就诊)\s*)?(\d{4}-\d{2}-\d{2})(?:[ T]\d{1,2}:\d{2})?"
+)
+
+
+def _bare_auto_reminder_title(value: Any) -> str:
+    text = str(value or "").strip()
+    for prefix in ("复诊：", "就诊："):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    return text
+
+
 IMPORT_SOFT_COLUMNS = {
     "medications": ("name",),
     "vaccinations": ("vaccine_name",),
@@ -6529,6 +6544,41 @@ class SessionStore:
                         return values[index]
             return None
 
+        def _own_backup_note_is_blank() -> bool:
+            """本备份行的备注是否为空。
+
+            备注为空的行认领被编辑过的存活行不会丢弃任何备注内容；
+            对应的被删孪生行稍后仍会按原签名恢复（第一百四十一轮 [6]）。
+            """
+            return _expected_note_key(raw_id) == ""
+
+        def _profile_matches_backup_row(
+            candidate: int, target_raw_id: int
+        ) -> bool:
+            """候选行档案是否等于目标备份行的档案（缺信息时按匹配）。
+
+            跨档案的备注前缀关系不是归属证据：被改挂到另一成员的行
+            不能凭旧备注前缀被认领回原档案，反之亦然
+            （第一百四十一轮 [7]）。
+            """
+            if not backup_profiles:
+                return True
+            wanted_profile = backup_profiles.get(target_raw_id)
+            if wanted_profile is None:
+                return True
+            try:
+                row = self._conn.execute(
+                    f"SELECT profile FROM {table} WHERE id = ?",
+                    (candidate,),
+                ).fetchone()
+            except sqlite3.Error:
+                return True
+            if row is None:
+                return True
+            return _normalize_profile_name(
+                str(row["profile"] or "")
+            ) == _normalize_profile_name(wanted_profile or "")
+
         def _note_edit_strength(local_note: str, expected_note: str) -> int:
             """备注编辑关系的强度：共享前缀长度（非同源时为 0）。"""
             mine = str(local_note or "")
@@ -6571,9 +6621,13 @@ class SessionStore:
                         # （第一百三十七轮 [9]）
                         score += 1.0
                     else:
-                        score += 0.1 * _note_edit_strength(
+                        strength = _note_edit_strength(
                             local_note, expected_note
                         )
+                        if strength and _profile_matches_backup_row(
+                            candidate, target_raw_id
+                        ):
+                            score += 0.1 * strength
             # 标题/名称等软字段命中与同档案归属同样是强证据：
             # 只凭到期日/数值列相同就把另一条记录的改期行认领给
             # 被删记录会永久丢失被删行（第一百三十三轮 [2]）。
@@ -6817,10 +6871,17 @@ class SessionStore:
             # 在整个身份组里找（不只内容命中的候选）：被改名/改标题的
             # 存活行内容已对不上备份，仍是本行的编辑版本（如 round88
             # 的同秒改名幂等契约）
+            query_where = where
+            query_values = list(values)
+            if match_where is not None:
+                # 备注回退只在本行档案内认领：不能把另一成员的提醒
+                # 当作本行的编辑版本（第一百四十一轮 [7]）
+                query_where = f"{where} AND {match_where[0]}"
+                query_values.extend(match_where[1])
             try:
                 rows = self._conn.execute(
-                    f"SELECT id FROM {table} WHERE {where}",
-                    tuple(values),
+                    f"SELECT id FROM {table} WHERE {query_where}",
+                    tuple(query_values),
                 ).fetchall()
             except sqlite3.Error:
                 return None
@@ -7334,6 +7395,93 @@ class SessionStore:
                 _backup_row_present_for(other_id, sole)
                 for other_id in tied
             )
+
+        def _tied_sibling_exact_restored(candidate: int) -> bool:
+            """候选的持平孪生兄弟备份行是否都已有精确的本地存活行。
+
+            与 _tied_sibling_survives 的区别：包含本次导入中按被删记录
+            恢复出来的行（它们仍是该备份记录的存活行）。被持平的兄弟行
+            已按内容+尾字段精确恢复时，候选不可能是它的编辑版本，只能是
+            本行存活版本；此时补插只会复制存活行的编辑前旧副本
+            （第一百四十一轮 [6]）。
+            """
+            if not backup_tails or not backup_contents or tail_where is None:
+                return False
+            expected_content = backup_contents.get(raw_id)
+            if expected_content is None:
+                return False
+            own_score = _tail_match_score(candidate, raw_id)
+            if own_score < 0:
+                return False
+            created_key = str(created_at_value or "")
+            tied = []
+            for other_id in backup_tails:
+                if other_id == raw_id:
+                    continue
+                if (
+                    backup_created
+                    and backup_created.get(other_id) != created_key
+                ):
+                    continue
+                if backup_contents.get(other_id) != expected_content:
+                    continue
+                if _tail_match_score(candidate, other_id) == own_score:
+                    tied.append(other_id)
+            if not tied:
+                return False
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table) or ()
+            select_columns = list(content_columns or ())
+            select_columns.extend(
+                column
+                for column in tail_columns
+                if column not in select_columns
+            )
+            if not select_columns:
+                return False
+            for other_id in tied:
+                want_content = backup_contents.get(other_id)
+                want_tail = backup_tails.get(other_id)
+                if want_content is None:
+                    return False
+                profile_key = (
+                    backup_profiles.get(other_id)
+                    if backup_profiles else None
+                )
+                try:
+                    rows = self._conn.execute(
+                        f"SELECT id, profile, {', '.join(select_columns)}"
+                        f" FROM {table} WHERE created_at = ? AND id != ?",
+                        (created_key, candidate),
+                    ).fetchall()
+                except sqlite3.Error:
+                    return False
+                found = False
+                for row in rows:
+                    if (
+                        profile_key is not None
+                        and _normalize_profile_name(
+                            str(row["profile"] or "")
+                        )
+                        != _normalize_profile_name(str(profile_key or ""))
+                    ):
+                        continue
+                    if self._db_content_fingerprint(
+                        row, content_columns
+                    ) != want_content:
+                        continue
+                    if (
+                        tail_columns
+                        and want_tail is not None
+                        and self._db_content_fingerprint(
+                            row, tail_columns
+                        ) != want_tail
+                    ):
+                        continue
+                    found = True
+                    break
+                if not found:
+                    return False
+            return True
 
         def _candidate_same_profile(candidate: int) -> bool:
             """候选是否仍属于当前备份行的档案。"""
@@ -9554,7 +9702,11 @@ class SessionStore:
                                 sole == raw_id
                                 and _same_backup_origin()
                                 and _tail_only_note_differs(sole, raw_id)
-                                and _tail_signature_unique_for_row(raw_id)
+                                and (
+                                    _tail_signature_unique_for_row(raw_id)
+                                    or _tied_sibling_exact_restored(sole)
+                                    or _own_backup_note_is_blank()
+                                )
                             )
                         ):
                             # 同档案同内容孪生尾字段打平，且本行原签名
@@ -9593,13 +9745,18 @@ class SessionStore:
                             # （第一百一十六轮 [3]、第一百一十七轮 [4][9]）
                             return _ambiguous()
                         if _note_owned_by_other(sole) and not (
-                            # 本行自身主键、同源、仅备注被编辑且非 note
-                            # 尾字段在同秒兄弟中唯一：候选就是本行的编辑
-                            # 版本（第一百四十轮 [4]）
+                            # 本行自身主键、同源、仅备注被编辑，且非 note
+                            # 尾字段在同秒兄弟中唯一（或该兄弟已按原签名
+                            # 精确恢复）：候选就是本行的编辑版本
+                            # （第一百四十轮 [4]、第一百四十一轮 [6]）
                             sole == raw_id
                             and _same_backup_origin()
                             and _tail_only_note_differs(sole, raw_id)
-                            and _tail_signature_unique_for_row(raw_id)
+                            and (
+                                _tail_signature_unique_for_row(raw_id)
+                                or _tied_sibling_exact_restored(sole)
+                                or _own_backup_note_is_blank()
+                            )
                         ):
                             # 候选 note 精确属于兄弟备份行（被删兄弟的
                             # 存活版本），只认领 note 命中本行的编辑
@@ -9884,9 +10041,13 @@ class SessionStore:
                                 deferred_candidate, cross_profile=True
                             )
                         )
-                        # 仅备注被编辑的存活行仍是本行版本
-                        or _tail_only_note_differs(
-                            deferred_candidate, raw_id
+                        # 仅备注被编辑且非 note 尾字段在同秒兄弟中
+                        # 唯一时，存活行才是本行版本
+                        or (
+                            _tail_only_note_differs(
+                                deferred_candidate, raw_id
+                            )
+                            and _tail_signature_unique_for_row(raw_id)
                         )
                     )
                 )
@@ -11065,6 +11226,22 @@ class SessionStore:
             # 是改尾字段后的存活版本，重复导入保持幂等
             # （第一百一十二轮 [13]）
             return _claim(sole)
+        if (
+            raw_id <= 0
+            and tail_where is not None
+            and not _tail_matches(sole)
+            and _candidate_edited(sole)
+            and _candidate_content_matches_backup(sole)
+            and _owns_edited_candidate(sole)
+            # 内容与同秒孪生完全相同（如两条同药同剂量的过敏记录）时
+            # 尾字段亲和不足以判定归属：必须按被删记录补回
+            # （第一百四十一轮 [8]，与第八十七轮放宽契约一致）
+            and not _backup_content_shared_with_sibling()
+        ):
+            # 组已满但候选是内容精确命中本行的编辑存活行：与缺行
+            # 预算同口径认领，避免第二次导入补插编辑前旧副本
+            # （第一百四十一轮 [8]）
+            return _claim(sole, mark_moved=True)
         if (
             raw_id <= 0
             and (backup_group_size > 1 or not _candidate_edited(sole))
@@ -15215,6 +15392,25 @@ class SessionStore:
                         ):
                             appointment_id = 0
                     if not appointment_id and raw_appointment_id > 0:
+                        try:
+                            deleted_marker = self.get_app_state(
+                                "appointment_deleted_"
+                                f"{int(raw_appointment_id)}"
+                            )
+                        except sqlite3.Error:
+                            deleted_marker = None
+                        if (
+                            deleted_marker
+                            and raw.get("done") not in (1, True, "1")
+                            and _normalize_profile_name(deleted_marker)
+                            == profile
+                            and _AUTO_REMINDER_PLAN_RE.match(
+                                str(raw.get("note") or "").strip()
+                            ) is not None
+                        ):
+                            # 预约已被删除（无墓碑）：自动复诊文案按过期
+                            # 跳过，不落成无主 pending（第一百四十一轮 [18]）
+                            continue
                         appt_row = self._conn.execute(
                             "SELECT id, profile, status, scheduled_at,"
                             " title FROM appointments WHERE id = ?",
@@ -15231,19 +15427,8 @@ class SessionStore:
                             # 与它匹配的待办提醒按过期处理，不能落成无主
                             # pending（第一百四十轮 [11]）
                             if raw.get("done") not in (1, True, "1"):
-                                stale_title = str(
-                                    raw.get("title") or ""
-                                )
-                                stale_note = str(raw.get("note") or "")
-                                stale_appt_title = str(
-                                    appt_row["title"] or ""
-                                )
-                                stale_day = str(
-                                    appt_row["scheduled_at"] or ""
-                                )[:10]
-                                stale_note_day = re.search(
-                                    r"复诊\s*(\d{4}-\d{2}-\d{2})",
-                                    stale_note,
+                                stale_plan = _AUTO_REMINDER_PLAN_RE.match(
+                                    str(raw.get("note") or "").strip()
                                 )
                                 try:
                                     stale_tombstone = bool(
@@ -15257,13 +15442,12 @@ class SessionStore:
                                 # 只跳过自动复诊文案（备注日期==预约日）或
                                 # 已有墓碑的提醒；用户手工导入的普通提醒
                                 # 保持既有的脱钩保留语义（第四十九轮 [4]）
+                                # 自动复诊/就诊文案只跳过标记（计划日
+                                # 可能因改期而与当前预约日不同），用户
+                                # 手工导入的普通提醒保持脱钩保留语义
+                                # （第四十九轮 [4]、第一百四十一轮 [9][10]）
                                 if (
-                                    (
-                                        stale_note_day
-                                        and stale_day
-                                        and stale_note_day.group(1)
-                                        == stale_day
-                                    )
+                                    stale_plan is not None
                                     or stale_tombstone
                                 ):
                                     continue
@@ -15299,6 +15483,13 @@ class SessionStore:
                                     == appt_title.strip()
                                     or reminder_note.strip()
                                     == appt_title.strip()
+                                    # 「就诊：X」按钮文案 ↔ 预约标题 X
+                                    or _bare_auto_reminder_title(
+                                        reminder_title
+                                    )
+                                    == _bare_auto_reminder_title(
+                                        appt_title
+                                    )
                                 )
                             )
                             chosen_appt = 0
@@ -15642,9 +15833,8 @@ class SessionStore:
                             # 遗留形态（fa=0）：脱钩的自动复诊提醒按
                             # 备注日期找回同一档案的待就诊预约，墓碑
                             # 命中同样不能复活（第一百三十一轮 [9]）
-                            auto_day = re.match(
-                                r"^(?:复诊|就诊)\s*(\d{4}-\d{2}-\d{2})",
-                                str(note or ""),
+                            auto_day = _AUTO_REMINDER_PLAN_RE.match(
+                                str(note or "").strip()
                             )
                             if auto_day is not None:
                                 owner_raw = (
@@ -15697,22 +15887,21 @@ class SessionStore:
                                     if wide_hits:
                                         same_title_hits = [
                                             row for row in wide_hits
-                                            if str(
-                                                row["title"] or ""
-                                            ).strip()
-                                            == str(title or "").strip()
-                                        ]
-                                        # 仅当同日同标题预约唯一且无墓碑
-                                        # 时才是这条提醒的归属；同标题双子
-                                        # 预约下仍保持墓碑拦截
-                                        # （第一百三十九轮 [15]、第一百四十轮 [10]）
-                                        tombstone_blocked = not (
-                                            len(same_title_hits) == 1
-                                            and not int(
-                                                same_title_hits[0][
-                                                    "deleted"
-                                                ] or 0
+                                            if _bare_auto_reminder_title(
+                                                row["title"]
                                             )
+                                            == _bare_auto_reminder_title(
+                                                title
+                                            )
+                                        ]
+                                        # 只有同日同标题预约确有墓碑时
+                                        # 才拦截：无墓碑/无同标题预约时
+                                        # 按脱钩提醒正常导入
+                                        # （第一百四十轮 [10]、
+                                        # 第一百四十一轮 [12][13]）
+                                        tombstone_blocked = any(
+                                            int(row["deleted"] or 0)
+                                            for row in same_title_hits
                                         )
                         if tombstone_blocked:
                             # 用户主动删除过该预约的自动复诊提醒：恢复
@@ -20447,6 +20636,17 @@ class SessionStore:
             )
             if cursor.rowcount == 0:
                 return False
+            if appt_row is not None:
+                try:
+                    self.set_app_state(
+                        "appointment_deleted_"
+                        f"{int(appointment_id)}",
+                        _normalize_profile_name(
+                            str(appt_row["profile"] or "")
+                        ),
+                    )
+                except sqlite3.Error:
+                    pass
             # 预约提醒随预约删除，避免遗留的待办在之后显示逾期；
             # 仍被其它就诊引用的共享提醒只脱钩（第九十轮 [14]）
             pending_rows = self._conn.execute(
