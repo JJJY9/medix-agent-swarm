@@ -350,8 +350,9 @@ def test_csv_visit_reminder_cancelled_appointment_skipped(tmp_path):
 
 
 def test_csv_rescheduled_cancelled_followup_skipped(tmp_path):
-    # 改期后取消：备份备注旧复诊日期 != 当前预约日仍按过期跳过
-    # （第一百四十一轮 [9b]）
+    # 改期后取消：提醒计划日等于改期前记录过的日期时按过期跳过
+    # （第一百四十一轮 [9b]；第一百四十六轮 [14] 收紧为只认改期
+    # 前记录过的计划日，避免误杀跨安装同号预约的合法提醒）
     st = _store(tmp_path, "s9b")
     try:
         st._now = lambda: T
@@ -361,7 +362,7 @@ def test_csv_rescheduled_cancelled_followup_skipped(tmp_path):
             status="upcoming",
         )
         rem = st.add_reminder(
-            "复诊：高血压", "2026-12-10", note="复诊 2026-12-11",
+            "复诊：高血压", "2026-12-29", note="复诊 2026-12-30",
             profile="妈妈", appointment_id=int(appt["id"]),
         )
         record = _csv_record(rem)

@@ -56,6 +56,7 @@ BRAND_TO_GENERIC = {
     "泰利必妥": "氧氟沙星",
     "威凡": "伏立康唑",
     "灭滴灵": "甲硝唑",
+    "安康信": "依托考昔",
 }
 BRAND_DRUG_NAMES = tuple(BRAND_TO_GENERIC)
 BRAND_DRUG_NAME_RE = re.compile(

@@ -115,7 +115,11 @@ NEGATIONS = ("没有", "没", "无", "不", "未", "否认")
 #: 否定词与短语之间允许的填充词；普通否定与「排除/除外」双重否定共用
 _NEGATION_FILLERS = (
     "再|再次|再发|出现|伴有|伴随|伴|觉得|感到|感觉到|觉|发觉|感|"
-    "有|见|见到|明显|任何|明确|发生|"
+    "有|见|见到|发现|察觉|觉察|摸到|看到|看见|瞅见|瞧见|"
+    # 被动/来源成分：没有被人撞到、没有从楼梯上摔倒
+    # （第一百四十六轮 [13]）
+    "被|被人|让人|从[^，。；,;！!？?\n]{0,6}|"
+    "明显|任何|明确|发生|"
     "诉说|诉|特殊|显著|疑似|表现|是|过|曾经|曾|为|存在|得了|会|"
     "可能|一定|肯定|真的|确实"
 )
@@ -2828,7 +2832,15 @@ def _symptom_context_clause(clause: str) -> bool:
         _is_red_flag_text(text)
         or _colloquial_bleeding_positive(text)
         or _patient_event_mention(text)
-        or any(term in text for term in _NEGATED_SYMPTOM_TERMS)
+        # 外伤事件词由 _patient_event_mention 结合否定/差点/宾语
+        # 判定，不能再按裸子串投票（第一百四十六轮 [13]）
+        or any(
+            term in text
+            for term in _NEGATED_SYMPTOM_TERMS
+            if term not in (
+                "摔倒", "跌倒", "摔跤", "摔到", "撞伤", "磕伤",
+            )
+        )
         or any(word in text for word in _COLLOQUIAL_SYMPTOM_WORDS)
         or any(word in text for word in _PATIENT_STATE_WORDS)
     )
@@ -3270,8 +3282,8 @@ _ENUM_NEGATED_FIRST_TERMS = _NEGATED_SYMPTOM_TERMS + (
 #: 「碰到/撞到/磕到」的日常宾语（碰到个老同学/碰到堵车）：不是外伤
 _NON_EVENT_OBJECT_RE = re.compile(
     r"(?:(?:一|两|几|好|这|那)\s*)?(?:个|位|种|件|回)?\s*"
-    r"(?:老)?(?:同学|朋友|同事|熟人|人|堵车|车流|红灯|麻烦|问题|"
-    r"情况|事|场景|地方)"
+    r"(?:老)?(?:同学|朋友|同事|熟人|邻居|老乡|街坊|网友|客户|"
+    r"领导|师傅|人|堵车|车流|红灯|麻烦|问题|情况|事|场景|地方)"
 )
 
 
@@ -3286,22 +3298,48 @@ def _patient_event_mention(text: str) -> bool:
         return False
 
     def negated_before(index: int) -> bool:
-        prefix = value[max(0, index - 8):index]
+        prefix = value[max(0, index - 12):index]
+        # 否定与事件词之间允许被动/来源成分：没有被人撞到、
+        # 没有从楼梯上摔倒（第一百四十六轮 [13]）
         return re.search(
-            r"(?:没有|没|未|不曾|从没|否认|不是)\s*$", prefix
+            r"(?:没有|没|未|不曾|从没|否认|不是)"
+            r"(?:被|让人|被人|让|叫|从[^，。；,;！!？?\n]{0,6}|"
+            r"在[^，。；,;！!？?\n]{0,6}|出现|发生|看见|瞅见|瞧见|"
+            r"看到|有过|要|就|是)*\s*$",
+            prefix,
+        ) is not None
+
+    def almost_before(index: int) -> bool:
+        # 「差点摔倒」没有真的摔倒，不建立外伤事件语境
+        prefix = value[max(0, index - 6):index]
+        return re.search(
+            r"(?:差点|险些|差一点|差些)\s*(?:就|都|要|快|点){0,3}\s*$",
+            prefix,
         ) is not None
 
     for term in ("摔倒", "跌倒", "摔跤", "摔到", "撞伤", "磕伤"):
         start = value.find(term)
         while start != -1:
-            if not negated_before(start):
+            if not negated_before(start) and not almost_before(start):
                 return True
             start = value.find(term, start + len(term))
     for match in re.finditer(r"(?:撞|碰|磕)(?:到|了)", value):
-        if negated_before(match.start()):
+        if negated_before(match.start()) or almost_before(match.start()):
             continue
         tail = value[match.end(): match.end() + 8].lstrip()
         if _NON_EVENT_OBJECT_RE.match(tail):
+            continue
+        return True
+    for match in re.finditer(
+        # 口语跌倒形态：摔了一跤/跌了一跟头/从床上摔下来
+        # （第一百四十六轮 [1]）
+        r"(?:摔|跌)(?:了|过)?(?:一|个|两)?(?:大)?(?:跤|跟头)"
+        r"|(?:摔|跌)(?:了|过)?(?:下来|下去|下床|下楼|到地上|倒在地)"
+        r"|从[^，。；,;！!？?\n]{0,8}(?:摔|跌)(?:了)?"
+        r"(?:下来|下去|到)",
+        value,
+    ):
+        if negated_before(match.start()) or almost_before(match.start()):
             continue
         return True
     return False
@@ -3377,9 +3415,10 @@ HEAD_TRAUMA_TERMS = (
     "碰到了头", "碰到了脑袋",
     "碰了后脑勺", "脑袋着地", "头顶磕到", "头顶撞到", "头受伤",
     "枕部撞到", "枕部磕到", "额头撞到", "前额撞到", "额头磕到",
-    # 中间插入物体（头被门撞了）与「额头/头顶+磕撞」的常见语序
-    "脑袋被", "额头被", "头顶被", "前额被", "后脑勺被",
-    "枕部被", "额头磕", "额头撞", "额头碰", "头顶磕", "头顶撞",
+    # 中间插入物体（头被门撞了）与「额头/头顶+磕撞」的常见语序；
+    # 裸「部位+被」不能只看部位词，必须由下方 _HEAD_TRAUMA_RE
+    # 校验「被」后的撞击动词（第一百四十六轮 [6]）
+    "额头磕", "额头撞", "额头碰", "头顶磕", "头顶撞",
     "头顶碰", "前额磕", "前额撞", "前额碰", "磕到了脑袋",
     "撞到了脑袋", "碰到了脑袋", "磕着脑袋", "撞着脑袋",
     "头磕了个包", "脑袋磕了个包",
@@ -4293,11 +4332,12 @@ _STOP_SELF_REFERENCES = (
 _STOP_TIME_OBJECT_RE = re.compile(
     r"^(?:"
     r"[0-9一二两三四五六七八九十半几]+(?:个)?(?:多)?"
-    r"(?:年|月|天|周|日|星期)"
-    r"|半年|大半年|多月|多年|很久|好久"
+    r"(?:年|月|天|周|日|星期)(?:前|以前)?"
+    r"|半年(?:多)?(?:前|以前)?|大半年(?:前|以前)?|"
+    r"多月(?:前|以前)?|多年(?:前|以前)?|很久|好久"
     r"|去年|前年|上年|上一年|上个月|上月|上周|上上个月|"
     r"前几个月|前几年|近几年|近年|年初|年底"
-    r")(?:多|了|左右)?$"
+    r")(?:多|了|左右|就|才|已经|已)*$"
     r"|^[了前以来]$"
 )
 #: 药物类别词 → 当前语境中的同类药名线索（类别一致才算自指）
@@ -5437,6 +5477,23 @@ def _has_fever(text: str) -> bool:
         r"|(?:还|一直|持续|仍然|依然)没(?:有)?退(?:烧)?",
         text,
     ):
+        return True
+    for match in re.finditer(
+        # 口语发热：有点烧/体温偏高/体温有点高（排除烧心/烧灼等）
+        r"体温\s*(?:有点|稍微|略微|比较)?\s*偏\s*高"
+        r"|体温\s*(?:有点|稍微|略微|比较)\s*高"
+        r"|(?:有点|稍微|有些|略微)\s*烧",
+        text,
+    ):
+        if match.group(0).endswith("烧"):
+            following = text[match.end():match.end() + 1]
+            if following in ("心", "灼", "烤", "开", "水", "油"):
+                continue
+        prefix = _clause_prefix(text, match.start())
+        if _is_negated_with_trailing(
+            prefix, _clause_suffix(text, match.end())
+        ) or _trailing_negation_in_clause(text, match.end(), prefix):
+            continue
         return True
     for term in FEVER_TERMS:
         start = text.find(term)
