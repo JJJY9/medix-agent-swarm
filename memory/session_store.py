@@ -690,10 +690,9 @@ def _normalize_profile_name(value: Any, strict: bool = False) -> str:
         # 含路径分隔符/点段的档案名无法经 /api/profiles/{name} 删除，
         # 也永远无法改名：所有记录写入边界统一拒绝
         raise ValueError("档案名不能包含路径分隔符或控制字符")
-    if strict and text in ("未指定", "未指定档案"):
-        # 「未指定」是家庭视图的未归档案标签，真实档案不能占用
-        # （第一百三十九轮 [16]）
-        raise ValueError("档案名称不能使用「未指定」等系统保留名")
+    # 「未指定」保留名只在用户入口（api_server 校验）拦截：导入/
+    # 恢复历史备份时必须放行升级前合法存在的同名档案
+    # （第一百四十轮 [5]）
     return text[:MAX_PROFILE_NAME_LENGTH]
 
 
@@ -6418,6 +6417,54 @@ class SessionStore:
                     return True
             return False
 
+        def _tail_signature_unique_for_row(
+            target_raw_id: int,
+        ) -> bool:
+            """本行非 note 尾字段签名是否在同秒同档案兄弟中唯一。"""
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table)
+            if (
+                not tail_columns
+                or "note" not in tail_columns
+                or not backup_tails
+            ):
+                return False
+            expected = backup_tails.get(target_raw_id)
+            if expected is None or len(expected) != len(tail_columns):
+                return False
+            note_index = tail_columns.index("note")
+            own_sig = tuple(
+                value
+                for index, value in enumerate(expected)
+                if index != note_index
+            )
+            created_key = str(created_at_value or "")
+            for other_id, other in backup_tails.items():
+                if other_id == target_raw_id or other is None:
+                    continue
+                if len(other) != len(tail_columns):
+                    continue
+                if (
+                    backup_created
+                    and backup_created.get(other_id) != created_key
+                ):
+                    continue
+                if (
+                    backup_profiles
+                    and _normalize_profile_name(
+                        backup_profiles.get(other_id) or ""
+                    )
+                    != _normalize_profile_name(row_profile)
+                ):
+                    continue
+                other_sig = tuple(
+                    value
+                    for index, value in enumerate(other)
+                    if index != note_index
+                )
+                if other_sig == own_sig:
+                    return False
+            return True
+
         def _tail_only_note_differs(
             candidate: int, target_raw_id: int
         ) -> bool:
@@ -9500,6 +9547,15 @@ class SessionStore:
                                 local_group_size >= backup_group_size
                                 and _tied_sibling_survives(sole)
                             )
+                            # 本行自身主键、同源且仅备注被编辑：存活行
+                            # 就是本行版本，不能因尾字段与兄弟打平而补插
+                            # 旧副本（第一百四十轮 [4]）
+                            and not (
+                                sole == raw_id
+                                and _same_backup_origin()
+                                and _tail_only_note_differs(sole, raw_id)
+                                and _tail_signature_unique_for_row(raw_id)
+                            )
                         ):
                             # 同档案同内容孪生尾字段打平，且本行原签名
                             # （内容+尾字段）在本地已完全缺失：候选只是
@@ -9536,7 +9592,15 @@ class SessionStore:
                             # 继承备份的同一记录仍可认领
                             # （第一百一十六轮 [3]、第一百一十七轮 [4][9]）
                             return _ambiguous()
-                        if _note_owned_by_other(sole):
+                        if _note_owned_by_other(sole) and not (
+                            # 本行自身主键、同源、仅备注被编辑且非 note
+                            # 尾字段在同秒兄弟中唯一：候选就是本行的编辑
+                            # 版本（第一百四十轮 [4]）
+                            sole == raw_id
+                            and _same_backup_origin()
+                            and _tail_only_note_differs(sole, raw_id)
+                            and _tail_signature_unique_for_row(raw_id)
+                        ):
                             # 候选 note 精确属于兄弟备份行（被删兄弟的
                             # 存活版本），只认领 note 命中本行的编辑
                             # 版本，否则按被删记录补插
@@ -9811,6 +9875,20 @@ class SessionStore:
                 (
                     raw_id > 0
                     and not _note_owned_by_other(deferred_candidate)
+                    and (
+                        tail_where is None
+                        or _tail_matches(deferred_candidate)
+                        or (
+                            _owns_edited_candidate(deferred_candidate)
+                            and not _tail_tied_with_sibling(
+                                deferred_candidate, cross_profile=True
+                            )
+                        )
+                        # 仅备注被编辑的存活行仍是本行版本
+                        or _tail_only_note_differs(
+                            deferred_candidate, raw_id
+                        )
+                    )
                 )
                 or (
                     local_group_size >= backup_group_size
@@ -15145,6 +15223,53 @@ class SessionStore:
                         if (
                             appt_row is not None
                             and str(appt_row["status"] or "")
+                            != "upcoming"
+                            and _normalize_profile_name(appt_row["profile"])
+                            == profile
+                        ):
+                            # CSV 同号预约已取消/完成/删除：标题或备注日期
+                            # 与它匹配的待办提醒按过期处理，不能落成无主
+                            # pending（第一百四十轮 [11]）
+                            if raw.get("done") not in (1, True, "1"):
+                                stale_title = str(
+                                    raw.get("title") or ""
+                                )
+                                stale_note = str(raw.get("note") or "")
+                                stale_appt_title = str(
+                                    appt_row["title"] or ""
+                                )
+                                stale_day = str(
+                                    appt_row["scheduled_at"] or ""
+                                )[:10]
+                                stale_note_day = re.search(
+                                    r"复诊\s*(\d{4}-\d{2}-\d{2})",
+                                    stale_note,
+                                )
+                                try:
+                                    stale_tombstone = bool(
+                                        self.get_app_state(
+                                            "reminder_deleted_"
+                                            f"{int(raw_appointment_id)}"
+                                        )
+                                    )
+                                except sqlite3.Error:
+                                    stale_tombstone = False
+                                # 只跳过自动复诊文案（备注日期==预约日）或
+                                # 已有墓碑的提醒；用户手工导入的普通提醒
+                                # 保持既有的脱钩保留语义（第四十九轮 [4]）
+                                if (
+                                    (
+                                        stale_note_day
+                                        and stale_day
+                                        and stale_note_day.group(1)
+                                        == stale_day
+                                    )
+                                    or stale_tombstone
+                                ):
+                                    continue
+                        if (
+                            appt_row is not None
+                            and str(appt_row["status"] or "")
                             == "upcoming"
                             and _normalize_profile_name(appt_row["profile"])
                             == profile
@@ -15570,21 +15695,24 @@ class SessionStore:
                                     ).fetchall()
                                     tombstone_blocked = False
                                     if wide_hits:
-                                        clean_same_title = [
+                                        same_title_hits = [
                                             row for row in wide_hits
-                                            if not int(
-                                                row["deleted"] or 0
-                                            )
-                                            and str(
+                                            if str(
                                                 row["title"] or ""
                                             ).strip()
                                             == str(title or "").strip()
                                         ]
-                                        # 同日唯一同标题且无墓碑的预约
-                                        # 就是这条提醒的归属：其它预约的
-                                        # 墓碑不能误杀（第一百三十九轮 [15]）
-                                        tombstone_blocked = (
-                                            len(clean_same_title) != 1
+                                        # 仅当同日同标题预约唯一且无墓碑
+                                        # 时才是这条提醒的归属；同标题双子
+                                        # 预约下仍保持墓碑拦截
+                                        # （第一百三十九轮 [15]、第一百四十轮 [10]）
+                                        tombstone_blocked = not (
+                                            len(same_title_hits) == 1
+                                            and not int(
+                                                same_title_hits[0][
+                                                    "deleted"
+                                                ] or 0
+                                            )
                                         )
                         if tombstone_blocked:
                             # 用户主动删除过该预约的自动复诊提醒：恢复

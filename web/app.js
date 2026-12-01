@@ -21414,6 +21414,15 @@ async function send(question, composerSubmit = false) {
     }
     const composerText = (els.input.value || '').trim();
     const draftText = (safeSessionGet(DRAFT_KEY) || '').trim();
+    // 最后一刻输入后 200ms 内提交：submit 已清空输入与草稿，三项
+    // 证据全空仍需走未归属确认（第一百四十轮 [12][14]）
+    const adoptedEarlySubmit = Boolean(
+      composerSubmit
+      && adoptedSessionUnrenderedDraft()
+      && !draftProfileSnapshot()
+      && !composerText
+      && !draftText
+    );
     const currentProfile = (
       els.profileSelect.value || activeProfileName
       || readStoredProfile() || ''
@@ -21423,6 +21432,7 @@ async function send(question, composerSubmit = false) {
         submittedProfile
         || composerText === question.trim()
         || draftText === question.trim()
+        || adoptedEarlySubmit
       )
       && draftProfile === '__mixed_draft__'
     ) {
@@ -21446,6 +21456,7 @@ async function send(question, composerSubmit = false) {
         submittedProfile
         || composerText === question.trim()
         || draftText === question.trim()
+        || adoptedEarlySubmit
       )
       && draftProfile === UNASSIGNED_DRAFT_PROFILE
     ) {
@@ -21503,6 +21514,7 @@ async function send(question, composerSubmit = false) {
         submittedProfile
         || composerText === question.trim()
         || draftText === question.trim()
+        || adoptedEarlySubmit
       )
       && draftProfile === DELETED_DRAFT_PROFILE
     ) {
@@ -21554,6 +21566,7 @@ async function send(question, composerSubmit = false) {
         submittedProfile
         || composerText === question.trim()
         || draftText === question.trim()
+        || adoptedEarlySubmit
       )
       && draftProfile
       && draftProfile !== currentProfile
@@ -26407,6 +26420,12 @@ els.starters.addEventListener('click', (e) => {
   if (sendInFlight) {
     // 深链预恢复中：常用主诉不能绕过发送锁挤掉正在恢复的问题
     setVitals('warn', '正在打开会诊记录，请稍候');
+    return;
+  }
+  if (adoptedSessionUnrenderedDraft()) {
+    // 采纳的其它标签页会话尚未渲染：常用主诉不能按该会话绑定档案
+    // 静默发送（第一百四十轮 [13]）
+    window.alert('正在加载上次会话，请稍后再试。');
     return;
   }
   els.empty.hidden = true;

@@ -473,11 +473,11 @@ def test_csv_reminder_other_appointment_tombstone_not_wildcard(tmp_path):
 
 # ---------------------------------------------------------------- [16]
 def test_reserved_profile_name_rejected():
-    # 「未指定」是系统保留名，真实档案不能占用（第一百三十九轮 [16]）
+    # 「未指定」只在用户入口拦截；导入/恢复历史同名档案必须放行
+    # （第一百三十九轮 [16]、第一百四十轮 [5]）
     with pytest.raises(ValueError):
         api_server._validate_profile_name_value("未指定")
-    with pytest.raises(ValueError):
-        memory.session_store._normalize_profile_name(
-            "未指定", strict=True
-        )
+    assert memory.session_store._normalize_profile_name(
+        "未指定", strict=True
+    ) == "未指定"
     assert api_server._validate_profile_name_value("妈妈") == "妈妈"
