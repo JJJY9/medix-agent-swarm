@@ -690,6 +690,10 @@ def _normalize_profile_name(value: Any, strict: bool = False) -> str:
         # 含路径分隔符/点段的档案名无法经 /api/profiles/{name} 删除，
         # 也永远无法改名：所有记录写入边界统一拒绝
         raise ValueError("档案名不能包含路径分隔符或控制字符")
+    if strict and text in ("未指定", "未指定档案"):
+        # 「未指定」是家庭视图的未归档案标签，真实档案不能占用
+        # （第一百三十九轮 [16]）
+        raise ValueError("档案名称不能使用「未指定」等系统保留名")
     return text[:MAX_PROFILE_NAME_LENGTH]
 
 
@@ -9016,6 +9020,10 @@ class SessionStore:
                         continue
                     if candidate in moved or candidate in matched:
                         continue
+                    if _foreign_claim_blocked(candidate):
+                        # 外来源行不能凭内容指纹相等被剔出候选
+                        # （第一百三十九轮 [7]）
+                        continue
                     if (
                         candidate == raw_id
                         and not _same_backup_origin()
@@ -10260,6 +10268,9 @@ class SessionStore:
                                 min(candidates),
                                 cross_profile=True,
                                 require_content=True,
+                            )
+                            and not _foreign_claim_blocked(
+                                min(candidates)
                             )
                             and not _content_prefers_sibling(
                                 min(candidates)
@@ -13842,11 +13853,13 @@ class SessionStore:
                             tail_where=(
                                 "COALESCE(last_done_at, '') = ?"
                                 " AND COALESCE(next_due_at, '') = ?"
-                                " AND active = ?",
+                                " AND active = ?"
+                                " AND COALESCE(note, '') = ?",
                                 (
                                     normalized["last_done_at"],
                                     normalized["next_due_at"],
                                     normalized["active"],
+                                    normalized["note"],
                                 ),
                             ),
                             backup_group_size=care_group_sizes.get(
@@ -14498,6 +14511,12 @@ class SessionStore:
                             backup_status = appointment_raw_status.get(
                                 appointment_key, "upcoming"
                             )
+                            if backup_status in ("cancelled", "completed"):
+                                # 已取消/完成的历史预约不在本地待就诊预约
+                                # 上恢复归属标记：备份就诊 fa=0 时不会写回
+                                # 链接，标记只会造成半挂接（第一百三十九轮
+                                # [9]）
+                                continue
                             if (
                                 not (
                                     backup_status == "upcoming"
@@ -14778,6 +14797,18 @@ class SessionStore:
                     ):
                         # 本地存活的预约已有明确归属：恢复旧备份不能把它
                         # 改挂到另一条就诊（误认领时会造成日期错配）
+                        continue
+                    if (
+                        appointment_row is not None
+                        and str(appointment_row["status"] or "")
+                        == "upcoming"
+                        and appointment_raw_status.get(
+                            appointment_key, "upcoming"
+                        ) in ("cancelled", "completed")
+                    ):
+                        # 本地已恢复为待就诊的预约不能只写 owner：
+                        # 备份就诊 fa=0 不会写回链接，会留下半挂接
+                        # （第一百三十九轮 [9]）
                         continue
                     self._conn.execute(
                         "UPDATE appointments SET owner_visit_id = ?"
@@ -15524,23 +15555,37 @@ class SessionStore:
                                     # 匹配误杀（第一百三十四轮 [9]）
                                     tombstone_blocked = False
                                 else:
-                                    tombstone_blocked = (
-                                        self._conn.execute(
-                                            "SELECT 1 FROM app_state s"
-                                            " JOIN appointments a"
-                                            " ON s.key ="
-                                            " 'reminder_deleted_' || a.id"
-                                            " WHERE a.profile = ?"
-                                            " AND a.status = 'upcoming'"
-                                            " AND substr("
-                                            "a.scheduled_at, 1, 10) = ?"
-                                            " LIMIT 1",
-                                            (
-                                                profile,
-                                                auto_day.group(1),
-                                            ),
-                                        ).fetchone() is not None
-                                    )
+                                    wide_hits = self._conn.execute(
+                                        "SELECT a.id, a.title,"
+                                        " EXISTS(SELECT 1 FROM app_state s2"
+                                        " WHERE s2.key = "
+                                        "'reminder_deleted_' || a.id)"
+                                        " AS deleted"
+                                        " FROM appointments a"
+                                        " WHERE a.profile = ?"
+                                        " AND a.status = 'upcoming'"
+                                        " AND substr("
+                                        "a.scheduled_at, 1, 10) = ?",
+                                        (profile, auto_day.group(1)),
+                                    ).fetchall()
+                                    tombstone_blocked = False
+                                    if wide_hits:
+                                        clean_same_title = [
+                                            row for row in wide_hits
+                                            if not int(
+                                                row["deleted"] or 0
+                                            )
+                                            and str(
+                                                row["title"] or ""
+                                            ).strip()
+                                            == str(title or "").strip()
+                                        ]
+                                        # 同日唯一同标题且无墓碑的预约
+                                        # 就是这条提醒的归属：其它预约的
+                                        # 墓碑不能误杀（第一百三十九轮 [15]）
+                                        tombstone_blocked = (
+                                            len(clean_same_title) != 1
+                                        )
                         if tombstone_blocked:
                             # 用户主动删除过该预约的自动复诊提醒：恢复
                             # 旧备份不能把它重新挂回

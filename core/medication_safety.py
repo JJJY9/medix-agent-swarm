@@ -1598,7 +1598,7 @@ _RECENT_STOP_OFF_EN = re.compile(
     r"\boff\s+(?:of\s+)?(?:[\w'-]+\s+){0,3}(?:for\s+)?"
     r"(?:(?:[1-9]|1[0-4]|one|two|three|four|five|six|seven|eight|"
     r"nine|ten|eleven|twelve|thirteen|fourteen|a\s+few|several)"
-    r"\s+days?|(?:1|2|one|two)\s+weeks?"
+    r"\s+days?|(?:1|2|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?)"
     r"|yesterday|today|last\s+week)",
     re.IGNORECASE,
 )
@@ -1609,10 +1609,10 @@ _RECENT_SINCE_EN = re.compile(
     r"(?:it'?s|it\s+has)\s+been\s+"
     r"(?:[1-9]|1[0-4])\s+days?\s+since\s+(?:i\s+|he\s+|she\s+)?"
     r"(?:stopped|discontinued|quit|ceased)"
-    r"|(?:it'?s|it\s+has)\s+been\s+(?:1|2|one|two)\s+weeks?\s+"
+    r"|(?:it'?s|it\s+has)\s+been\s+(?:(?:1|2|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?))\s+"
     r"since\s+(?:i\s+|he\s+|she\s+)?"
     r"(?:stopped|discontinued|quit|ceased)"
-    r"|(?:a|one|two)\s+weeks?\s+ago\s+(?:i\s+)?"
+    r"|(?:(?:a|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?))\s+ago\s+(?:i\s+)?"
     r"(?:stopped|discontinued|quit|ceased)"
     r"|(?:i'?ve\s+been|i\s+have\s+been|i\s+was|i\s+came)\s+off\s+"
     r"(?:of\s+)?(?:\w+[-']?\w*\s+){0,3}"
@@ -2141,6 +2141,11 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or _RECENT_STOP_CONTEXT_EN.search(prefix + far_suffix)
                 or _RECENT_STOP_OFF_EN.search(far_suffix)
                 or _RECENT_SINCE_EN.search(prefix + far_suffix)
+                # 「1.5 weeks since」的小数点会截断子句边界：用更宽的左侧窗口复判（第一百三十九轮 [12]）
+                or _RECENT_SINCE_EN.search(
+                    text[max(0, match.start() - 80):match.start()]
+                    + far_suffix
+                )
             ):
                 return True
             if (
@@ -2642,7 +2647,9 @@ def _patient_self_mentioned(clause: str) -> bool:
         r"(?=时|的时候|期间|前后|以后|之后|后|中)"
         r"|(?:带|看|哄|抱|养|照顾|陪|接|送|接送)(?:着|了)?"
         r"(?:孩子|宝宝|娃|小孩|我妈|我爸爸?|妈妈|爸爸|爸妈|父母|"
-        r"老人|老伴|爷爷|奶奶)"
+        r"老人|老伴|爷爷|奶奶|老婆|老公|爱人|丈夫|妻子|儿子|"
+        r"女儿|儿媳|女婿|我老婆|我老公|我爱人|我丈夫|我妻子|"
+        r"我儿子|我女儿)"
         # 「哄孩子吃了布洛芬/把布洛芬吃了」是给孩子服药：
         # 照护动词仍属家属语境（第一百三十四轮 [10]）
         r"(?!吃|喝|服用|服(?![气])|用|"
@@ -2678,18 +2685,22 @@ def _patient_self_mentioned(clause: str) -> bool:
         # （第一百三十七轮 [4]）
         r"|(?:喂|陪|看|哄|带|照顾|抱)(?:着|了)?"
         r"(?:孩子|宝宝|娃|小孩|妈妈|爸爸|爸妈|父母|老人|老伴|"
+        r"老婆|老公|爱人|丈夫|妻子|儿子|女儿|"
         r"爷爷|奶奶)"
         r"(?:吃|喝)(?:了|完|饱|好)?"
         r"(?:饭|菜|奶|水|粥|水果|东西|零食)"
         r"(?:时|后|之后|以后)"
         r"|(?:喂|陪)(?:着|了)?"
         r"(?:孩子|宝宝|娃|小孩|妈妈|爸爸|爸妈|父母|老人|老伴|"
+        r"老婆|老公|爱人|丈夫|妻子|儿子|女儿|"
         r"爷爷|奶奶)"
         r"(?:吃|喝)(?:完|饱|好)(?:了)?"
         r"(?:饭|菜|奶|水|粥|水果|东西|零食)"
         r"|(?:给|为)(?:孩子|宝宝|娃|小孩|妈妈|爸爸|爸妈|父母|"
+        r"老人|老伴|老婆|老公|爱人|丈夫|妻子|儿子|女儿|"
         r"老人|老伴)(?:喂|吃)(?:完|饱|好)(?:了)?(?:饭|菜|奶|水)"
         r"|(?:给|为)(?:孩子|宝宝|娃|小孩|妈妈|爸爸|爸妈|父母|"
+        r"老人|老伴|老婆|老公|爱人|丈夫|妻子|儿子|女儿|"
         r"老人|老伴)"
         r"(?:喂|吃)(?:了|完|饱|好)?(?:饭|菜|奶|水)"
         r"(?:时|后|之后|以后)"

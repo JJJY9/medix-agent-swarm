@@ -237,6 +237,16 @@ def _trailing_negation_covers(tail: str) -> bool:
     return True
 
 
+def _negated_phrase_item(text: str, end: int) -> str:
+    """被否定短语所在的枚举项（最后一个顿号/逗号之后）。
+
+    不能用短语前的原始窗口：枚举里排在前面的其它症状会污染比对，
+    「咳嗽、胸痛都没有了，还在咳嗽」不能撤销胸痛的否定
+    （第一百三十八轮 [14]、第一百三十九轮 [6][14]）。
+    """
+    return re.split(r"[、，,；;。！？!?\n]", str(text or "")[:end])[-1]
+
+
 def _same_negated_symptom(symptom: str, negated: str) -> bool:
     """后续分句的症状是否与被否定的短语同一症状（允许同义/泛指）。"""
     negated = str(negated or "")
@@ -300,7 +310,7 @@ def _trailing_negation_in_clause(
         # 「又复查/又去上班/又过了」等无关「又」不撤销否定
         # （第一百三十五轮 [4][13]、「胸痛没有了，又咳嗽」不是胸痛复发
         # 第一百三十八轮 [14]）
-        negated_clause = text[max(0, end - 16):end]
+        negated_clause = _negated_phrase_item(text, end)
         if _same_negated_symptom(recurrence.group("sym"), negated_clause):
             return False
     # 后续分句的持续症状同样撤销后置否定：「胸痛没有了」是过去时，
@@ -314,7 +324,7 @@ def _trailing_negation_in_clause(
         follow,
     )
     if continuous is not None:
-        negated_clause = text[max(0, end - 16):end]
+        negated_clause = _negated_phrase_item(text, end)
         symptom = continuous.group("sym")
         if symptom is None:
             # 「疼得厉害/越来越疼」泛指疼痛：被否定短语是疼痛才撤销
@@ -3086,7 +3096,8 @@ EMERGENCY_MESSAGE = (
 
 #: 需要结合上下文判断的高危情况
 FEVER_TERMS = (
-    "发热", "发烧", "高烧", "低烧", "烧到", "高热", "烧了", "体温高",
+    "发热", "发烧", "高烧", "低烧", "烧到", "高热", "烧了", "烧起来",
+    "体温高",
 )
 TEMPERATURE_PATTERN = re.compile(
     # 有发热语境时接受「体温 39」「发烧 38.5 度」等写法
@@ -3227,7 +3238,9 @@ _HEAD_TRAUMA_RE = re.compile(
     r"(?:上|部|后面|后面上)?"
     # 插入修饰可叠用：头也还在撞到/都在流血（第一百一十轮 [6]）
     r"(?:(?:一不小心|不小心|一下子|突然|直接|先|重重地?|猛地|猛一?下|"
-    r"当时|当时就|就|一不留神|一滑|一歪|今天|昨天|前几天|"
+    r"当时|当时就|就|一不留神|一滑|一歪|刚刚|刚才|昨晚|昨夜|"
+    r"今晚|今早|今晨|今天早上|今天上午|今天下午|今天晚上|"
+    r"上午|下午|晚上|凌晨|今天|昨天|前几天|"
     r"好像|似乎|可能|估计|多半|应该是?|怕是|"
     # 常见副词/系词插入：头也撞到了/头都撞出血/头真的撞到/还在流血
     # （第一百零九轮 [1][4]）
@@ -3255,12 +3268,13 @@ _HEAD_TRAUMA_RE = re.compile(
     r"(?:头(?:部)?|脑袋|额头|前额|头顶|后脑(?:勺)?|枕部|脑门|脑壳|太阳穴)"
     r"在[^，。；,.!?！？\n]{0,6}上?(?:撞|磕|碰|砸)"
     r"|(?:撞|磕|碰|砸|摔|打|敲|击|踢|扇|夹)(?:到|了|着|伤|破)?了?"
-    r"(?:(?<![趾指骨枕馒拳舌木砖石车脚乳鼻龟眉肩膝腕踝奶榔斧锄镐])头(?:部)?(?!孢|阵|条|套|晕|痛|疼)|脑袋|额头|前额|"
+    r"(?:(?<![趾指骨枕馒拳舌木砖石车脚乳鼻龟眉肩膝腕踝奶榔斧锄镐])头(?:部)?(?!孢|阵|条|套|晕)|脑袋|额头|前额|"
     r"头顶|后脑(?:勺)?|枕部)"
     # 「头上挨了一拳/脑袋挨了棍子」：挨打语序同样是头部外伤
     # （第一百三十七轮 [3]）
     r"|(?:头(?:部)?|脑袋|额头|前额|头顶|后脑(?:勺)?|枕部)"
-    r"[^，。；,.!?！？\n]{0,4}挨(?:了)?(?:一)?(?:拳|棍|棒|打|敲|击|揍)"
+    r"[^，。；,.!?！？\n]{0,4}挨(?:了|过)(?:一)?"
+    r"(?:拳|棍|棒|打|敲|击|揍|巴掌|脚|砖|下|肘)?"
 )
 
 
@@ -3301,7 +3315,8 @@ _CONTINUATION_USE_RE = re.compile(
     r"我[^，。；;?？]{0,6}?"
     # 「我也在吃」与「我还在吃/仍在吃/一直吃/继续吃」都是患者
     # 本人对同一药物的续用（第一百三十二轮 [2]）
-    r"(?:也|同样|都|还(?:在)?|仍(?:在|然)?|一直(?:在)?|继续(?:在)?|"
+    r"(?:也|同样|都|还(?:在)?|仍(?:在|然)?|依然(?:在)?|"
+    r"依旧(?:在)?|照常|照旧|一直(?:在)?|继续(?:在)?|"
     r"跟他(?:们)?(?:一样|一起)?|跟她(?:们)?(?:一样|一起)?|"
     r"和他(?:们)?(?:一样|一起)?|和她(?:们)?(?:一样|一起)?|"
     r"跟他们一样|跟她们一样)"
@@ -3313,7 +3328,13 @@ _CONTINUATION_USE_RE = re.compile(
 _CONTINUATION_USE_EN_RE = re.compile(
     r"\bi\s+(?:also|still|too)\s+"
     r"(?:take|use|took|am\s+taking|am\s+on)\s*"
-    r"([^,.!?;]{0,24})",
+    r"([^,.!?;]{0,24})"
+    # 「I am still taking it / I'm still on it / I take it too / me too」
+    # 同样是患者续用（第一百三十九轮 [3]）
+    r"|\bi(?:'m|\s+am)?\s+(?:still|also)\s+"
+    r"(?:taking|on)\s*([^,.!?;]{0,24})"
+    r"|\bi\s+(?:take|use)\s+it\s+too\b"
+    r"|\bi\s+do\s+too\b|\bso\s+do\s+i\b|\bme\s+too\b",
     re.I,
 )
 _CONTINUATION_ALLERGY_RE = re.compile(

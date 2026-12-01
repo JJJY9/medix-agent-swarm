@@ -21403,6 +21403,15 @@ async function send(question, composerSubmit = false) {
       || draftProfileSnapshot()
       || safeSessionGet(DRAFT_PROFILE_KEY) || ''
     );
+    if (
+      composerSubmit
+      && !draftProfile
+      && adoptedSessionUnrenderedDraft()
+    ) {
+      // 最后一次输入后 200ms 内提交：防抖尚未写入哨兵，同样按
+      // 未归属处理，发送前必须确认（第一百三十九轮 [11]）
+      draftProfile = UNASSIGNED_DRAFT_PROFILE;
+    }
     const composerText = (els.input.value || '').trim();
     const draftText = (safeSessionGet(DRAFT_KEY) || '').trim();
     const currentProfile = (
@@ -23430,6 +23439,20 @@ function composerIsDetached() {
   return false;
 }
 
+function adoptedSessionUnrenderedDraft() {
+  // 采纳的其它标签页会话尚未渲染完成：期间输入/落盘的草稿属于本页
+  // 用户，不能默认归入该会话绑定档案（第一百三十八轮 [12]、
+  // 第一百三十九轮 [10]）
+  const ownerSnapshot = pendingSessionReset ? '' : (sessionId || '');
+  return Boolean(
+    ownerSnapshot
+    && ownerSnapshot === sessionId
+    && !initialSessionFromUrl
+    && safeSessionGet(ADOPTED_SESSION_KEY) === ownerSnapshot
+    && renderedSessionId !== ownerSnapshot
+  );
+}
+
 function saveDraft() {
   clearTimeout(draftTimer);
   // 归属在调用时捕获：定时器触发前可能已切换会话，不能把上一
@@ -23467,13 +23490,7 @@ function saveDraft() {
         safeSessionSet(DRAFT_KEY, els.input.value);
         safeSessionSet(DRAFT_OWNER_KEY, ownerSnapshot);
         const draftProfileValue = draftProfileSnapshot();
-        const adoptedNotRendered = Boolean(
-          ownerSnapshot
-          && ownerSnapshot === sessionId
-          && !initialSessionFromUrl
-          && safeSessionGet(ADOPTED_SESSION_KEY) === ownerSnapshot
-          && renderedSessionId !== ownerSnapshot
-        );
+        const adoptedNotRendered = adoptedSessionUnrenderedDraft();
         if (!draftProfileValue && adoptedNotRendered) {
           // 采纳的其它标签页会话尚未渲染完成：此期间输入的草稿属于
           // 本页用户，不能默认归入该会话绑定档案；标记未归属，
@@ -23570,7 +23587,15 @@ function flushDraftNow() {
       safeSessionSet(
         DRAFT_OWNER_KEY, pendingSessionReset ? '' : (sessionId || '')
       );
-      safeSessionSet(DRAFT_PROFILE_KEY, draftProfileSnapshot());
+      const flushProfile = draftProfileSnapshot();
+      if (!flushProfile && adoptedSessionUnrenderedDraft()) {
+        // 切后台/刷新时防抖可能尚未执行：与 saveDraft 同口径写
+        // 未归属哨兵（第一百三十九轮 [10]）
+        safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      } else {
+        safeSessionSet(DRAFT_PROFILE_KEY, flushProfile);
+      }
     } else {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
