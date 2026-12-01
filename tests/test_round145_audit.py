@@ -199,7 +199,9 @@ def test_twin_sibling_tail_signature_restores_deleted(tmp_path):
 
 def test_twin_sibling_signature_appointment_variant(tmp_path):
     # 同标题 upcoming/completed 孪生：删 completed 后重导必须补回
-    # （第一百四十五轮 [7]）
+    # （第一百四十五轮 [7]）。同标题且备注被改写时归属无法判别：
+    # 双方都不认领、各自补插自己的备份行（宁重复勿丢，
+    # 第一百四十六轮 [2]）
     st = _store(tmp_path, "s7a")
     try:
         st._now = lambda: T
@@ -224,13 +226,15 @@ def test_twin_sibling_signature_appointment_variant(tmp_path):
         st._now = lambda: T2
         st.update_appointment_partial(u_id, note="zzz")
         st._now = lambda: T
-        assert st.import_data(copy.deepcopy(backup))["appointments"] == 1
+        assert st.import_data(copy.deepcopy(backup))["appointments"] == 2
         final = sorted(
             (str(r["note"]), str(r["status"])) for r in st._conn.execute(
                 "SELECT note, status FROM appointments"
             ).fetchall()
         )
-        assert final == [("c", "completed"), ("zzz", "upcoming")], final
+        assert final == [
+            ("c", "completed"), ("u", "upcoming"), ("zzz", "upcoming"),
+        ], final
         assert st.import_data(copy.deepcopy(backup))["appointments"] == 0
     finally:
         st.close()

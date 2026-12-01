@@ -3475,6 +3475,9 @@ async function startNewSession() {
   if (!closeKb()) return false;
   // 作废仍在途的历史会话请求，也用于作废自己的晚到响应
   const seq = ++openSessionSeq;
+  // 接管后旧的打开请求已作废：在途标志必须同步清除，否则提交
+  // 会被永久拒绝（第一百四十六轮 [3]）
+  sessionOpenInFlight = false;
   // 新建会话：上一条会话的在途落库标记不再适用于新会话
   clearInflightPersisted();
   // 让提交等待建会话落定：否则等待期间回车会把问题写进旧会话
@@ -5712,6 +5715,7 @@ function clearCurrentSession() {
   // 同时作废在途的历史读取，防止被删会话的旧响应重新渲染
   const abandonedSession = sessionId;
   openSessionSeq += 1;
+  sessionOpenInFlight = false;
   setPendingSessionReset(false);
   consumeDeepLink();
   sessionId = null;
@@ -5733,6 +5737,7 @@ function clearDeletedSession(id, notice = '') {
   // 界面却照常流式显示答案（token 照常消耗）。
   if (!id || sessionId !== id) return false;
   openSessionSeq += 1;
+  sessionOpenInFlight = false;
   clearInflightPersisted();
   setPendingSessionReset(false);
   consumeDeepLink();
@@ -21459,8 +21464,12 @@ async function send(question, composerSubmit = false) {
   }
   if (busy || sendInFlight || sessionOpenInFlight) {
     // 历史会话读取在途时不能提交：此刻 sessionId/患者档案仍指向
-    // 旧会话，问题会落进旧患者名下（第一百四十五轮 [10]）
+    // 旧会话，问题会落进旧患者名下（第一百四十五轮 [10]）。
+    // restoreComposer 的 saveDraft 会用当前档案重写草稿归属：
+    // 必须像其它接管分支一样把提交时的档案写回，否则跨档案
+    // 守卫在下次回车时被绕过（第一百四十六轮 [9]）
     restoreComposer(question);
+    preserveDraftProfile(submittedProfileSnapshot, question);
     pendingComposerProfile = null;
     window.alert(
       sessionOpenInFlight
@@ -21932,6 +21941,7 @@ async function send(question, composerSubmit = false) {
     // 不能复用；这里丢弃本地绑定，由 ensureSession 新建会话
     setPendingSessionReset(false);
     openSessionSeq += 1;
+    sessionOpenInFlight = false;
     const resetSession = sessionId;
     sessionId = null;
     lastServerMessageId = 0;
@@ -24664,6 +24674,15 @@ function consumeDeferredDraftForSession(targetId) {
   safeSessionRemove('medix.deferredDraft.' + targetId);
   els.input.value = payload.text;
   draftProfileMemory = payload.profile || null;
+  try {
+    // 注入文本成为有属主的正常草稿：下一次切换会话按属主暂存，
+    // 而不是被「旧版无归属草稿」分支直接清空
+    // （第一百四十六轮 [10]）
+    safeSessionSet(DRAFT_KEY, payload.text);
+    safeSessionSet(DRAFT_OWNER_KEY, targetId);
+  } catch {
+    // 隐私模式忽略
+  }
   // 注入的草稿属于原会话档案：主草稿槽同步归属，避免按当前
   // 新档案放行旧患者文本（第一百三十二轮 [16]）
   if (payload.profile) {

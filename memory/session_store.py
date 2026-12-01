@@ -225,9 +225,15 @@ _AUTO_REMINDER_PLAN_RE = re.compile(
 
 def _bare_auto_reminder_title(value: Any) -> str:
     text = str(value or "").strip()
-    for prefix in ("复诊：", "就诊："):
-        if text.startswith(prefix):
-            text = text[len(prefix):].strip()
+    # 「就诊：复诊：X」是按钮对自动复诊预约生成的标题：必须剥掉
+    # 全部前导前缀（第一百四十六轮 [7]）
+    changed = True
+    while changed:
+        changed = False
+        for prefix in ("复诊：", "就诊："):
+            if text.startswith(prefix):
+                text = text[len(prefix):].strip()
+                changed = True
     return text
 
 
@@ -5689,6 +5695,10 @@ class SessionStore:
         #: 认领的恢复副本仍是那条备份记录的存活证据，不能被当成
         #: 「本轮已消化的行」跳过（第一百零三轮 [13]）
         claim_owner = state.setdefault((table, "__claim_owner__"), {})
+        #: 同秒同内容孪生「尾签名指向兄弟、备注又无法判别」的候选：
+        #: 任何一方都不得认领，各自补插自己的备份行
+        #: （宁重复勿丢，第一百四十六轮 [2]）
+        reserved = state.setdefault((table, "__reserved__"), set())
         #: 本次导入已处理过的备份原始主键：同名同秒的另一条备份记录
         #: 若已处理完，其本地存活行不再被它占用
         seen_raw_ids = state.setdefault((table, "__seen_raw__"), set())
@@ -5698,6 +5708,9 @@ class SessionStore:
 
         def _claim(candidate: int, mark_moved: bool = False) -> int:
             """认领一行：从所有身份组与漂移候选中排除，避免二次认领。"""
+            if candidate in reserved:
+                # 保留候选：返回 None 让当前备份行按被删记录补插
+                return None
             if raw_id > 0:
                 claim_owner[candidate] = raw_id
             if mark_moved:
@@ -6587,6 +6600,10 @@ class SessionStore:
                 for index, value in enumerate(local)
                 if index != note_index
             )
+            if local[note_index] == expected[note_index]:
+                # 备注与本行完全一致：候选的归属仍是本行，尾字段只是
+                # 被编辑成了兄弟行的状态值（第一百四十六轮 [2]）
+                return False
             created_key = str(created_at_value or "")
             for other_id, other in backup_tails.items():
                 if other_id == target_raw_id or other is None:
@@ -6816,6 +6833,8 @@ class SessionStore:
             # 相等不算编辑，否则未编辑的终态孪生会被认领而不是补插
             # （round123 契约）
             if not _candidate_edited(candidate):
+                return False
+            if candidate in reserved:
                 return False
             mine = _affinity_score(candidate, raw_id)
             if mine <= 0:
@@ -7750,6 +7769,7 @@ class SessionStore:
             """
             return bool(
                 candidate == raw_id
+                and candidate not in reserved
                 and _same_backup_origin()
                 and _candidate_edited(candidate)
                 and _tail_matches(candidate)
@@ -9028,6 +9048,7 @@ class SessionStore:
             ).fetchone()
             if (
                 row is not None
+                and int(row["id"]) not in reserved
                 and int(row["id"]) in claimed
                 and int(row["id"]) not in moved
                 and int(row["id"]) not in matched
@@ -9039,6 +9060,16 @@ class SessionStore:
                 # 等于 raw_id 的行可能是另一成员改挂进本档案的存活行
                 # （第七十八轮）
                 claim_row = int(row["id"])
+                sibling_tail_evidence = bool(
+                    backup_contents
+                    and backup_tails
+                    and tail_where is not None
+                    and _backup_content_shared_with_sibling()
+                    and not _tail_matches(claim_row)
+                    and _local_tail_signature_matches_sibling(
+                        claim_row, raw_id
+                    )
+                )
                 if (
                     claim_row == raw_id
                     and _same_backup_origin()
@@ -9064,9 +9095,7 @@ class SessionStore:
                                     # 签名时它是那条记录的存活行，
                                     # 标题相同也不改判（第一百四十五
                                     # 轮 [7]）
-                                    _local_tail_signature_matches_sibling(
-                                        claim_row, raw_id
-                                    )
+                                    sibling_tail_evidence
                                     or (
                                         not _tail_signature_unique_for_row(
                                             raw_id
@@ -9106,6 +9135,18 @@ class SessionStore:
                         )
                     )
                 if (
+                    sibling_tail_evidence
+                    and not claimable_row
+                    and _candidate_edited(claim_row)
+                    and _soft_matches(claim_row)
+                    and _local_note_key(claim_row)
+                    != _expected_note_key(raw_id)
+                ):
+                    # 尾签名指向兄弟、标题与备注都无法判别归属：双方
+                    # 都不认领，各自补插自己的备份行（第一百四十六轮
+                    # [2]）
+                    reserved.add(claim_row)
+                if (
                     claimable_row
                     and (
                         tail_where is None
@@ -9136,7 +9177,7 @@ class SessionStore:
             ).fetchone()
             if row is not None:
                 candidate = int(row["id"])
-                claimable = True
+                claimable = candidate not in reserved
                 # 只接受「本次导入开始前已存在」的行：本次导入刚插入的
                 # 同秒同内容行不能被当成改挂记录吞掉；但只跳过本步，
                 # 后续内容配对仍可找到上次导入的同一条记录，保持幂等
@@ -9948,6 +9989,7 @@ class SessionStore:
                     candidate not in pre_existing_ids
                     or candidate in moved
                     or candidate in matched
+                    or candidate in reserved
                 ):
                     continue
                 # 只处理跨档案改挂：同档案候选交给软字段/锚点分支，
@@ -10088,6 +10130,8 @@ class SessionStore:
             for row in rows:
                 candidate = int(row["id"])
                 if candidate in moved or candidate in matched:
+                    continue
+                if candidate in reserved:
                     continue
                 if candidate in claimed:
                     if soft_where is not None:
@@ -10237,7 +10281,8 @@ class SessionStore:
                 # （第九十六轮 [3]）
                 return _claim(deferred_candidate)
         candidates = {
-            c for c in claimed if c not in moved and c not in matched
+            c for c in claimed
+            if c not in moved and c not in matched and c not in reserved
         }
         if backup_ids:
             # 本地行若对应备份里的另一条同档案记录，不能拿来认领本行；
@@ -15664,29 +15709,56 @@ class SessionStore:
                             except sqlite3.Error:
                                 pass
                         try:
-                            marker_rescheduled = bool(
-                                self.get_app_state(
-                                    "appointment_rescheduled_"
-                                    f"{int(raw_appointment_id)}"
-                                )
+                            marker_state = self.get_app_state(
+                                "appointment_rescheduled_"
+                                f"{int(raw_appointment_id)}"
                             )
                         except sqlite3.Error:
-                            marker_rescheduled = False
+                            marker_state = None
+                        marker_rescheduled = bool(marker_state)
+                        marker_prev_days: set = set()
+                        if marker_state and marker_state != "1":
+                            try:
+                                marker_state_data = json.loads(
+                                    marker_state
+                                )
+                            except (TypeError, ValueError):
+                                marker_state_data = None
+                            if isinstance(marker_state_data, dict):
+                                marker_prev_days = {
+                                    str(day)[:10]
+                                    for day in (
+                                        marker_state_data.get(
+                                            "previous"
+                                        ) or []
+                                    )
+                                    if day
+                                }
                         marker_plan = _AUTO_REMINDER_PLAN_RE.match(
                             str(raw.get("note") or "").strip()
+                        )
+                        marker_plan_day = (
+                            marker_plan.group(1)
+                            if marker_plan is not None else ""
                         )
                         marker_clue = bool(
                             (
                                 marker_day
-                                and marker_plan is not None
-                                and marker_plan.group(1) == marker_day
+                                and marker_plan_day == marker_day
                             )
                             or (
-                                (not marker_day or marker_rescheduled)
-                                and marker_title
+                                marker_title
                                 and _bare_auto_reminder_title(marker_title)
                                 == _bare_auto_reminder_title(
                                     raw.get("title")
+                                )
+                                and (
+                                    not marker_day
+                                    or (
+                                        marker_plan_day
+                                        and marker_plan_day
+                                        in ({marker_day} | marker_prev_days)
+                                    )
                                 )
                             )
                         )
@@ -15738,14 +15810,31 @@ class SessionStore:
                                     appt_row["scheduled_at"] or ""
                                 )[:10]
                                 try:
-                                    stale_rescheduled = bool(
-                                        self.get_app_state(
-                                            "appointment_rescheduled_"
-                                            f"{int(raw_appointment_id)}"
-                                        )
+                                    stale_state = self.get_app_state(
+                                        "appointment_rescheduled_"
+                                        f"{int(raw_appointment_id)}"
                                     )
                                 except sqlite3.Error:
-                                    stale_rescheduled = False
+                                    stale_state = None
+                                stale_rescheduled = bool(stale_state)
+                                stale_prev_days: set = set()
+                                if stale_state and stale_state != "1":
+                                    try:
+                                        stale_state_data = json.loads(
+                                            stale_state
+                                        )
+                                    except (TypeError, ValueError):
+                                        stale_state_data = None
+                                    if isinstance(stale_state_data, dict):
+                                        stale_prev_days = {
+                                            str(day)[:10]
+                                            for day in (
+                                                stale_state_data.get(
+                                                    "previous"
+                                                ) or []
+                                            )
+                                            if day
+                                        }
                                 stale_title_ok = bool(
                                     stale_auto
                                     and str(
@@ -15764,7 +15853,12 @@ class SessionStore:
                                         stale_plan is None
                                         or not stale_day
                                         or stale_plan.group(1) == stale_day
-                                        or stale_rescheduled
+                                        # 改期后的旧 CSV：提醒计划日必须
+                                        # 是改期前记录过的日期，其它安装
+                                        # 同号预约的不同日期不能被误杀
+                                        # （第一百四十六轮 [14]）
+                                        or stale_plan.group(1)
+                                        in stale_prev_days
                                     )
                                 )
                                 stale_day_ok = bool(
@@ -19280,15 +19374,54 @@ class SessionStore:
                 try:
                     # 不走 set_app_state：它自进 Connection 上下文会
                     # 提前提交外层事务，后续过期校验抛错时回滚不完整
-                    # （第一百四十五轮 [9]）
+                    # （第一百四十五轮 [9]）。标记同时记录历次改期前
+                    # 的计划日：删除后的旧 CSV 只在这些日期上按标题
+                    # 兜底，跨安装同号预约的提醒不能被误杀
+                    # （第一百四十六轮 [14]）
+                    reschedule_key = (
+                        "appointment_rescheduled_"
+                        f"{int(appointment_id)}"
+                    )
+                    previous_days = set()
+                    try:
+                        existing_state = self._conn.execute(
+                            "SELECT value FROM app_state WHERE key = ?",
+                            (reschedule_key,),
+                        ).fetchone()
+                    except sqlite3.Error:
+                        existing_state = None
+                    raw_state = (
+                        str(existing_state["value"] or "")
+                        if existing_state is not None else ""
+                    )
+                    if raw_state and raw_state != "1":
+                        try:
+                            state_data = json.loads(raw_state)
+                        except (TypeError, ValueError):
+                            state_data = None
+                        if isinstance(state_data, dict):
+                            previous_days.update(
+                                str(day)[:10]
+                                for day in (
+                                    state_data.get("previous") or []
+                                )
+                                if day
+                            )
+                    previous_day = str(
+                        previous["scheduled_at"] or ""
+                    )[:10]
+                    if previous_day:
+                        previous_days.add(previous_day)
                     self._conn.execute(
                         "INSERT INTO app_state(key, value) VALUES (?, ?)"
                         " ON CONFLICT(key) DO UPDATE SET value ="
                         " excluded.value",
                         (
-                            "appointment_rescheduled_"
-                            f"{int(appointment_id)}",
-                            "1",
+                            reschedule_key,
+                            json.dumps(
+                                {"previous": sorted(previous_days)},
+                                ensure_ascii=False,
+                            ),
                         ),
                     )
                 except sqlite3.Error:
@@ -20614,6 +20747,10 @@ class SessionStore:
                         and visit_due
                         and previous_day
                         and visit_due != previous_day
+                        # 新的预约日已对齐就诊当前复诊日：这是「安排
+                        # 复诊」对遗留预约的复用同步，不能按独立预约
+                        # 清掉 owner/备注标记（第一百四十六轮 [8]）
+                        and scheduled_day != visit_due
                     ):
                         # 遗留预约（仅备注标记归属）改期前日期与就诊
                         # 当前复诊日不一致：按独立预约处理，不能借此
@@ -20841,7 +20978,7 @@ class SessionStore:
                         ),
                     )
                     synced_visits += 1
-                if not synced_visits:
+                if not synced_visits and not visit_target:
                     # 所有共享就诊都无法同步：清除预约归属与备注，
                     # 避免留下指向已失效复诊安排的半挂接
                     self._conn.execute(

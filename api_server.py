@@ -15803,8 +15803,13 @@ async def family_overview(days: int = 7):
             or care.get("next")
             # 完成复查计划同样是窗口内的健康记录：仅有停用计划完成
             # 历史的未指定/已删档案也要保留成员卡，与连续天数/周报
-            # 口径一致（第一百四十五轮 [17]）
-            or (care_done_at and care_done_at[:10] >= cutoff)
+            # 口径一致（第一百四十五轮 [17]）。未来日期不能凭空
+            # 生成成员卡：与 last_activity/recorded_today 同口径
+            # （第一百四十六轮 [15]）
+            or (
+                care_done_at
+                and cutoff <= care_done_at[:10] <= today
+            )
         ):
             return True
         if (member.get("visits") or {}).get("latest"):
