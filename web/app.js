@@ -21093,34 +21093,50 @@ async function restoreCurrentSession(
       // 对账确认本轮问答已落库并渲染：从输入框移除这段主诉（可能
       // 与用户后续草稿合并在一起），保留其它草稿，避免回车重复提交
       notePersistedInflight(expectedQuestion, sessionId);
-      // 恢复文本只在属于本次对账会话时参与比对：启动恢复提前
-      // 返回时该值会跨会话残留，误用会让已落库问题留在输入框
-      // （第八十五轮）
-      const restoredForSession = (
-        inflightRestoredOwnerSession
-        && inflightRestoredOwnerSession === expectedSession
-      ) ? inflightRestoredText : '';
-      // 匹配与剥离必须使用同一段文本：restoredForSession 可能
-      // 是残留在内存里的更早主诉，若拿它判定却在输入框里剥离
-      // expectedQuestion，会把草稿中间的这段文本静默删掉
-      // （第八十九轮 [16]）
-      const matchedInflight = (
-        restoredForSession
-        && inflightInputMatchesRestored(restoredForSession)
-      ) ? restoredForSession
-        : (inflightInputMatchesRestored(expectedQuestion)
-          ? expectedQuestion
-          : '');
+      // 对账只匹配本次应答的主诉本身：内存里残留的恢复文本可能
+      // 属于之后失败的另一条新主诉（停止后重问），拿它剥离会把
+      // 用户未发送的新问题连同唯一在途记录一起删除
+      // （第一百三十七轮 [12]）
+      const matchedInflight = inflightInputMatchesRestored(
+        expectedQuestion
+      ) ? expectedQuestion : '';
       const remaining = matchedInflight
         ? stripInflightQuestion(els.input.value, matchedInflight)
         : null;
-      // 对账确认本轮已落库：无论输入框是否仍含该主诉都要清在途记录，
-      // 否则用户改写输入框后，下次加载会把已回答的问题重新并入草稿
-      safeSessionRemove(INFLIGHT_QUESTION_KEY);
+      // 仅当主槽记录确实是本轮主诉时才清除：新主诉失败登记的在途
+      // 记录必须保留给它的恢复流程（第一百三十七轮 [12]）
+      let inflightOwnedByThisRound = true;
+      try {
+        const rawInflightQuestion = safeSessionGet(
+          INFLIGHT_QUESTION_KEY
+        );
+        if (rawInflightQuestion) {
+          const parsedInflightQuestion = JSON.parse(
+            rawInflightQuestion
+          );
+          const storedQuestion = String(
+            (parsedInflightQuestion
+              && parsedInflightQuestion.question) || ''
+          ).trim();
+          if (
+            storedQuestion
+            && storedQuestion !== String(expectedQuestion).trim()
+          ) {
+            inflightOwnedByThisRound = false;
+          }
+        }
+      } catch {
+        inflightOwnedByThisRound = true;
+      }
+      if (inflightOwnedByThisRound) {
+        safeSessionRemove(INFLIGHT_QUESTION_KEY);
+      }
       // 恢复出的旧主诉已经从输入框剥离：没有排队提交时立即清除
       // 已落库标记，避免后续新输入被旧主诉前缀截断；有排队提交时
       // 必须保留给 send 的去重守卫消费，否则同一问题会重复会诊
-      if (!sendInFlight) clearInflightPersisted();
+      if (inflightOwnedByThisRound && !sendInFlight) {
+        clearInflightPersisted();
+      }
       if (remaining !== null) {
         els.input.value = remaining;
         autoGrow();
@@ -23644,7 +23660,10 @@ function settleDraftForSession(targetId, sessionProfile = '') {
     // 清空；目标会话若绑定档案，草稿改挂会造成未归属文本按该
     // 档案静默发送——标记为未归属草稿，发送时要求用户确认
     // （第一百三十三轮 [13]）
-    if (sessionProfile) {
+    if (sessionProfile && !safeSessionGet(DRAFT_PROFILE_KEY)) {
+      // 仅当草稿确实没有档案归属时才标记未归属；已有真实档案归属
+      // 时保留，让发送守卫按真实档案名拦截跨患者发送
+      // （第一百三十七轮 [11]）
       try {
         safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
         draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;

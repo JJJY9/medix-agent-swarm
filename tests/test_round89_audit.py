@@ -556,8 +556,9 @@ def test_open_session_keeps_pending_new_draft():
 
 def test_reconcile_strips_matched_text():
     source = _web_source()
-    assert "const matchedInflight = (" in source
+    # 第一百三十七轮 [12]：只匹配本轮主诉，剥离同一段文本
     assert (
-        "inflightInputMatchesRestored(restoredForSession)" in source
+        "const matchedInflight = inflightInputMatchesRestored(" in source
     )
+    assert "inflightInputMatchesRestored(restoredForSession)" not in source
     assert "stripInflightQuestion(els.input.value, matchedInflight)" in source

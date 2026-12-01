@@ -6469,10 +6469,16 @@ class SessionStore:
                 if expected is not None and local_note is not None:
                     note_index = tail_columns.index("note")
                     expected_note = expected[note_index]
-                    if local_note == expected_note:
-                        # 备注精确相等是最强归属证据：系统改写内容列
-                        # （如重新启用用药改写 started_at）后仍应认领
-                        # 自己的存活行（第一百三十六轮 [9]）
+                    if (
+                        local_note == expected_note
+                        and candidate == raw_id
+                        and _same_backup_origin()
+                    ):
+                        # 只有候选就是本行自身时，备注精确相等才是
+                        # 最强归属证据（重新启用用药改写 started_at）
+                        # （第一百三十六轮 [9]）；漂移库里兄弟行的
+                        # 编辑存活行不能据此被认领给被删行
+                        # （第一百三十七轮 [9]）
                         score += 1.0
                     else:
                         score += 0.1 * _note_edit_strength(
@@ -15902,13 +15908,27 @@ class SessionStore:
                                 # 覆盖就诊原链接前先清理其旧脱钩提醒，
                                 # 避免制造无引用孤儿（仍被其它就诊
                                 # 引用时保留）
+                                adopt_owner_row = self._conn.execute(
+                                    "SELECT appointment_id FROM reminders"
+                                    " WHERE id = ?",
+                                    (int(followup_reminder_id),),
+                                ).fetchone()
+                                adopt_owner = (
+                                    int(
+                                        adopt_owner_row[
+                                            "appointment_id"
+                                        ] or 0
+                                    )
+                                    if adopt_owner_row is not None else -1
+                                )
                                 old_link = (
                                     int(visit_row["followup_reminder_id"]
                                         or 0)
                                     if visit_row is not None else 0
                                 )
                                 if (
-                                    old_link
+                                    adopt_owner in (0, int(local_link))
+                                    and old_link
                                     and old_link
                                     != int(followup_reminder_id)
                                 ):
@@ -15931,19 +15951,6 @@ class SessionStore:
                                             " WHERE followup_reminder_id = ?",
                                             (old_link,),
                                         )
-                                adopt_owner_row = self._conn.execute(
-                                    "SELECT appointment_id FROM reminders"
-                                    " WHERE id = ?",
-                                    (int(followup_reminder_id),),
-                                ).fetchone()
-                                adopt_owner = (
-                                    int(
-                                        adopt_owner_row[
-                                            "appointment_id"
-                                        ] or 0
-                                    )
-                                    if adopt_owner_row is not None else -1
-                                )
                                 self._conn.execute(
                                     "UPDATE reminders SET appointment_id = ?,"
                                     " due_at = COALESCE(NULLIF(?, ''),"
@@ -15998,6 +16005,17 @@ class SessionStore:
                             restored_target, current_link
                         } - {0}:
                             if target in imported_reminder_ids:
+                                other_ref = self._conn.execute(
+                                    "SELECT 1 FROM visit_records"
+                                    " WHERE followup_reminder_id = ?"
+                                    " AND id != ? LIMIT 1",
+                                    (int(target), int(visit_id)),
+                                ).fetchone()
+                                if other_ref is not None:
+                                    # 其它就诊仍引用这条共享提醒：墓碑
+                                    # 只能对本预约生效，不能误删
+                                    # （第一百三十七轮 [14]）
+                                    continue
                                 self._conn.execute(
                                     "DELETE FROM reminders"
                                     " WHERE id = ? AND done = 0"

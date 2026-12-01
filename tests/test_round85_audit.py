@@ -468,10 +468,10 @@ def test_inflight_restored_text_scoped_to_session():
     end = source.index("inflightReconciledThisRestore", start)
     block = source[start:end]
     assert "inflightRestoredOwnerSession === expectedSession" in block
-    # 第八十九轮起匹配与剥离使用同一段文本：会话归属仍由
-    # restoredForSession 的 owner 校验守住（restoredForSession 只在
-    # owner 匹配时取内存快照，否则回退 expectedQuestion）
-    assert "inflightInputMatchesRestored(restoredForSession)" in block
+    # 第一百三十七轮 [12]：过期对账只匹配本轮主诉本身，
+    # restoredForSession 不再参与剥离，避免误删之后失败的新主诉
+    assert "inflightInputMatchesRestored(\n        expectedQuestion" in block
+    assert "restoredForSession" not in block
     assert "matchedInflight" in block
 
 
