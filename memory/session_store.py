@@ -231,6 +231,17 @@ def _bare_auto_reminder_title(value: Any) -> str:
     return text
 
 
+def _auto_reminder_like(raw: Any) -> bool:
+    """提醒是否系统自动复诊/就诊文案（标题或备注带前缀）。"""
+    if not isinstance(raw, dict):
+        return False
+    title = str(raw.get("title") or "").strip()
+    note = str(raw.get("note") or "").strip()
+    return title.startswith(("复诊：", "就诊：")) or note.startswith(
+        ("复诊", "就诊")
+    )
+
+
 IMPORT_SOFT_COLUMNS = {
     "medications": ("name",),
     "vaccinations": ("vaccine_name",),
@@ -6079,13 +6090,17 @@ class SessionStore:
                     ambiguous_map[raw_id] = expected_content
             return None
 
-        def _group_rows_missing() -> bool:
-            """组内是否仍有未补插的缺行：本次导入已补插的行抵消缺行。"""
-            inserted_total = int(state.get(
+        def _group_inserted_total() -> int:
+            """本次导入在该身份组内已补插的行数。"""
+            return int(state.get(
                 (table, "__anchor_inserted__", identity, scope_profile), 0
             ))
+
+        def _group_rows_missing() -> bool:
+            """组内是否仍有未补插的缺行：本次导入已补插的行抵消缺行。"""
             return (
-                local_group_size + inserted_total < backup_group_size
+                local_group_size + _group_inserted_total()
+                < backup_group_size
             )
 
         def _candidate_content_matches_profile_sibling(
@@ -9656,8 +9671,14 @@ class SessionStore:
                                     # （第一百零六轮 [8]）
                                     and not (
                                         local_group_size
+                                        + _group_inserted_total()
                                         >= backup_group_size
-                                        and _tied_sibling_survives(sole)
+                                        and (
+                                            _tied_sibling_survives(sole)
+                                            or _tied_sibling_exact_restored(
+                                                sole
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -9692,8 +9713,13 @@ class SessionStore:
                             )
                             and not _raw_signature_present(sole)
                             and not (
-                                local_group_size >= backup_group_size
-                                and _tied_sibling_survives(sole)
+                                local_group_size
+                                + _group_inserted_total()
+                                >= backup_group_size
+                                and (
+                                    _tied_sibling_survives(sole)
+                                    or _tied_sibling_exact_restored(sole)
+                                )
                             )
                             # 本行自身主键、同源且仅备注被编辑：存活行
                             # 就是本行版本，不能因尾字段与兄弟打平而补插
@@ -10157,7 +10183,8 @@ class SessionStore:
             and (pre_existing_ids is None or raw_id in pre_existing_ids)
             and (
                 backup_group_size <= 1
-                or local_group_size >= backup_group_size
+                or local_group_size + _group_inserted_total() \
+                >= backup_group_size
                 # 同源库中本地 id==备份主键且创建时间一致：即使组内
                 # 确有缺行（另一条同秒记录被删），这一行也确定是本行
                 # 的存活版本，编辑后应认领自身而不是补插旧副本
@@ -15399,17 +15426,60 @@ class SessionStore:
                             )
                         except sqlite3.Error:
                             deleted_marker = None
+                        marker_profile = ""
+                        marker_title = ""
+                        marker_day = ""
+                        marker_legacy = False
+                        if deleted_marker:
+                            try:
+                                marker_data = json.loads(deleted_marker)
+                            except (TypeError, ValueError):
+                                marker_data = None
+                            if isinstance(marker_data, dict):
+                                marker_profile = str(
+                                    marker_data.get("profile") or ""
+                                )
+                                marker_title = str(
+                                    marker_data.get("title") or ""
+                                )
+                                marker_day = str(
+                                    marker_data.get("scheduled_at") or ""
+                                )[:10]
+                            else:
+                                # 早期版本只记档案名：按完全匹配处理
+                                marker_legacy = True
+                                marker_profile = str(deleted_marker)
+                        marker_plan = _AUTO_REMINDER_PLAN_RE.match(
+                            str(raw.get("note") or "").strip()
+                        )
+                        marker_clue = bool(
+                            (
+                                marker_title
+                                and _bare_auto_reminder_title(marker_title)
+                                == _bare_auto_reminder_title(
+                                    raw.get("title")
+                                )
+                            )
+                            or (
+                                marker_day
+                                and marker_plan is not None
+                                and marker_plan.group(1) == marker_day
+                            )
+                        )
                         if (
                             deleted_marker
                             and raw.get("done") not in (1, True, "1")
-                            and _normalize_profile_name(deleted_marker)
+                            and _normalize_profile_name(marker_profile)
                             == profile
-                            and _AUTO_REMINDER_PLAN_RE.match(
-                                str(raw.get("note") or "").strip()
-                            ) is not None
+                            and marker_plan is not None
+                            and _auto_reminder_like(raw)
+                            and (marker_legacy or marker_clue)
                         ):
                             # 预约已被删除（无墓碑）：自动复诊文案按过期
-                            # 跳过，不落成无主 pending（第一百四十一轮 [18]）
+                            # 跳过，不落成无主 pending（第一百四十一轮 [18]）。
+                            # 标记线索必须与提醒一致：其他安装同号预约的
+                            # 删除标记不能误杀本备份的合法提醒
+                            # （第一百四十二轮 [4]）
                             continue
                         appt_row = self._conn.execute(
                             "SELECT id, profile, status, scheduled_at,"
@@ -15426,9 +15496,39 @@ class SessionStore:
                             # CSV 同号预约已取消/完成/删除：标题或备注日期
                             # 与它匹配的待办提醒按过期处理，不能落成无主
                             # pending（第一百四十轮 [11]）
-                            if raw.get("done") not in (1, True, "1"):
+                            if (
+                                raw.get("done") not in (1, True, "1")
+                                # 完整备份（带 created_at）恢复时保持
+                                # 第四十九轮契约：预约已取消的提醒脱钩
+                                # 保留，只有 CSV 导入才按过期跳过
+                                and not str(
+                                    raw.get("created_at") or ""
+                                ).strip()
+                            ):
                                 stale_plan = _AUTO_REMINDER_PLAN_RE.match(
                                     str(raw.get("note") or "").strip()
+                                )
+                                stale_auto = _auto_reminder_like(raw)
+                                stale_day = str(
+                                    appt_row["scheduled_at"] or ""
+                                )[:10]
+                                stale_title_ok = bool(
+                                    stale_auto
+                                    and str(
+                                        appt_row["title"] or ""
+                                    ).strip()
+                                    and _bare_auto_reminder_title(
+                                        appt_row["title"]
+                                    )
+                                    == _bare_auto_reminder_title(
+                                        raw.get("title")
+                                    )
+                                )
+                                stale_day_ok = bool(
+                                    stale_auto
+                                    and stale_plan is not None
+                                    and stale_day
+                                    and stale_plan.group(1) == stale_day
                                 )
                                 try:
                                     stale_tombstone = bool(
@@ -15447,7 +15547,8 @@ class SessionStore:
                                 # 手工导入的普通提醒保持脱钩保留语义
                                 # （第四十九轮 [4]、第一百四十一轮 [9][10]）
                                 if (
-                                    stale_plan is not None
+                                    stale_title_ok
+                                    or stale_day_ok
                                     or stale_tombstone
                                 ):
                                     continue
@@ -15606,6 +15707,13 @@ class SessionStore:
                             if reminder_id > 0:
                                 raw_reminder_id_map.setdefault(
                                     reminder_id, existing_reminder_id
+                                )
+                            if repeats_from > 0:
+                                # 认领的已有子提醒同样要重连到本次恢复
+                                # 的父行（父行可能已换本地主键）
+                                # （第一百四十二轮 [12]）
+                                reminder_links.append(
+                                    (existing_reminder_id, repeats_from)
                                 )
                             continue
                     else:
@@ -20626,7 +20734,7 @@ class SessionStore:
     def delete_appointment(self, appointment_id: int) -> bool:
         with self._write_and_checkpoint():
             appt_row = self._conn.execute(
-                "SELECT profile, scheduled_at, note, owner_visit_id"
+                "SELECT profile, title, scheduled_at, note, owner_visit_id"
                 " FROM appointments WHERE id = ?",
                 (int(appointment_id),),
             ).fetchone()
@@ -20641,8 +20749,19 @@ class SessionStore:
                     self.set_app_state(
                         "appointment_deleted_"
                         f"{int(appointment_id)}",
-                        _normalize_profile_name(
-                            str(appt_row["profile"] or "")
+                        json.dumps(
+                            {
+                                "profile": _normalize_profile_name(
+                                    str(appt_row["profile"] or "")
+                                ),
+                                "title": str(
+                                    appt_row["title"] or ""
+                                ),
+                                "scheduled_at": str(
+                                    appt_row["scheduled_at"] or ""
+                                )[:10],
+                            },
+                            ensure_ascii=False,
                         ),
                     )
                 except sqlite3.Error:
