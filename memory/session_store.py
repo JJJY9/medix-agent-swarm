@@ -8752,7 +8752,9 @@ class SessionStore:
                 return None
             pool = [
                 candidate for candidate in claimed
-                if candidate not in moved and candidate not in matched
+                if candidate not in moved
+                and candidate not in matched
+                and candidate not in reserved
             ]
             if soft_where is not None:
                 # 本行仍有「软字段与尾字段都命中」的正常存活行时，
@@ -9419,6 +9421,10 @@ class SessionStore:
                     if candidate not in pre_existing_ids:
                         continue
                     if candidate in moved or candidate in matched:
+                        continue
+                    if candidate in reserved:
+                        # 保留集候选任何一方都不能认领：跳过而不是
+                        # 让唯一候选路径提前返回（第一百四十七轮 [7]）
                         continue
                     if _foreign_claim_blocked(candidate):
                         # 外来源行不能凭内容指纹相等被剔出候选
@@ -15754,6 +15760,10 @@ class SessionStore:
                                 )
                                 and (
                                     not marker_day
+                                    # 旧版本只写入 '1'：无日期信息，
+                                    # 保留旧版标题兜底（第一百四十七轮
+                                    # [11]）
+                                    or marker_state == "1"
                                     or (
                                         marker_plan_day
                                         and marker_plan_day
@@ -15853,6 +15863,9 @@ class SessionStore:
                                         stale_plan is None
                                         or not stale_day
                                         or stale_plan.group(1) == stale_day
+                                        # 旧版本只写入 '1'：保留旧版标题
+                                        # 兜底（第一百四十七轮 [11]）
+                                        or stale_state == "1"
                                         # 改期后的旧 CSV：提醒计划日必须
                                         # 是改期前记录过的日期，其它安装
                                         # 同号预约的不同日期不能被误杀
@@ -20393,12 +20406,37 @@ class SessionStore:
                             )
                             if tomb_reminder:
                                 tomb_row = self._conn.execute(
-                                    "SELECT profile, done, appointment_id"
-                                    " FROM reminders WHERE id = ?",
+                                    "SELECT profile, done, appointment_id,"
+                                    " note FROM reminders WHERE id = ?",
                                     (tomb_reminder,),
                                 ).fetchone()
+                                tomb_plan_stale = False
+                                if tomb_row is not None:
+                                    try:
+                                        tomb_plan_day = str(
+                                            self.get_app_state(
+                                                "reminder_deleted_plan_"
+                                                f"{int(appointment_id)}"
+                                            ) or ""
+                                        )[:10]
+                                    except sqlite3.Error:
+                                        tomb_plan_day = ""
+                                    tomb_plan_match = (
+                                        _AUTO_REMINDER_PLAN_RE.match(
+                                            str(
+                                                tomb_row["note"] or ""
+                                            ).strip()
+                                        )
+                                    )
+                                    tomb_plan_stale = bool(
+                                        tomb_plan_day
+                                        and tomb_plan_match is not None
+                                        and tomb_plan_match.group(1)
+                                        != tomb_plan_day
+                                    )
                                 if (
                                     tomb_row is not None
+                                    and not tomb_plan_stale
                                     and not int(tomb_row["done"] or 0)
                                     and int(
                                         tomb_row["appointment_id"] or 0
@@ -26331,6 +26369,15 @@ class SessionStore:
                             f"reminder_deleted_{int(target_id)}",
                             self._now(),
                         )
+                        if plan_day:
+                            # 墓碑对应的计划日（侧车键）：安排复诊复用
+                            # 遗留预约时只有同日计划的脱钩提醒才按
+                            # opt-out 删除（第一百四十七轮 [8]）
+                            self.set_app_state(
+                                "reminder_deleted_plan_"
+                                f"{int(target_id)}",
+                                plan_day,
+                            )
                 except sqlite3.Error:
                     pass
             # 用户主动删除提醒后，就诊上的复诊提醒链接一并解除，

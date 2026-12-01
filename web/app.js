@@ -21470,6 +21470,18 @@ async function send(question, composerSubmit = false) {
     // 守卫在下次回车时被绕过（第一百四十六轮 [9]）
     restoreComposer(question);
     preserveDraftProfile(submittedProfileSnapshot, question);
+    try {
+      // 立即落盘（saveDraft 有 200ms 防抖）：打开中的会话若在防抖
+      // 到期前落定，settleDraftForSession 会按属主暂存而不是把
+      // 无归属草稿连同输入一起清空（第一百四十七轮 [9]）
+      safeSessionSet(DRAFT_KEY, els.input.value || question);
+      safeSessionSet(
+        DRAFT_OWNER_KEY,
+        pendingSessionReset ? '' : (sessionId || '')
+      );
+    } catch {
+      // 隐私模式忽略
+    }
     pendingComposerProfile = null;
     window.alert(
       sessionOpenInFlight
