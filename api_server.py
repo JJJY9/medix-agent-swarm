@@ -15796,10 +15796,15 @@ async def family_overview(days: int = 7):
         if int((member.get("labs") or {}).get("count") or 0):
             return True
         care = member.get("care_plan") or {}
+        care_done_at = care_latest_done.get(member.get("name", ""), "")
         if (
             int(care.get("overdue") or 0)
             or int(care.get("due_soon") or 0)
             or care.get("next")
+            # 完成复查计划同样是窗口内的健康记录：仅有停用计划完成
+            # 历史的未指定/已删档案也要保留成员卡，与连续天数/周报
+            # 口径一致（第一百四十五轮 [17]）
+            or (care_done_at and care_done_at[:10] >= cutoff)
         ):
             return True
         if (member.get("visits") or {}).get("latest"):

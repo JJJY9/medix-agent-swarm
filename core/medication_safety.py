@@ -574,11 +574,16 @@ _NEGATED_USE_PREFIX = re.compile(
     r"进行|感染|得)(?:过|了)?)"
     r"[^，。；,.!?！？\n]{0,4}$"
 )
-#: 否定词后若是与被问药物无关的症状名（没有胃病/没有发烧），
-#: 不是对用药的否认（第一百四十四轮 [2]）
-_NEGATED_USE_TAIL_SYMPTOM_RE = re.compile(
-    r"(?:病|烧|痛|咳|痰|喘|炎|感冒|症状|不适|过敏|呕吐|腹泻|"
-    r"头晕|皮疹|瘙痒)"
+#: 否定词之后必须是纯粹的用药动词短语，才算否认用药；
+#: 「没有胃病/没有贫血/没有高血压能吃」否定的是无关症状，
+#: 药物仍按在用作相互作用检查（第一百四十五轮 [4]）
+_NEGATED_USE_VERB_RE = re.compile(
+    r"^(?:法|办法)?"
+    r"(?:再|在|有|已经?|正在|目前|这几天)?"
+    r"(?:吃|服用|口服|服|使用|用|喝|饮|注射|打|做|接受|进行|"
+    r"感染|得|含服|滴|喷)"
+    r"(?:过|了)?"
+    r"(?:任何|一点|这个药|这种药|那种药)?$"
 )
 
 
@@ -589,13 +594,14 @@ def _negated_use_prefix_matches(prefix: str) -> bool:
         return False
     tail = match.group(0)
     body = re.sub(
-        r"^(?:没有|没吃|没喝|没在吃|没再吃|未用|未服|否认|并非|无需|"
-        r"不需要|不必|不用|不要|不再吃|不在吃|不服用|不吃|未|无|"
-        r"没吃了?)",
+        r"^(?:不需要|不必|无需|不用|不要|没有|没|未|无|否认|并非|"
+        r"不再|不在|不)",
         "",
         tail,
     )
-    return _NEGATED_USE_TAIL_SYMPTOM_RE.search(body) is None
+    if not body:
+        return True
+    return _NEGATED_USE_VERB_RE.match(body) is not None
 
 
 #: 双重否定表示仍在用药：「不得不吃华法林/不能不吃华法林」
@@ -2588,6 +2594,7 @@ _FAMILY_MEDICATION_MARKERS = (
     "大哥", "大姐", "小弟", "小妹", "大嫂", "大伯", "伯父",
     "姑父", "姨夫", "表哥", "表姐", "堂哥", "堂弟", "大姨",
     "小姨", "婶婶", "继父", "继母",
+    "表弟", "表妹", "堂姐", "堂妹", "表嫂", "堂嫂",
     # 英文家属表述
     "my father", "my mother", "my dad", "my mom", "my mum",
     "my husband", "my wife", "my son", "my daughter", "my brother",

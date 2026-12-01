@@ -566,7 +566,8 @@ def test_send_has_pre_restore_lock_and_session_guard():
         send_start:app_js.index("async function retryAfterReconnect", send_start)
     ]
     assert "let sendInFlight = false;" in app_js
-    assert "if (busy || sendInFlight)" in send
+    # 并发守卫在第一百四十五轮扩展为 busy/sendInFlight/会话打开在途
+    assert "busy || sendInFlight" in send
     assert "const sendSession = sessionId;" in send
     assert "const sendSeq = openSessionSeq;" in send
     assert "sessionId !== sendSession" in send
