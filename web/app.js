@@ -5358,6 +5358,9 @@ function renderStoredMessages(messages, activeSessionId = sessionId, profile = '
 }
 
 let openSessionSeq = 0;
+//: 历史会话消息读取在途：提交入口必须拒绝，否则问题会按旧会话
+//: 的 sessionId/档案落库（第一百四十五轮 [10]）
+let sessionOpenInFlight = false;
 
 async function openSession(id) {
   if (sendInFlight) {
@@ -5392,6 +5395,7 @@ async function openSession(id) {
     || safeSessionGet(DEEP_LINK_EDITED_KEY) === id
   );
   const seq = ++openSessionSeq;
+  sessionOpenInFlight = true;
 
   try {
     const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/messages?limit=200`);
@@ -5546,6 +5550,10 @@ async function openSession(id) {
     }
     els.input.focus();
     return false;
+  } finally {
+    // 只有本请求仍是最新一次打开时才清位：被新打开请求接替时
+    // 由接替者负责（第一百四十五轮 [10]）
+    if (seq === openSessionSeq) sessionOpenInFlight = false;
   }
 }
 
@@ -20965,6 +20973,7 @@ async function restoreCurrentSession(
         // 空会话仍按未知会话处理发送解绑守卫。
         safeSessionRemove(ADOPTED_SESSION_KEY);
       }
+      let deepLinkReady = false;
       if (deepLinkedSession) {
         if (
           contextUserEdited
@@ -20981,6 +20990,10 @@ async function restoreCurrentSession(
           // 提交仍按当前上下文进行（第一百二十九轮 [9]）
           applyPatientContext({});
           setActiveProfile(data.profile || '');
+          // 深链会话已成功消费、上下文已清理：这是可发送的空会话，
+          // 首问应留在 ?session= 指定会话里，不能按「未知空会话」
+          // 解绑（第一百四十五轮 [18]）
+          deepLinkReady = true;
         } else {
           // 刚恢复出在途主诉：保留同一患者的补充信息、档案与下拉
           // 显示，清空表单会让重发的主诉缺少年龄/既往史/过敏史，
@@ -20995,7 +21008,7 @@ async function restoreCurrentSession(
         consumeDeepLink();
         contextUserEdited = false;
       }
-      return false;
+      return deepLinkReady;
     }
 
     const newestAssistantId = messages.reduce(
@@ -21337,6 +21350,7 @@ async function send(question, composerSubmit = false) {
     && !busy
     && !sendInFlight
     && !launchSendQueued
+    && !sessionOpenInFlight
   ) {
     // 提交在确认框之前已清空输入与草稿：先落一份在途记录，
     // 确认期间页面被关闭或 PWA 被回收后仍能恢复主诉
@@ -21443,10 +21457,16 @@ async function send(question, composerSubmit = false) {
       return;
     }
   }
-  if (busy || sendInFlight) {
+  if (busy || sendInFlight || sessionOpenInFlight) {
+    // 历史会话读取在途时不能提交：此刻 sessionId/患者档案仍指向
+    // 旧会话，问题会落进旧患者名下（第一百四十五轮 [10]）
     restoreComposer(question);
     pendingComposerProfile = null;
-    window.alert(concurrencyBlockedHint());
+    window.alert(
+      sessionOpenInFlight
+        ? '正在打开会诊，请稍候再提交。'
+        : concurrencyBlockedHint()
+    );
     return;
   }
   if (!question.trim()) return;
@@ -23814,6 +23834,24 @@ function settleDraftForSession(targetId, sessionProfile = '') {
     return;
   }
   if (owner === target) return;
+  // 打开其它会诊前把当前会话的未发送草稿按属主暂存：输入框里
+  // 的文本是唯一副本，返回原会话时由
+  // consumeDeferredDraftForSession 注入，不能静默删除
+  // （第一百四十五轮 [11]）
+  try {
+    const deferredProfile = (
+      draftProfileMemory ?? safeSessionGet(DRAFT_PROFILE_KEY)
+    );
+    safeSessionSet(
+      'medix.deferredDraft.' + owner,
+      JSON.stringify({
+        text: els.input.value,
+        profile: deferredProfile ?? null,
+      })
+    );
+  } catch {
+    // 隐私模式忽略
+  }
   els.input.value = '';
   autoGrow();
   clearDraft();

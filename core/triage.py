@@ -764,9 +764,10 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                 # 「不是/并不是阴道出血」：否认以「是」收尾，单独的
                 # 「不」匹配不完整，必须显式包含（第九十四轮 [8]）
                 r"(?:没有|没|无|未|不是|不|否认|非)"
-                r"(?:(?:再|再次|明显|任何|见|见到|看到|观察到|"
-                r"注意到|察觉|觉察|觉得|感觉|感觉到|摸到|出现|发现|"
-                r"一点|一丝|半点|有)\s*)*$",
+                r"(?:(?:再|再次|明显|任何|见|看|瞅|瞧|见到|看到|"
+                r"看见|瞅见|"
+                r"瞧见|观察到|注意到|察觉|觉察|觉得|感觉|感觉到|"
+                r"摸到|出现|发现|一点|一丝|半点|有)\s*)*$",
                 internal_body,
             )
             is not None
@@ -1026,7 +1027,8 @@ def _generic_bleeding_positive(text: str) -> bool:
                 return (
                     re.search(
                         r"(?:没有|没|无|未|不|否认|非)"
-                        r"(?:(?:明显|任何|见|见到|出现|发现)\s*)*$",
+                        r"(?:(?:明显|任何|见|看|瞅|瞧|见到|看到|看见|"
+                        r"瞅见|瞧见|观察到|注意到|摸到|出现|发现)\s*)*$",
                         value,
                     ) is not None
                     or _is_negated(value, suffix)
@@ -1124,7 +1126,8 @@ def _colloquial_bleeding_positive(text: str) -> bool:
         )
         if re.search(
             r"(?:没有|没|无|未|不|否认|非)"
-            r"(?:(?:再|再次|明显|任何|见|见到|出现|发现|一点|"
+            r"(?:(?:再|再次|明显|任何|见|看|瞅|瞧|见到|看到|看见|"
+            r"瞅见|瞧见|观察到|注意到|摸到|出现|发现|一点|"
             r"一些|少量)\s*)*$",
             body,
         ) is not None:
@@ -1140,8 +1143,8 @@ def _colloquial_bleeding_positive(text: str) -> bool:
             # （第一百四十二轮 [3]、第一百四十三轮 [1][2]）
             or re.search(
                 r"(?:没有|没|无|未|否认)(?:任何|明显)?"
-                r"(?:(?:看到|见到|观察到|注意到|发现|摸到|觉得|"
-                r"感觉|感觉到)\s*)*"
+                r"(?:(?:看到|看见|瞅见|瞧见|见到|观察到|注意到|"
+                r"发现|摸到|觉得|感觉|感觉到)\s*)*"
                 r"(?:分泌物|血丝|阴道分泌物|血性分泌物)$",
                 prefix,
             )
@@ -2419,7 +2422,15 @@ def _clean_complaint_clause(
     feature = _FEATURE_QUESTION_RE.search(clause)
     if feature:
         prefix = clause[: feature.start()].strip(" ，,、")
-        return prefix if _is_red_flag_text(prefix) else ""
+        if (
+            _is_red_flag_text(prefix)
+            or _has_fever(prefix)
+            or re.search(r"\d", prefix) is not None
+        ):
+            # 发热读数同样要保留：3 个月以下婴儿/免疫抑制的发热
+            # 规则依赖它（第一百四十五轮 [5]）
+            return prefix
+        return ""
     cause = _CAUSE_TAIL_RE.search(clause)
     if cause:
         return clause[: cause.start()].strip(" ，,、").rstrip("是").strip()
@@ -3244,6 +3255,9 @@ _NEGATED_SYMPTOM_TERMS = tuple(
         # （第一百四十二轮 [3]）
         "血丝", "褐色分泌物", "粉色分泌物", "咖啡色分泌物",
         "暗红色分泌物", "血性分泌物", "分泌物带血",
+        # 气短/左臂放射痛等常见伴随症状（第一百四十五轮 [2]）
+        "气短", "憋气", "上不来气", "吸不上气", "气不够用",
+        "左胳膊", "左臂", "肩膀", "肩背", "牙疼", "手麻",
         # 无歧义外伤事件是真实症状语境（摔倒后抽搐是什么病）
         # （第一百四十四轮 [1]）
         "摔倒", "跌倒", "摔跤", "摔到", "撞伤", "磕伤",
@@ -3255,8 +3269,9 @@ _ENUM_NEGATED_FIRST_TERMS = _NEGATED_SYMPTOM_TERMS + (
 )
 #: 「碰到/撞到/磕到」的日常宾语（碰到个老同学/碰到堵车）：不是外伤
 _NON_EVENT_OBJECT_RE = re.compile(
-    r"(?:个|位)?\s*(?:老)?(?:同学|朋友|同事|熟人|人|堵车|车流|红灯|"
-    r"麻烦|问题)"
+    r"(?:(?:一|两|几|好|这|那)\s*)?(?:个|位|种|件|回)?\s*"
+    r"(?:老)?(?:同学|朋友|同事|熟人|人|堵车|车流|红灯|麻烦|问题|"
+    r"情况|事|场景|地方)"
 )
 
 
@@ -3269,12 +3284,22 @@ def _patient_event_mention(text: str) -> bool:
     value = str(text or "")
     if not value:
         return False
-    if any(
-        term in value
-        for term in ("摔倒", "跌倒", "摔跤", "摔到", "撞伤", "磕伤")
-    ):
-        return True
+
+    def negated_before(index: int) -> bool:
+        prefix = value[max(0, index - 8):index]
+        return re.search(
+            r"(?:没有|没|未|不曾|从没|否认|不是)\s*$", prefix
+        ) is not None
+
+    for term in ("摔倒", "跌倒", "摔跤", "摔到", "撞伤", "磕伤"):
+        start = value.find(term)
+        while start != -1:
+            if not negated_before(start):
+                return True
+            start = value.find(term, start + len(term))
     for match in re.finditer(r"(?:撞|碰|磕)(?:到|了)", value):
+        if negated_before(match.start()):
+            continue
         tail = value[match.end(): match.end() + 8].lstrip()
         if _NON_EVENT_OBJECT_RE.match(tail):
             continue
@@ -3611,6 +3636,7 @@ _FAMILY_HISTORY_MARKERS = (
     "大哥", "大姐", "小弟", "小妹", "大嫂", "大伯", "伯父",
     "姑父", "姨夫", "表哥", "表姐", "堂哥", "堂弟", "大姨",
     "小姨", "婶婶", "继父", "继母",
+    "表弟", "表妹", "堂姐", "堂妹", "表嫂", "堂嫂",
     "孩子", "小孩", "娃", "大宝", "二宝", "爹", "娘",
     "叔叔", "阿姨", "舅舅", "姑姑",
     "家里老人", "家中老人", "家里长辈",
@@ -4624,7 +4650,29 @@ def _stop_clause_drug_token(stop_clause: str) -> str:
         )
         if after is not None:
             raw_token = after.group(1).strip()
+            candidate_norm = _normalize_stop_token(raw_token)
+            if _STOP_TIME_OBJECT_RE.match(
+                candidate_norm or raw_token
+            ):
+                # 「阿司匹林已停两年」：动词后捕获的是时长，
+                # 药名在动词之前（第一百四十五轮 [1]）
+                raw_token = ""
         else:
+            raw_token = ""
+        if not raw_token:
+            bare_pre = re.search(
+                r"([\u4e00-\u9fa5A-Za-z0-9]{2,10}?)\s*"
+                r"(?:已经?|已|早就|早|都)?\s*"
+                r"停(?!(?:经|机|工|课|业|车|电|水|职|赛|战|学|产|航|"
+                r"手|留|靠|放|歇))\s*(?:了)?\s*"
+                r"(?:[0-9一二两三四五六七八九十半几]+(?:个)?(?:多)?"
+                r"(?:年|月|天|周|日|星期)|半年(?:多)?|大半年|多月|"
+                r"多年|很久|好久)",
+                text_value,
+            )
+            if bare_pre is not None:
+                raw_token = bare_pre.group(1).strip()
+        if not raw_token:
             # 英文停药：「stopped aspirin 2 years ago」
             passive = re.search(
                 r"([A-Za-z][A-Za-z\-]{2,30})\s+"
@@ -6344,7 +6392,8 @@ def _has_patient_subject(clause: str) -> bool:
     return re.search(
         r"我(?!的?(?:爸|妈|父母|父|母|爷|奶|外公|外婆|姥姥|姥爷|哥|姐|弟|妹|"
         r"大哥|大姐|小弟|小妹|大嫂|大伯|伯父|姑父|姨夫|表哥|表姐|"
-        r"堂哥|堂弟|大姨|小姨|婶婶|继父|继母|"
+        r"堂哥|堂弟|表弟|表妹|堂姐|堂妹|表嫂|堂嫂|"
+        r"大姨|小姨|婶婶|继父|继母|"
         r"儿|女|爱人|对象|丈夫|妻子|配偶|老公|老婆|家人|亲|"
         r"家|孩|宝|娃|岳父|岳母|公公|婆婆|女婿|儿媳|孙子|孙女|"
         r"外孙|外甥|侄|叔|伯|姑|姨|舅|婶|嫂|闺女|老爷子|老太太|"

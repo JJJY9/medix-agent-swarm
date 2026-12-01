@@ -6544,6 +6544,79 @@ class SessionStore:
                     return False
             return True
 
+        def _local_tail_signature_matches_sibling(
+            candidate: int, target_raw_id: int
+        ) -> bool:
+            """候选的非 note 尾签名是否精确等于另一条兄弟备份行。
+
+            候选带着兄弟行的完整尾签名，说明它是那条记录的存活行，
+            不能凭主键撞号认领为本行（第一百四十五轮 [7]）。本地把
+            尾字段编辑成谁都不像的新值时不算命中，仍归本行。
+            """
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table)
+            if (
+                not tail_columns
+                or "note" not in tail_columns
+                or not backup_tails
+            ):
+                return False
+            expected = backup_tails.get(target_raw_id)
+            if expected is None or len(expected) != len(tail_columns):
+                return False
+            note_index = tail_columns.index("note")
+            own_sig = tuple(
+                value
+                for index, value in enumerate(expected)
+                if index != note_index
+            )
+            try:
+                row = self._conn.execute(
+                    f"SELECT {', '.join(tail_columns)}"
+                    f" FROM {table} WHERE id = ?",
+                    (candidate,),
+                ).fetchone()
+            except sqlite3.Error:
+                return False
+            if row is None:
+                return False
+            local = self._db_content_fingerprint(row, tail_columns)
+            if len(local) != len(tail_columns):
+                return False
+            local_sig = tuple(
+                value
+                for index, value in enumerate(local)
+                if index != note_index
+            )
+            created_key = str(created_at_value or "")
+            for other_id, other in backup_tails.items():
+                if other_id == target_raw_id or other is None:
+                    continue
+                if other_id <= 0 or len(other) != len(tail_columns):
+                    continue
+                if (
+                    backup_created
+                    and backup_created.get(other_id) != created_key
+                ):
+                    continue
+                if (
+                    backup_profiles
+                    and _normalize_profile_name(
+                        backup_profiles.get(other_id) or ""
+                    )
+                    != _normalize_profile_name(row_profile)
+                ):
+                    continue
+                other_sig = tuple(
+                    value
+                    for index, value in enumerate(other)
+                    if index != note_index
+                )
+                if other_sig == own_sig:
+                    continue
+                if other_sig == local_sig:
+                    return True
+            return False
+
         def _tail_only_note_differs(
             candidate: int, target_raw_id: int
         ) -> bool:
@@ -8986,10 +9059,21 @@ class SessionStore:
                             # 也不是本行备注的编辑形态时，不能凭同源自
                             # 认领，按被删记录补回（第一百四十四轮 [4]）
                             or (
-                                not _tail_signature_unique_for_row(
-                                    raw_id
+                                (
+                                    # 本地号行带着异签名兄弟的完整尾
+                                    # 签名时它是那条记录的存活行，
+                                    # 标题相同也不改判（第一百四十五
+                                    # 轮 [7]）
+                                    _local_tail_signature_matches_sibling(
+                                        claim_row, raw_id
+                                    )
+                                    or (
+                                        not _tail_signature_unique_for_row(
+                                            raw_id
+                                        )
+                                        and not _soft_matches(claim_row)
+                                    )
                                 )
-                                and not _soft_matches(claim_row)
                                 and not _note_edit_related(
                                     _local_note_key(claim_row) or "",
                                     _expected_note_key(raw_id) or "",
@@ -10328,7 +10412,12 @@ class SessionStore:
                     and tail_where is not None
                     and _backup_content_shared_with_sibling()
                     and not _tail_matches(raw_id)
-                    and not _tail_signature_unique_for_row(raw_id)
+                    and (
+                        not _tail_signature_unique_for_row(raw_id)
+                        or _local_tail_signature_matches_sibling(
+                            raw_id, raw_id
+                        )
+                    )
                     and _candidate_content_matches_backup(raw_id)
                     # 同秒同内容孪生（非 note 尾字段打平）：主键上的
                     # 编辑行可能是兄弟记录的存活版本，无法判定时按
@@ -10391,8 +10480,13 @@ class SessionStore:
                             and backup_tails
                             and _backup_content_shared_with_sibling()
                             and not _tail_matches(raw_id)
-                            and not _tail_signature_unique_for_row(
-                                raw_id
+                            and (
+                                not _tail_signature_unique_for_row(
+                                    raw_id
+                                )
+                                or _local_tail_signature_matches_sibling(
+                                    raw_id, raw_id
+                                )
                             )
                             and _candidate_content_matches_backup(raw_id)
                         )
@@ -15237,6 +15331,12 @@ class SessionStore:
                     "SELECT id FROM reminders"
                 ).fetchall()
             }
+            #: 本次导入开始前的最大提醒 id：计数判重只统计这些行，
+            #: 本文件先插入的已完成行不能再把待办行挤掉
+            #: （第一百四十五轮 [8]）
+            pre_reminder_max_id = max(
+                pre_existing_reminder_ids, default=0
+            )
             #: 备份中同一预约+标题的未完成提醒条数：日期不同的合法多条
             #: 不能被「同预约+标题」兜底合并掉
             backup_reminder_title_counts: Dict[tuple, int] = {}
@@ -15563,6 +15663,15 @@ class SessionStore:
                                 )
                             except sqlite3.Error:
                                 pass
+                        try:
+                            marker_rescheduled = bool(
+                                self.get_app_state(
+                                    "appointment_rescheduled_"
+                                    f"{int(raw_appointment_id)}"
+                                )
+                            )
+                        except sqlite3.Error:
+                            marker_rescheduled = False
                         marker_plan = _AUTO_REMINDER_PLAN_RE.match(
                             str(raw.get("note") or "").strip()
                         )
@@ -15573,7 +15682,7 @@ class SessionStore:
                                 and marker_plan.group(1) == marker_day
                             )
                             or (
-                                not marker_day
+                                (not marker_day or marker_rescheduled)
                                 and marker_title
                                 and _bare_auto_reminder_title(marker_title)
                                 == _bare_auto_reminder_title(
@@ -15887,12 +15996,14 @@ class SessionStore:
                                        AND medication_id = ?
                                        AND vaccination_id = ?
                                        AND done = 1
+                                       AND id <= ?
                                     """,
                                     (
                                         title, profile, note, session_id,
                                         due_at, advance_days, repeat_days,
                                         repeat_until, appointment_id,
                                         medication_id, vaccination_id,
+                                        pre_reminder_max_id,
                                     ),
                                 ).fetchone()
                                 existing_reminder_done_counts[
@@ -15910,12 +16021,14 @@ class SessionStore:
                                    AND appointment_id = ?
                                    AND medication_id = ?
                                    AND vaccination_id = ?
+                                   AND id <= ?
                                 """,
                                 (
                                     title, profile, note, session_id,
                                     due_at, advance_days, repeat_days,
                                     repeat_until, appointment_id,
                                     medication_id, vaccination_id,
+                                    pre_reminder_max_id,
                                 ),
                             ).fetchone()
                             existing_reminder_counts[base_for_count] = int(
@@ -19165,10 +19278,18 @@ class SessionStore:
                 # PATCH 都会刷新 updated_at，不能拿它当改期证据
                 # （第一百四十四轮 [8][10][16]）
                 try:
-                    self.set_app_state(
-                        "appointment_rescheduled_"
-                        f"{int(appointment_id)}",
-                        "1",
+                    # 不走 set_app_state：它自进 Connection 上下文会
+                    # 提前提交外层事务，后续过期校验抛错时回滚不完整
+                    # （第一百四十五轮 [9]）
+                    self._conn.execute(
+                        "INSERT INTO app_state(key, value) VALUES (?, ?)"
+                        " ON CONFLICT(key) DO UPDATE SET value ="
+                        " excluded.value",
+                        (
+                            "appointment_rescheduled_"
+                            f"{int(appointment_id)}",
+                            "1",
+                        ),
                     )
                 except sqlite3.Error:
                     pass
@@ -21950,8 +22071,8 @@ class SessionStore:
         auto_created = False
         if appointment:
             row = self._conn.execute(
-                "SELECT note, status, scheduled_at, owner_visit_id, profile"
-                " FROM appointments WHERE id = ?",
+                "SELECT note, status, scheduled_at, owner_visit_id,"
+                " profile, title FROM appointments WHERE id = ?",
                 (appointment,),
             ).fetchone()
             visit_row = self._conn.execute(
@@ -22107,6 +22228,32 @@ class SessionStore:
                             )
                 return True
             if auto_created and str(row["status"] or "") == "upcoming":
+                try:
+                    # 级联删除自动预约同样写删除墓碑：旧提醒 CSV 再
+                    # 导入时不会复活无主复诊提醒（第一百四十五轮
+                    # [16]）
+                    self._conn.execute(
+                        "INSERT INTO app_state(key, value) VALUES (?, ?)"
+                        " ON CONFLICT(key) DO UPDATE SET value ="
+                        " excluded.value",
+                        (
+                            f"appointment_deleted_{appointment}",
+                            json.dumps(
+                                {
+                                    "profile": _normalize_profile_name(
+                                        str(row["profile"] or "")
+                                    ),
+                                    "title": str(row["title"] or ""),
+                                    "scheduled_at": str(
+                                        row["scheduled_at"] or ""
+                                    )[:10],
+                                },
+                                ensure_ascii=False,
+                            ),
+                        ),
+                    )
+                except sqlite3.Error:
+                    pass
                 doomed_reminders = [
                     int(pending["id"])
                     for pending in self._conn.execute(
