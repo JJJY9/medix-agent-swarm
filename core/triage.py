@@ -244,7 +244,10 @@ def _negated_phrase_item(text: str, end: int) -> str:
     「咳嗽、胸痛都没有了，还在咳嗽」不能撤销胸痛的否定
     （第一百三十八轮 [14]、第一百三十九轮 [6][14]）。
     """
-    return re.split(r"[、，,；;。！？!?\n]", str(text or "")[:end])[-1]
+    return re.split(
+        r"[、，,；;。！？!?\n]|以及|还有|和|与|及",
+        str(text or "")[:end],
+    )[-1]
 
 
 def _same_negated_symptom(symptom: str, negated: str) -> bool:
@@ -311,7 +314,25 @@ def _trailing_negation_in_clause(
         # （第一百三十五轮 [4][13]、「胸痛没有了，又咳嗽」不是胸痛复发
         # 第一百三十八轮 [14]）
         negated_clause = _negated_phrase_item(text, end)
-        if _same_negated_symptom(recurrence.group("sym"), negated_clause):
+        symptom = recurrence.group("sym")
+        if symptom in ("犯", "发作", "出现"):
+            named = re.match(
+                r"(?:了|着)?\s*(恶心|呕吐|头晕|头痛|头疼|咳嗽|咳|"
+                r"发烧|发热|胸痛|胸闷|腹痛|腹泻|拉肚子|皮疹|瘙痒|"
+                r"气短|喘息|心慌|心悸|乏力|麻木|抽搐)",
+                follow[recurrence.end():recurrence.end() + 6],
+            )
+            if named is not None:
+                # 「又犯恶心/又出现头晕」复发的是别项症状，不撤销
+                # 本短语的否定（第一百四十轮 [17]）
+                if (
+                    named.group(1) in negated_clause
+                    or negated_clause in named.group(1)
+                ):
+                    return False
+            else:
+                return False
+        elif _same_negated_symptom(symptom, negated_clause):
             return False
     # 后续分句的持续症状同样撤销后置否定：「胸痛没有了」是过去时，
     # 「现在还是疼/还在烧/疼得厉害」是当前症状
@@ -670,7 +691,9 @@ _PREGNANCY_BLEEDING_RE = re.compile(
     r"\s*(?:[+＋]\s*[0-9]+\s*(?:周|[wW])?"
     r"|[+＋]?\s*(?:[-~～—至到]\s*[0-9一二两三四五六七八九十]+\s*)?"
     r"\s*(?:周|[wW]|个[来多]?月|个半月|月|天)))"
-    r"[^。；;！!？?\n]{0,8}(?:出血|流血|见红|见(?:到)?血(?:了|啦))"
+    r"[^。；;！!？?\n]{0,8}(?:出血|流血|见红|见(?:到)?血(?:了|啦)"
+    r"|鲜血(?:直流|从[^。；;！!？?\n]{0,8}(?:流出|流下|渗出))?"
+    r"|鲜红(?:色)?的?血(?!常规)|血块|血是鲜红)"
     r"|(?:出血|流血)[^，。；,;！!？?\n]{0,2}(?:阴道|产道|下面|下身)"
     # 裸「见血」必须带「了/啦」：一针见血/见血封喉/见血就晕不是
     # 出血描述（第一百一十五轮 [17]）
@@ -2833,6 +2856,11 @@ def _severity_follow_clause(text_follow: str) -> bool:
             # 「出了好多汗/浑身是汗」不含字面「出汗」cue，
             # 但强度出汗本身就是患者证据（第九十九轮 [3]）
             or _sweat_intensity_positive(text_follow)
+            # 「活动后加重」的劳力线索本身也是后置病程证据
+            # （第一百四十轮 [2]）
+            or any(
+                cue in text_follow for cue in _DEFINITION_KEEP_CUES
+            )
         )
         and not any(
             word in text_follow
@@ -2854,6 +2882,15 @@ def _severity_follow_clause(text_follow: str) -> bool:
             or any(
                 cue in text_follow
                 for cue in _CONTINUOUS_SYMPTOM_CUES
+            )
+            # 「胸痛是什么病，活动后加重」：省略症状名词的劳力/程度
+            # 描述仍是患者病程（第一百四十轮 [2]）
+            or any(
+                cue in text_follow for cue in _DEFINITION_KEEP_CUES
+            )
+            or any(
+                cue in text_follow
+                for cue in ("加重", "加剧", "恶化", "发作")
             )
         )
     )
@@ -3240,6 +3277,9 @@ _HEAD_TRAUMA_RE = re.compile(
     r"(?:(?:一不小心|不小心|一下子|突然|直接|先|重重地?|猛地|猛一?下|"
     r"当时|当时就|就|一不留神|一滑|一歪|刚刚|刚才|昨晚|昨夜|"
     r"今晚|今早|今晨|今天早上|今天上午|今天下午|今天晚上|"
+    r"昨天早上|昨天上午|昨天中午|昨天下午|昨天傍晚|昨天|"
+    r"前天|大前天|早上|早晨|周[一二三四五六日天]|"
+    r"礼拜[一二三四五六日天]?|上周[一二三四五六日天]?|"
     r"上午|下午|晚上|凌晨|今天|昨天|前几天|"
     r"好像|似乎|可能|估计|多半|应该是?|怕是|"
     # 常见副词/系词插入：头也撞到了/头都撞出血/头真的撞到/还在流血
@@ -3272,9 +3312,10 @@ _HEAD_TRAUMA_RE = re.compile(
     r"头顶|后脑(?:勺)?|枕部)"
     # 「头上挨了一拳/脑袋挨了棍子」：挨打语序同样是头部外伤
     # （第一百三十七轮 [3]）
-    r"|(?:头(?:部)?|脑袋|额头|前额|头顶|后脑(?:勺)?|枕部)"
+    r"|(?:(?<![趾指骨枕馒拳舌木砖石车脚乳鼻龟眉肩膝腕踝奶榔斧锄镐老丫码念跟苦])"
+    r"头(?:部)?|脑袋|额头|前额|头顶|后脑(?:勺)?|枕部)"
     r"[^，。；,.!?！？\n]{0,4}挨(?:了|过)(?:一)?"
-    r"(?:拳|棍|棒|打|敲|击|揍|巴掌|脚|砖|下|肘)?"
+    r"(?:拳|棍|棒|打|敲|击|揍|巴掌|脚|砖|下|肘)"
 )
 
 
@@ -3383,8 +3424,20 @@ def continuation_object_matches(obj: str, clause: str) -> bool:
         or any(word in obj for word in _PRONOUN_OBJECTS)
     ):
         return True
-    tokens = {obj[i:i + 2] for i in range(len(obj) - 1)}
-    return any(token in clause for token in tokens if len(token) == 2)
+    lowered_clause = str(clause or "").lower()
+    if obj.lower() in lowered_clause:
+        return True
+    tokens = {
+        token
+        for token in (obj[i:i + 2] for i in range(len(obj) - 1))
+        if len(token) == 2
+    }
+    if not tokens:
+        return False
+    hits = sum(1 for token in tokens if token in lowered_clause)
+    # 二元组容易碰撞（aspirin 的 ri/in 命中 warfarin）：要求
+    # 至少两个且覆盖率过半才算同一药物（第一百四十轮 [9]）
+    return hits >= 2 and hits * 2 >= len(tokens)
 
 
 def continuation_same_as_clause(follow: str, clause: str) -> bool:
@@ -3402,8 +3455,13 @@ def continuation_same_as_clause(follow: str, clause: str) -> bool:
         _CONTINUATION_USE_EN_RE,
     ):
         match = pattern.search(follow)
-        if match and continuation_object_matches(match.group(1), clause):
-            return True
+        if match:
+            obj = next(
+                (group for group in match.groups() if group is not None),
+                None,
+            )
+            if continuation_object_matches(obj, clause):
+                return True
     return False
 
 
