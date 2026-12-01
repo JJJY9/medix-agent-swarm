@@ -8283,10 +8283,38 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
                 )
             except Exception:
                 deleted_marker = ""
+        tomb_plan_stale = False
+        if (
+            reminder is None
+            and deleted_marker
+            and orphan_reminder is not None
+        ):
+            # 墓碑计划日与脱钩提醒计划日不一致（改期前旧计划提醒被
+            # 用户删除）：不能把旧计划的 opt-out 套到当前计划上
+            # （第一百四十七轮 [8]）
+            try:
+                tomb_plan_day = str(
+                    store.get_app_state(
+                        "reminder_deleted_plan_"
+                        f"{int(appointment['id'])}"
+                    ) or ""
+                )[:10]
+            except Exception:
+                tomb_plan_day = ""
+            orphan_plan = re.match(
+                r"^(?:(?:复诊|就诊)\s*)?(\d{4}-\d{2}-\d{2})",
+                str(orphan_reminder.get("note") or "").strip(),
+            )
+            tomb_plan_stale = bool(
+                tomb_plan_day
+                and orphan_plan is not None
+                and orphan_plan.group(1) != tomb_plan_day
+            )
         if (
             reminder is None
             and orphan_reminder is not None
             and deleted_marker
+            and not tomb_plan_stale
         ):
             # 用户删除过该预约的提醒：匿名脱钩待办同样不能继续触发；
             # 仍被其它就诊共享时保留（第九十轮 [15]）
@@ -8297,7 +8325,7 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
                     int(orphan_reminder["id"]), record_tombstone=False
                 )
                 orphan_reminder = None
-        if reminder is None and not deleted_marker:
+        if reminder is None and (not deleted_marker or tomb_plan_stale):
             # 导入恢复的「仅提醒链接」待办（appointment_id=0）：接管它，
             # 否则会再建一条同名提醒，删就诊后留下幽灵（第八十轮）
             orphan_id = (
@@ -15525,8 +15553,14 @@ async def family_overview(days: int = 7):
         profile = item.get("profile") or ""
         done_at = str(item.get("last_done_at") or "")
         # 完成复查计划同样是一次健康记录：与 recorded_days 口径一致，
-        # 「最近活动」不能漏掉它（停用计划的完成历史也算）
-        if done_at and done_at > care_latest_done.get(profile, ""):
+        # 「最近活动」不能漏掉它（停用计划的完成历史也算）。未来
+        # 日期（24 小时容差允许的明天）不能遮蔽窗口内真实完成，
+        # 也不能凭空生成成员卡（第一百四十七轮 [12]）
+        if (
+            done_at
+            and done_at[:10] <= today
+            and done_at > care_latest_done.get(profile, "")
+        ):
             care_latest_done[profile] = done_at
         if not item.get("active"):
             continue
