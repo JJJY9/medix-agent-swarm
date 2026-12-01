@@ -5824,17 +5824,56 @@ class SessionStore:
                         expected_contents is not None
                         and str(row["updated_at"] or "")
                         == str(row["created_at"] or "")
-                        and not (
-                            backup_exported_at
-                            and str(row["updated_at"] or "")
-                            >= str(backup_exported_at)
-                        )
-                        and self._db_content_fingerprint(
-                            row, content_columns
-                        ) != expected_contents
                     ):
-                        result = False
-                        break
+                        local_contents = self._db_content_fingerprint(
+                            row, content_columns
+                        )
+                        if local_contents != expected_contents:
+                            target_profile = _normalize_profile_name(
+                                (backup_profiles or {}).get(local_id)
+                                or ""
+                            )
+                            copied_from_other = any(
+                                other_id != local_id
+                                and (
+                                    not backup_created
+                                    or backup_created.get(other_id)
+                                    == str(
+                                        row["created_at"] or ""
+                                    )[:40]
+                                )
+                                and (
+                                    not backup_profiles
+                                    or _normalize_profile_name(
+                                        backup_profiles.get(other_id)
+                                        or ""
+                                    ) == target_profile
+                                )
+                                and contents == local_contents
+                                for other_id, contents
+                                in (backup_contents or {}).items()
+                            )
+                            origin_known = bool(
+                                self._get_import_origin_map(table).get(
+                                    str(local_id)
+                                )
+                            )
+                            edited_after_export = bool(
+                                backup_exported_at
+                                and str(row["updated_at"] or "")
+                                >= str(backup_exported_at)
+                            )
+                            # 内容恰是另一条备份记录的副本：本地行来自
+                            # 漂移/合并库，不同源；本地新建行且无导出后
+                            # 编辑迹象：同秒占位无关记录，不同源。其余
+                            # （导入行被同秒 snooze/改期等）按同一行编辑
+                            # 处理（第八十九轮 [2]、第一百三十八轮 [9]）
+                            if copied_from_other or (
+                                not origin_known
+                                and not edited_after_export
+                            ):
+                                result = False
+                                break
             state[cache_key] = result
             return result
 
@@ -10216,6 +10255,11 @@ class SessionStore:
                             )
                             and not _content_owned_by_other(
                                 min(candidates)
+                            )
+                            and not _candidate_soft_owned_by_other(
+                                min(candidates),
+                                cross_profile=True,
+                                require_content=True,
                             )
                             and not _content_prefers_sibling(
                                 min(candidates)
@@ -16005,6 +16049,30 @@ class SessionStore:
                             restored_target, current_link
                         } - {0}:
                             if target in imported_reminder_ids:
+                                reminder_state = self._conn.execute(
+                                    "SELECT done, appointment_id"
+                                    " FROM reminders WHERE id = ?",
+                                    (int(target),),
+                                ).fetchone()
+                                if (
+                                    reminder_state is not None
+                                    and not int(
+                                        reminder_state["done"] or 0
+                                    )
+                                    and int(
+                                        reminder_state[
+                                            "appointment_id"
+                                        ] or 0
+                                    ) == 0
+                                ):
+                                    # 脱钩的共享提醒延后到全部就诊链接
+                                    # 写回后按实际引用清理，避免备份内
+                                    # 尚未处理就诊的共享链接被误删
+                                    # （第一百三十八轮 [15]）
+                                    deferred_orphan_reminders.append(
+                                        int(target)
+                                    )
+                                    continue
                                 other_ref = self._conn.execute(
                                     "SELECT 1 FROM visit_records"
                                     " WHERE followup_reminder_id = ?"
@@ -16276,11 +16344,34 @@ class SessionStore:
                                 int(restored_reminder)
                                 in imported_reminder_ids
                             ):
-                                self._conn.execute(
-                                    "DELETE FROM reminders"
-                                    " WHERE id = ? AND done = 0",
+                                reminder_state = self._conn.execute(
+                                    "SELECT done, appointment_id"
+                                    " FROM reminders WHERE id = ?",
                                     (int(restored_reminder),),
-                                )
+                                ).fetchone()
+                                if (
+                                    reminder_state is not None
+                                    and not int(
+                                        reminder_state["done"] or 0
+                                    )
+                                    and int(
+                                        reminder_state[
+                                            "appointment_id"
+                                        ] or 0
+                                    ) == 0
+                                ):
+                                    # 其它就诊可能仍引用这条共享脱钩
+                                    # 提醒：延后到链接写回后统一清理
+                                    # （第一百三十八轮 [10]）
+                                    deferred_orphan_reminders.append(
+                                        int(restored_reminder)
+                                    )
+                                else:
+                                    self._conn.execute(
+                                        "DELETE FROM reminders"
+                                        " WHERE id = ? AND done = 0",
+                                        (int(restored_reminder),),
+                                    )
                             else:
                                 # 映射到的本地已有脱钩提醒同样按引用
                                 # 清理，避免墓碑只清链接留幽灵
