@@ -21479,6 +21479,57 @@ async function send(question, composerSubmit = false) {
         || composerText === question.trim()
         || draftText === question.trim()
       )
+      && draftProfile === DELETED_DRAFT_PROFILE
+    ) {
+      // 原档案已删除：哨兵不是真实档案名，不能当患者名回显、也
+      // 不能提示无法执行的「请确认后再发送」（第一百三十六轮 [15]）
+      const deletedTarget = currentProfile;
+      if (
+        deletedTarget
+        && window.confirm(
+          `原档案已删除，是否把这段草稿改挂到当前档案「${deletedTarget}」？`
+          + '改挂后请再次发送。'
+        )
+      ) {
+        if (!els.input.value.trim()) {
+          els.input.value = question;
+        }
+        autoGrow();
+        draftProfileMemory = deletedTarget;
+        pendingComposerProfile = null;
+        try {
+          safeSessionSet(DRAFT_KEY, question);
+          safeSessionSet(DRAFT_PROFILE_KEY, deletedTarget);
+        } catch {
+          // 隐私模式忽略
+        }
+        setVitals(
+          'active',
+          `草稿已改挂到档案「${deletedTarget}」，请确认后发送`
+        );
+        return;
+      }
+      window.alert(
+        '原档案已删除：请先选择档案并整体改写这段草稿后再发送。'
+      );
+      if (!els.input.value.trim()) {
+        els.input.value = question;
+      }
+      autoGrow();
+      try {
+        safeSessionSet(DRAFT_KEY, question);
+        safeSessionSet(DRAFT_PROFILE_KEY, DELETED_DRAFT_PROFILE);
+      } catch {
+        // 隐私模式忽略
+      }
+      return;
+    }
+    if (
+      (
+        submittedProfile
+        || composerText === question.trim()
+        || draftText === question.trim()
+      )
       && draftProfile
       && draftProfile !== currentProfile
     ) {

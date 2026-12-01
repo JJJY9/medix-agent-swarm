@@ -8025,6 +8025,22 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
                     ownership in str(candidate.get("note") or "")
                     or candidate_owner == int(visit.get("id") or 0)
                 ):
+                    if candidate_owner == 0 and any(
+                        int(
+                            other.get("followup_appointment_id") or 0
+                        )
+                        == int(candidate.get("id") or 0)
+                        and int(other.get("id") or 0)
+                        != int(visit.get("id") or 0)
+                        for other in store.list_visit_records(
+                            profile, 0, "", 100000
+                        )
+                    ):
+                        # owner=0 但已被其它就诊链接的预约是那条就诊的
+                        # 计划：复用它会把别的就诊计划静默改期，随后
+                        # set_visit_followup_links 失败报 404
+                        # （第一百三十六轮 [10]）
+                        continue
                     owned_upcoming.append(candidate)
             if owned_upcoming:
                 # 导入恢复常留下「owner/备注指向本就诊、但链接未写回、

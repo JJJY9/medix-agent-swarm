@@ -268,17 +268,28 @@ def _trailing_negation_in_clause(
             sentences += 1
         follow_end += 1
     follow = text[boundary:follow_end]
-    if re.search(
+    recurrence = re.search(
         r"(?:又|再次|重新|又开始|又出现|又发作)"
-        r"\s*(?:开始)?\s*"
-        r"(?:疼|痛|犯|发作|出现|咳嗽|咳|喘|发烧|发热|出血|晕|"
-        r"吐|拉稀|腹泻|肿|麻)"
-        r"|复发(?:了|疼|痛|发作)?",
+        # 复发词与症状谓语之间允许口语程度副词：
+        # 「又有点疼/又隐隐作痛/又稍微有点喘」（第一百三十六轮 [1]）
+        r"(?:\s|开始|有点|有些|有一点|有点儿|稍微|略微|隐隐(?:地)?|"
+        r"微微|似乎|好像|感觉|觉得|还是|依然|仍然|地)*"
+        r"(?:作)?(?:疼|痛|犯|发作|出现|咳嗽|咳|喘|发烧|发热|出血|晕|"
+        r"吐|拉稀|腹泻|肿|麻)",
         follow,
-    ):
+    )
+    if recurrence is not None:
         # 只有紧接复发类谓语才算复发；「又复查/又去上班/又过了」
         # 等无关「又」不撤销否定（第一百三十五轮 [4][13]）
         return False
+    for relapse in re.finditer("复发", follow):
+        prefix = follow[max(0, relapse.start() - 6):relapse.start()]
+        if re.search(
+            r"(?:没|未|不|别|防|预防|避免|担心|怕|杜绝)", prefix
+        ) is None:
+            # 「复发」只有在非否定/预防语境下才撤销后置否定：
+            # 「没有复发/要预防复发」是已缓解（第一百三十六轮 [12]）
+            return False
     return True
 
 
@@ -311,6 +322,7 @@ _CHEST_PAIN_VARIANT_RE = re.compile(
     r"一阵一阵|一阵阵|一阵|持续性|阵发性|针刺样|针刺|针扎|"
     r"刀割样|刀割|撕裂样|撕裂|绞着|扯着|放射|特别|明显|一直|"
     r"持续|总是?|老是|经常|突然|剧烈|剧|很|好|较|稍微|略|发|"
+    r"还(?:是)?|又|再|反复|常常|时不时|仍然|仍旧|依旧|"
     r"胀|闷|钝|刺|绞|压榨|揪着|作|地|得|一样|似的|性|样|的)*"
     # 压迫感/压榨感/紧缩感等无「疼/痛」的缺血等价主诉；
     # 「的/一样」修饰（胸口一阵阵的疼/撕裂样的疼痛）同样命中
@@ -341,7 +353,7 @@ _CAESAREAN_RECENT_RE = re.compile(
     r"(?:剖宫产|剖腹产)(?:术后)?\s*"
     r"(?:(?:第|已|已经|满|已满|刚|才|二胎|二宝|老二|双胞胎)\s*)*"
     r"(?:(?:[0-9一二两三四五六七八九十半几]+|几)\s*(?:多|来)?\s*"
-    r"(?:天|周)|"
+    r"(?:个)?\s*(?:天|周|星期|礼拜)|"
     r"(?:[1-9]|1[01]|[一二两三四五六七八九十半]|俩)\s*(?:个)?\s*"
     r"(?:多|来|半)?\s*个?\s*月|半年|(?:刚)?满月)"
     r"|(?:剖宫产|剖腹产)\s*(?:手术)?\s*"
@@ -355,7 +367,7 @@ _CAESAREAN_RECENT_RE = re.compile(
     r"|(?:今天|昨天|昨晚|前天|大前天|这周|本周|上周|上星期|上上星期|"
     r"上(?:个)?月|这(?:个)?月|本(?:个)?月|"
     r"(?:[0-9一二两三四五六七八九十百半几]+|几)\s*(?:多|来|半)?\s*"
-    r"(?:天|日|周|星期)(?:半)?\s*前|"
+    r"(?:个)?\s*(?:天|日|周|星期|礼拜)(?:半)?\s*前|"
     r"(?<![0-9一二两三四五六七八九十])"
     r"(?:十[一]?|[一二两三四五六七八九半]|1[01]|[1-9])\s*个?\s*"
     r"(?:多|来|半)?\s*月(?:\s*多)?\s*前)\s*"
@@ -488,6 +500,12 @@ _NON_PREG_STRIP_TEST_RE = re.compile(
     r"艾滋|丙肝|戊肝|核酸|毒品|幽门|潜血|大便|梅毒|HIV)",
     re.IGNORECASE,
 )
+_NON_PREG_STRIP_CROSS_RE = re.compile(
+    r"新冠|冠状病毒|抗原|核酸|排卵|艾滋|丙肝|戊肝|梅毒|HIV"
+    r"|(?:测|查|检测|化验)(?:了|过|的)?[^，。；;,.!?！？\n]{0,6}?"
+    r"(?:血糖|尿糖|甲流|乙流|流感|乙肝|潜血|大便|幽门)",
+    re.IGNORECASE,
+)
 _NON_PREGNANCY_STRIP_CONTEXT_RE = re.compile(
     r"排卵|新冠|冠状病毒|抗原|血糖|尿糖|甲流|乙流|流感|乙肝|艾滋|"
     r"丙肝|戊肝|核酸|毒品|幽门螺杆菌|潜血|大便|梅毒|HIV",
@@ -502,7 +520,15 @@ def _pregnancy_evidence(text: str) -> bool:
     for match in _BARE_STRIP_EVIDENCE_RE.finditer(text):
         pre_window = text[max(0, match.start() - 20):match.start()]
         post_window = text[match.end():match.end() + 8]
-        if _NON_PREGNANCY_STRIP_CONTEXT_RE.search(pre_window):
+        pre_clause = re.split(
+            r"[，。；;,.!?！？\n]", pre_window
+        )[-1]
+        if _NON_PREGNANCY_STRIP_CONTEXT_RE.search(pre_clause):
+            continue
+        if _NON_PREG_STRIP_CROSS_RE.search(pre_window):
+            # 跨分句的明确检测对象（新冠抗原检测…，试纸）仍是非孕
+            # 语境；跨分句提及自身血糖/便秘/疫苗则不是
+            # （第一百三十六轮 [5]）
             continue
         if _NON_PREG_STRIP_TEST_RE.search(post_window):
             # 后置只认「测的是新冠/查的排卵」这类检验对象说明；
@@ -2343,6 +2369,22 @@ def _clean_complaint_clause(
                     for marker in _PATIENT_SUBJECT_MARKERS
                 )
                 and _is_red_flag_text(prefix)
+            )
+            # 「咯血了/抽搐了是什么病」：症状词 + 裸「了/啦」是事件
+            # 已发生的证据，不是纯术语解释（第一百三十六轮 [2]）
+            or (
+                re.search(r"(?:了|啦)\s*$", prefix) is not None
+                and (
+                    _is_red_flag_text(prefix)
+                    or _colloquial_bleeding_positive(prefix)
+                    or any(
+                        term in prefix for term in PREGNANCY_TERMS
+                    )
+                    or any(
+                        term in prefix
+                        for term in PREGNANCY_BLEEDING_TERMS
+                    )
+                )
             )
             or any(term in prefix for term in PREGNANCY_TERMS)
         ):
