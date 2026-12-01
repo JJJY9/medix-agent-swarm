@@ -370,11 +370,14 @@ def test_web_adopted_draft_marked_unassigned():
     source = (
         ROOT / "web" / "app.js"
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
+    # 第一百三十九轮 [10] 起判定抽成公共函数，saveDraft 与 flushDraftNow
+    # 共用；saveDraft 仍须在未渲染采纳会话期间写未归属哨兵
+    helper = source[source.index("function adoptedSessionUnrenderedDraft()"):]
+    assert "safeSessionGet(ADOPTED_SESSION_KEY) === ownerSnapshot" in helper[:600]
+    assert "renderedSessionId !== ownerSnapshot" in helper[:600]
     start = source.index("function saveDraft() {")
     block = source[start:start + 2600]
-    assert "const adoptedNotRendered = Boolean(" in block
-    assert "safeSessionGet(ADOPTED_SESSION_KEY) === ownerSnapshot" in block
-    assert "renderedSessionId !== ownerSnapshot" in block
+    assert "adoptedSessionUnrenderedDraft()" in block
     assert "UNASSIGNED_DRAFT_PROFILE" in block
 
 

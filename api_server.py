@@ -354,6 +354,10 @@ def _validate_profile_name_value(value: str) -> str:
         or any(not ch.isprintable() for ch in name)
     ):
         raise ValueError("档案名称不能包含路径分隔符或控制字符")
+    if name in ("未指定", "未指定档案"):
+        # 家庭视图用「未指定」表示未归档案记录：真实档案重名会让
+        # 高危归因出现「未指定、未指定」（第一百三十九轮 [16]）
+        raise ValueError("档案名称不能使用「未指定」等系统保留名")
     return name
 
 
