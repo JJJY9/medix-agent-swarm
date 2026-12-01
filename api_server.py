@@ -361,6 +361,23 @@ def _validate_profile_name_value(value: str) -> str:
     return name
 
 
+class ProfileScopedRequestModel(StrictRequestModel):
+    """带 profile 字段的记录请求体。
+
+    与 ChatRequest.patient_profile 同一入口规则：拒绝「未指定」等系统
+    保留名与路径分隔符，避免用户入口写入保留档案名（第一百四十一轮 [16]）。
+    """
+
+    @field_validator("profile", check_fields=False)
+    @classmethod
+    def _check_record_profile(cls, value):
+        if value is None:
+            return value
+        if not str(value or "").strip():
+            return ""
+        return _validate_profile_name_value(value)
+
+
 class ProfileRequest(StrictRequestModel):
     name: str = Field(..., min_length=1, max_length=40, description="档案名称")
     context: Dict[str, Any] = Field(
@@ -383,7 +400,7 @@ class ProfileRenameRequest(StrictRequestModel):
         return _validate_profile_name_value(value)
 
 
-class ReminderRequest(StrictRequestModel):
+class ReminderRequest(ProfileScopedRequestModel):
     title: str = Field(..., min_length=1, max_length=120, description="提醒内容")
     due_at: str = Field(
         ..., min_length=8, max_length=32, description="YYYY-MM-DD 或 ISO 时间"
@@ -409,7 +426,7 @@ class ReminderRequest(StrictRequestModel):
     )
 
 
-class ReminderUpdateRequest(StrictRequestModel):
+class ReminderUpdateRequest(ProfileScopedRequestModel):
     title: Optional[str] = Field(None, max_length=120)
     due_at: Optional[str] = Field(None, max_length=32)
     note: Optional[str] = Field(None, max_length=300)
@@ -607,7 +624,7 @@ class MorseFallRequest(StrictRequestModel):
     mental_status: Literal[0, 15] = 0
 
 
-class MetricRequest(StrictRequestModel):
+class MetricRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40, description="关联的患者档案名称")
     metric: Literal[
         "bp", "weight", "glucose", "temperature", "heart_rate", "spo2",
@@ -631,7 +648,7 @@ class QuickParseRequest(StrictRequestModel):
     )
 
 
-class MetricUpdateRequest(StrictRequestModel):
+class MetricUpdateRequest(ProfileScopedRequestModel):
     """部分更新健康指标：只修改请求里显式给出的字段。"""
 
     profile: Optional[str] = Field(None, max_length=40)
@@ -651,7 +668,7 @@ class MetricUpdateRequest(StrictRequestModel):
 
 
 
-class MedicationRequest(StrictRequestModel):
+class MedicationRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40, description="关联的患者档案名称")
     name: str = Field(..., min_length=1, max_length=120)
     dose: str = Field("", max_length=60, description="剂量，如 5 mg")
@@ -689,7 +706,7 @@ class MedicationSkipRequest(StrictRequestModel):
     note: str = Field("", max_length=300)
 
 
-class MedicationUpdateRequest(StrictRequestModel):
+class MedicationUpdateRequest(ProfileScopedRequestModel):
     """部分更新用药记录：未给出的字段保持原值。"""
 
     profile: Optional[str] = Field(None, max_length=40)
@@ -707,7 +724,7 @@ class MedicationUpdateRequest(StrictRequestModel):
     stop_reason: Optional[str] = Field(None, max_length=200)
 
 
-class VaccinationRequest(StrictRequestModel):
+class VaccinationRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40, description="关联的患者档案名称")
     vaccine_name: str = Field(..., min_length=1, max_length=80)
     dose_number: int = Field(1, ge=1, le=20, description="第几剂")
@@ -716,7 +733,7 @@ class VaccinationRequest(StrictRequestModel):
     note: str = Field("", max_length=300)
 
 
-class VaccinationUpdateRequest(StrictRequestModel):
+class VaccinationUpdateRequest(ProfileScopedRequestModel):
     """部分更新疫苗接种记录：未给出的字段保持原值。"""
 
     profile: Optional[str] = Field(None, max_length=40)
@@ -727,7 +744,7 @@ class VaccinationUpdateRequest(StrictRequestModel):
     note: Optional[str] = Field(None, max_length=300)
 
 
-class AppointmentRequest(StrictRequestModel):
+class AppointmentRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40, description="关联的患者档案名称")
     title: str = Field(..., min_length=1, max_length=120)
     department: str = Field("", max_length=60, description="科室")
@@ -740,7 +757,7 @@ class AppointmentRequest(StrictRequestModel):
     note: str = Field("", max_length=300)
 
 
-class AppointmentUpdateRequest(StrictRequestModel):
+class AppointmentUpdateRequest(ProfileScopedRequestModel):
     """部分更新就诊预约：未给出的字段保持原值。"""
 
     profile: Optional[str] = Field(None, max_length=40)
@@ -753,7 +770,7 @@ class AppointmentUpdateRequest(StrictRequestModel):
     note: Optional[str] = Field(None, max_length=300)
 
 
-class LabResultRequest(StrictRequestModel):
+class LabResultRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40, description="关联的患者档案名称")
     panel: str = Field("", max_length=60, description="化验分组，如肝功能")
     item: str = Field(..., min_length=1, max_length=80, description="化验项目")
@@ -766,7 +783,7 @@ class LabResultRequest(StrictRequestModel):
     note: str = Field("", max_length=300)
 
 
-class LabResultUpdateRequest(StrictRequestModel):
+class LabResultUpdateRequest(ProfileScopedRequestModel):
     """部分更新化验结果：未给出的字段保持原值。"""
 
     profile: Optional[str] = Field(None, max_length=40)
@@ -781,7 +798,7 @@ class LabResultUpdateRequest(StrictRequestModel):
     note: Optional[str] = Field(None, max_length=300)
 
 
-class AllergyRequest(StrictRequestModel):
+class AllergyRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40, description="关联的患者档案名称")
     substance: str = Field(..., min_length=1, max_length=80, description="过敏原")
     reaction: str = Field("", max_length=120, description="过敏反应")
@@ -792,7 +809,7 @@ class AllergyRequest(StrictRequestModel):
     note: str = Field("", max_length=300)
 
 
-class AllergyUpdateRequest(StrictRequestModel):
+class AllergyUpdateRequest(ProfileScopedRequestModel):
     """部分更新过敏史：未给出的字段保持原值。"""
 
     profile: Optional[str] = Field(None, max_length=40)
@@ -805,7 +822,7 @@ class AllergyUpdateRequest(StrictRequestModel):
     note: Optional[str] = Field(None, max_length=300)
 
 
-class CareItemRequest(StrictRequestModel):
+class CareItemRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40, description="关联的患者档案名称")
     title: str = Field(..., min_length=1, max_length=120)
     interval_days: int = Field(30, ge=1, le=3650)
@@ -815,7 +832,7 @@ class CareItemRequest(StrictRequestModel):
     active: bool = True
 
 
-class CareItemUpdateRequest(StrictRequestModel):
+class CareItemUpdateRequest(ProfileScopedRequestModel):
     """部分更新复查计划：未给出的字段保持原值。"""
 
     profile: Optional[str] = Field(None, max_length=40)
@@ -831,7 +848,7 @@ class CareDoneRequest(StrictRequestModel):
     done_at: str = Field("", max_length=40)
 
 
-class VisitRecordRequest(StrictRequestModel):
+class VisitRecordRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40)
     appointment_id: int = Field(0, ge=0, le=MAX_SQLITE_INT)
     visit_date: str = Field("", max_length=40)
@@ -845,7 +862,7 @@ class VisitRecordRequest(StrictRequestModel):
     note: str = Field("", max_length=300)
 
 
-class VisitRecordUpdateRequest(StrictRequestModel):
+class VisitRecordUpdateRequest(ProfileScopedRequestModel):
     profile: Optional[str] = Field(None, max_length=40)
     appointment_id: Optional[int] = Field(None, ge=0, le=MAX_SQLITE_INT)
     visit_date: Optional[str] = Field(None, max_length=40)
@@ -859,7 +876,7 @@ class VisitRecordUpdateRequest(StrictRequestModel):
     note: Optional[str] = Field(None, max_length=300)
 
 
-class ConditionRequest(StrictRequestModel):
+class ConditionRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40)
     name: str = Field(..., min_length=1, max_length=120)
     icd10: str = Field("", max_length=20)
@@ -869,7 +886,7 @@ class ConditionRequest(StrictRequestModel):
     note: str = Field("", max_length=300)
 
 
-class ConditionUpdateRequest(StrictRequestModel):
+class ConditionUpdateRequest(ProfileScopedRequestModel):
     profile: Optional[str] = Field(None, max_length=40)
     name: Optional[str] = Field(None, min_length=1, max_length=120)
     icd10: Optional[str] = Field(None, max_length=20)
@@ -879,7 +896,7 @@ class ConditionUpdateRequest(StrictRequestModel):
     note: Optional[str] = Field(None, max_length=300)
 
 
-class SymptomRequest(StrictRequestModel):
+class SymptomRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40, description="关联的患者档案名称")
     symptom: str = Field(..., min_length=1, max_length=120)
     severity: int = Field(..., ge=0, le=10, description="严重程度 0–10")
@@ -887,7 +904,7 @@ class SymptomRequest(StrictRequestModel):
     note: str = Field("", max_length=300)
 
 
-class SymptomUpdateRequest(StrictRequestModel):
+class SymptomUpdateRequest(ProfileScopedRequestModel):
     """部分更新症状记录：未给出的字段保持原值。"""
 
     profile: Optional[str] = Field(None, max_length=40)
@@ -897,16 +914,8 @@ class SymptomUpdateRequest(StrictRequestModel):
     note: Optional[str] = Field(None, max_length=300)
 
 
-class MetricTargetRequest(StrictRequestModel):
+class MetricTargetRequest(ProfileScopedRequestModel):
     profile: str = Field("", max_length=40, description="关联的患者档案名称")
-
-    @field_validator("profile")
-    @classmethod
-    def _check_profile(cls, value: str) -> str:
-        # 与存储层 strict 规范化同一规则；空串表示「未指定档案」
-        if not str(value or "").strip():
-            return ""
-        return _validate_profile_name_value(value)
     metric: Literal[
         "bp", "weight", "glucose", "temperature", "heart_rate", "spo2",
         "waist", "sleep", "steps", "water", "phq9", "gad7", "cat", "ess",

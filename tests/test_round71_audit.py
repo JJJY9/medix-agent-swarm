@@ -503,7 +503,10 @@ def test_profile_name_rejected_on_records_and_import(
         response = client.post("/api/symptoms", json={
             "profile": "妈妈/爸爸", "symptom": "咳嗽", "severity": 3,
         })
-        assert response.status_code == 400
+        # 第一百四十一轮 [16] 起由请求模型统一在入口拒绝（FastAPI 校验
+        # 错误为 422），此前由路由捕获存储层 ValueError 返回 400
+        assert response.status_code in (400, 422)
+        assert "档案名称" in response.text
         assert session_store.list_symptoms("妈妈/爸爸") == []
         imported = session_store.import_data({"symptoms": [{
             "profile": "妈妈/爸爸", "symptom": "咳嗽", "severity": 3,
