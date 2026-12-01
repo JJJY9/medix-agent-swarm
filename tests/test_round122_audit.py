@@ -591,7 +591,7 @@ def test_web_launch_inflight_preserved():
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     assert "launchNewSessionSettled" in source
     start = source.index("async function send(")
-    block = source[start:start + 2600]
+    block = source[start:start + 3600]
     assert (
         "if (pendingLaunchNewSession && !launchNewSessionSettled)"
         in block

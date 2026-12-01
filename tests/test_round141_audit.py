@@ -365,10 +365,15 @@ def test_csv_rescheduled_cancelled_followup_skipped(tmp_path):
             profile="妈妈", appointment_id=int(appt["id"]),
         )
         record = _csv_record(rem)
+        # 改期/取消发生在导出之后（updated_at 与 created_at 不同）：
+        # 标题相同但计划日不同才可归为同一预约的改期
+        # （第一百四十三轮 [12] 收紧）
+        st._now = lambda: T2
         st.update_appointment_partial(
             int(appt["id"]), scheduled_at="2027-01-10T09:00"
         )
         st.update_appointment_partial(int(appt["id"]), status="cancelled")
+        st._now = lambda: T
         assert st.import_data(
             {"reminders": [copy.deepcopy(record)]}
         )["reminders"] == 0
