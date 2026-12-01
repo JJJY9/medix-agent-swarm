@@ -570,11 +570,13 @@ def test_frontend_draft_cleanup_and_inflight_reconcile():
     ][:1200]
     assert "stripInflightQuestion(" in finally_block
     assert "leftover === String(question || '').trim()" not in source
-    # 对账确认落库后无条件清在途记录（输入框被改写也要清）
+    # 对账落库后清在途记录；第一百三十七轮 [12] 起只在记录确属
+    # 本轮主诉时清除（新主诉失败登记的在途记录要留给它的恢复流程）
     first_expected = source.index("if (expectedQuestion) {")
     reconcile = source[
         source.index("if (expectedQuestion) {", first_expected + 1):
-    ][:1400]
+    ][:2600]
+    assert "if (inflightOwnedByThisRound) {" in reconcile
     assert reconcile.index(
         "safeSessionRemove(INFLIGHT_QUESTION_KEY)"
     ) < reconcile.index("if (remaining !== null)")

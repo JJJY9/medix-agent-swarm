@@ -553,7 +553,10 @@ def test_shared_bucket_has_source_cap(monkeypatch, tmp_path):
 # ---------------------------------------------------------------- [5][14]
 def test_frontend_keeps_inflight_guard_for_queued_submit():
     source = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
-    assert source.count("if (!sendInFlight) clearInflightPersisted();") >= 2
+    # 发送中保留落库标记；第一百三十七轮 [12] 起还要求记录确属本轮
+    # 主诉（inflightOwnedByThisRound）
+    assert source.count("clearInflightPersisted();") >= 2
+    assert "inflightOwnedByThisRound && !sendInFlight" in source
     assert "sendPersisted = Number(finalPayload.assistant_message_id) > 0" in (
         source
     )
