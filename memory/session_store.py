@@ -3834,6 +3834,9 @@ class SessionStore:
             ("visit_records", "profile = ''", ()),
             ("conditions", "profile = ''", ()),
             ("attachments", "profile = ''", ()),
+            # 指标目标是健康档案的展示内容：仅设置「未指定」目标时
+            # 家庭档案导出不应报「暂无患者档案」（第一百三十六轮 [14]）
+            ("metric_targets", "profile = ''", ()),
             (
                 "symptoms",
                 "profile = '' AND substr(recorded_at, 1, 10) >= ?"
@@ -6465,9 +6468,16 @@ class SessionStore:
                 local_note = _local_note_key(candidate)
                 if expected is not None and local_note is not None:
                     note_index = tail_columns.index("note")
-                    score += 0.1 * _note_edit_strength(
-                        local_note, expected[note_index]
-                    )
+                    expected_note = expected[note_index]
+                    if local_note == expected_note:
+                        # 备注精确相等是最强归属证据：系统改写内容列
+                        # （如重新启用用药改写 started_at）后仍应认领
+                        # 自己的存活行（第一百三十六轮 [9]）
+                        score += 1.0
+                    else:
+                        score += 0.1 * _note_edit_strength(
+                            local_note, expected_note
+                        )
             # 标题/名称等软字段命中与同档案归属同样是强证据：
             # 只凭到期日/数值列相同就把另一条记录的改期行认领给
             # 被删记录会永久丢失被删行（第一百三十三轮 [2]）。
@@ -9315,7 +9325,16 @@ class SessionStore:
                                     return _claim(
                                         moved_pool[0], mark_moved=True
                                     )
-                            # 组内确有缺行：本行按被删记录补插
+                            # 组内确有缺行：先看身份组里是否有归属
+                            # 证据严格偏向本行的已编辑存活行（系统
+                            # 改写内容列会让内容锚点失配，例如重新
+                            # 启用用药的 started_at；第一百三十六轮
+                            # [9]），否则按被删记录补插
+                            owned_edited = _identity_group_owned_edited()
+                            if owned_edited is not None:
+                                return _claim(
+                                    owned_edited, mark_moved=True
+                                )
                             return _ambiguous()
                         # 组已满：候选属于兄弟行，跳过漂移认领，
                         # 交给后面的软字段/尾字段分支选对本行版本
@@ -12248,6 +12267,7 @@ class SessionStore:
                                     normalized["note"],
                                 ),
                             ),
+                            note_value=normalized["note"],
                         )
                     else:
                         exists = self._conn.execute(
@@ -12454,6 +12474,7 @@ class SessionStore:
                                     normalized["expiry_date"],
                                 ),
                             ),
+                            note_value=normalized["note"],
                         )
                         existing = (
                             {"id": existing_id}
@@ -12862,6 +12883,7 @@ class SessionStore:
                                 ),
                                 1,
                             ),
+                            note_value=normalized["note"],
                         )
                         duplicate = (
                             {"id": vaccination_id}
@@ -13072,6 +13094,7 @@ class SessionStore:
                                 ),
                                 1,
                             ),
+                            note_value=normalized["note"],
                         )
                         duplicate = (
                             {"id": appointment_id}
@@ -13617,6 +13640,7 @@ class SessionStore:
                                 ),
                                 1,
                             ),
+                            note_value=normalized["note"],
                         )
                         duplicate = (
                             {"id": existing_id}
@@ -14064,6 +14088,7 @@ class SessionStore:
                                 ),
                                 1,
                             ),
+                            note_value=normalized["note"],
                         )
                         duplicate = (
                             {"id": duplicate_id}
@@ -14281,6 +14306,7 @@ class SessionStore:
                                 ),
                                 1,
                             ),
+                            note_value=normalized["note"],
                         )
                         duplicate = (
                             {"id": existing_id}
@@ -15177,6 +15203,7 @@ class SessionStore:
                                     repeat_until, done,
                                 ),
                             ),
+                            note_value=note,
                         )
                         if existing_reminder_id is not None:
                             if reminder_id > 0:
@@ -15904,6 +15931,19 @@ class SessionStore:
                                             " WHERE followup_reminder_id = ?",
                                             (old_link,),
                                         )
+                                adopt_owner_row = self._conn.execute(
+                                    "SELECT appointment_id FROM reminders"
+                                    " WHERE id = ?",
+                                    (int(followup_reminder_id),),
+                                ).fetchone()
+                                adopt_owner = (
+                                    int(
+                                        adopt_owner_row[
+                                            "appointment_id"
+                                        ] or 0
+                                    )
+                                    if adopt_owner_row is not None else -1
+                                )
                                 self._conn.execute(
                                     "UPDATE reminders SET appointment_id = ?,"
                                     " due_at = COALESCE(NULLIF(?, ''),"
@@ -15917,15 +15957,20 @@ class SessionStore:
                                         int(followup_reminder_id),
                                     ),
                                 )
-                                self._conn.execute(
-                                    "UPDATE visit_records"
-                                    " SET followup_reminder_id = ?"
-                                    " WHERE id = ?",
-                                    (
-                                        int(followup_reminder_id),
-                                        int(visit_id),
-                                    ),
-                                )
+                                if adopt_owner in (0, int(local_link)):
+                                    # 提醒仍挂在另一条已映射预约上时不能
+                                    # 把就诊链接改写成它：followup 预约与
+                                    # 提醒会指向不同预约，删除该预约后留下
+                                    # 幽灵待办（第一百三十六轮 [4]）
+                                    self._conn.execute(
+                                        "UPDATE visit_records"
+                                        " SET followup_reminder_id = ?"
+                                        " WHERE id = ?",
+                                        (
+                                            int(followup_reminder_id),
+                                            int(visit_id),
+                                        ),
+                                    )
                 tombstone_link = False
                 if apply_links and followup_appointment_id:
                     tombstone_row = self._conn.execute(
