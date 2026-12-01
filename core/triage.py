@@ -764,7 +764,9 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                 # 「不是/并不是阴道出血」：否认以「是」收尾，单独的
                 # 「不」匹配不完整，必须显式包含（第九十四轮 [8]）
                 r"(?:没有|没|无|未|不是|不|否认|非)"
-                r"(?:(?:再|再次|明显|任何|见|见到|出现|发现)\s*)*$",
+                r"(?:(?:再|再次|明显|任何|见|见到|看到|观察到|"
+                r"注意到|察觉|觉察|觉得|感觉|感觉到|摸到|出现|发现|"
+                r"一点|一丝|半点|有)\s*)*$",
                 internal_body,
             )
             is not None
@@ -1138,6 +1140,8 @@ def _colloquial_bleeding_positive(text: str) -> bool:
             # （第一百四十二轮 [3]、第一百四十三轮 [1][2]）
             or re.search(
                 r"(?:没有|没|无|未|否认)(?:任何|明显)?"
+                r"(?:(?:看到|见到|观察到|注意到|发现|摸到|觉得|"
+                r"感觉|感觉到)\s*)*"
                 r"(?:分泌物|血丝|阴道分泌物|血性分泌物)$",
                 prefix,
             )
@@ -1917,7 +1921,9 @@ def _definition_multi_symptom(prefix: str) -> bool:
             matched.append(token)
             if len(matched) >= 2:
                 return True
-    return False
+    # 外伤事件 + 单个症状词（撞到门框了，抽搐是什么病）同样是
+    # 患者本人的病程描述（第一百四十四轮 [1]）
+    return bool(matched) and _patient_event_mention(prefix)
 
 
 #: 第三人称代词主语（他抽搐是什么病/请解释一下她胸痛）：代词在
@@ -2810,6 +2816,7 @@ def _symptom_context_clause(clause: str) -> bool:
     return (
         _is_red_flag_text(text)
         or _colloquial_bleeding_positive(text)
+        or _patient_event_mention(text)
         or any(term in text for term in _NEGATED_SYMPTOM_TERMS)
         or any(word in text for word in _COLLOQUIAL_SYMPTOM_WORDS)
         or any(word in text for word in _PATIENT_STATE_WORDS)
@@ -3053,9 +3060,12 @@ def patient_complaint_text(text: str) -> str:
             )
             # 「发烧两天，抽搐是什么病」：没有主语但有真实症状的分句
             # 同样说明后置定义问句在描述患者本人
-            symptom_seen = any(
-                _positive_mention(clause, term)
-                for term in _NEGATED_SYMPTOM_TERMS
+            symptom_seen = (
+                _patient_event_mention(clause)
+                or any(
+                    _positive_mention(clause, term)
+                    for term in _NEGATED_SYMPTOM_TERMS
+                )
             )
             pregnancy_seen = (
                 any(term in clause for term in PREGNANCY_TERMS)
@@ -3234,14 +3244,42 @@ _NEGATED_SYMPTOM_TERMS = tuple(
         # （第一百四十二轮 [3]）
         "血丝", "褐色分泌物", "粉色分泌物", "咖啡色分泌物",
         "暗红色分泌物", "血性分泌物", "分泌物带血",
+        # 无歧义外伤事件是真实症状语境（摔倒后抽搐是什么病）
+        # （第一百四十四轮 [1]）
+        "摔倒", "跌倒", "摔跤", "摔到", "撞伤", "磕伤",
     }
 )
-#: 枚举否定的首个症状项：外伤动词常出现在与症状无关的口语里
-#: （碰到个老同学），不能并入症状语境投票（第一百四十三轮 [7]）
+#: 枚举否定的首个症状项：外伤动词参与「没有摔倒和撞到头」类枚举
 _ENUM_NEGATED_FIRST_TERMS = _NEGATED_SYMPTOM_TERMS + (
-    "摔倒", "跌倒", "摔跤", "摔到", "撞到", "磕到", "碰到",
-    "碰头", "撞伤", "磕伤",
+    "撞到", "磕到", "碰到", "碰头",
 )
+#: 「碰到/撞到/磕到」的日常宾语（碰到个老同学/碰到堵车）：不是外伤
+_NON_EVENT_OBJECT_RE = re.compile(
+    r"(?:个|位)?\s*(?:老)?(?:同学|朋友|同事|熟人|人|堵车|车流|红灯|"
+    r"麻烦|问题)"
+)
+
+
+def _patient_event_mention(text: str) -> bool:
+    """分句是否在描述患者本人的外伤事件。
+
+    「摔倒/跌倒」等无歧义事件直接命中；「碰到/撞到/磕到」若宾语是
+    人/堵车等日常对象则不算（第一百四十四轮 [1]）。
+    """
+    value = str(text or "")
+    if not value:
+        return False
+    if any(
+        term in value
+        for term in ("摔倒", "跌倒", "摔跤", "摔到", "撞伤", "磕伤")
+    ):
+        return True
+    for match in re.finditer(r"(?:撞|碰|磕)(?:到|了)", value):
+        tail = value[match.end(): match.end() + 8].lstrip()
+        if _NON_EVENT_OBJECT_RE.match(tail):
+            continue
+        return True
+    return False
 IMMUNOSUPPRESSION_TERMS = (
     "化疗", "放疗", "免疫抑制", "器官移植", "骨髓移植", "造血干细胞移植",
     # 实体器官移植的常见写法（第一百二十二轮 [4]）
@@ -3569,6 +3607,10 @@ _FAMILY_HISTORY_MARKERS = (
     "孙子", "孙女", "外孙", "外孙女", "我对象", "男朋友", "女朋友",
     "嫂子", "弟妹", "姐夫", "妹夫", "亲家", "侄子", "侄女",
     "外甥", "外甥女", "老爷子", "老太太",
+    # 长幼/姻亲/表堂/继亲称谓（第一百四十四轮 [11]）
+    "大哥", "大姐", "小弟", "小妹", "大嫂", "大伯", "伯父",
+    "姑父", "姨夫", "表哥", "表姐", "堂哥", "堂弟", "大姨",
+    "小姨", "婶婶", "继父", "继母",
     "孩子", "小孩", "娃", "大宝", "二宝", "爹", "娘",
     "叔叔", "阿姨", "舅舅", "姑姑",
     "家里老人", "家中老人", "家里长辈",
@@ -4569,7 +4611,10 @@ def _stop_clause_drug_token(stop_clause: str) -> str:
         # （第一百四十三轮 [3][5]）
         after = re.search(
             r"(?:已经?|已|早就|刚|刚刚)?\s*"
-            r"(?:停用|停药|停了|停的|停掉|停掉了|停服|停止服用|不吃了?)"
+            r"(?:停止服用|停止|停用|停药|停了|停的|停掉|停掉了|停服|"
+            r"戒了|戒掉|不吃了?|"
+            r"停(?!(?:经|机|工|课|业|车|电|水|职|赛|战|学|产|航|手|"
+            r"留|靠|放|歇)))"
             r"\s*(?:了)?\s*"
             r"([\u4e00-\u9fa5A-Za-z]{2,8}?)"
             r"(?=\s*(?:[0-9一二两三四五六七八九十半几]+(?:个)?(?:多)?"
@@ -4581,7 +4626,14 @@ def _stop_clause_drug_token(stop_clause: str) -> str:
             raw_token = after.group(1).strip()
         else:
             # 英文停药：「stopped aspirin 2 years ago」
-            english = re.search(
+            passive = re.search(
+                r"([A-Za-z][A-Za-z\-]{2,30})\s+"
+                r"(?:was|were|has been|had been)\s+"
+                r"(?:stopped|discontinued)",
+                text_value,
+                re.I,
+            )
+            english = passive or re.search(
                 r"(?:stopped|discontinued|quit)\s+"
                 r"(?:taking\s+|using\s+)?([A-Za-z][A-Za-z\-]{2,30})",
                 text_value,
@@ -4598,6 +4650,15 @@ def _stop_clause_drug_token(stop_clause: str) -> str:
     if len(token) < 2 or token in _STOP_SELF_REFERENCES:
         return ""
     return token
+
+
+#: 停药分句点的是生活方式对象（停止饮酒/戒烟）而不是药名
+_NON_DRUG_STOP_RE = re.compile(
+    r"(?:停止|停了|停用|停掉|停服|戒了|戒掉|戒)?\s*"
+    r"(?:饮酒|喝酒|抽烟|吸烟|烟|酒|咖啡|茶|运动|锻炼|熬夜|"
+    r"drinking|smoking|alcohol|coffee|exercising)",
+    re.I,
+)
 
 
 def _residual_active_clause(clause: str, stop_token: str) -> str:
@@ -6033,6 +6094,11 @@ def _active_medical_text(
                     # 多药列表只停其中一项时保留其余在用药物
                     # （第一百四十二轮 [1]）
                     kept.append(residual_clause)
+                elif _NON_DRUG_STOP_RE.search(stop_clause):
+                    # 停药分句点的是饮酒/吸烟等生活方式对象：保守保留
+                    # 整句在用药物，宁误保留勿丢掉抗凝状态
+                    # （第一百四十四轮 [3]）
+                    kept.append(clause)
                 # 「华法林吃了三年，去年胃出血，停了一年多了」：本句
                 # 是停药分句之前最近的一条药名分句时，药名不能继续
                 # 算作当前用药。只看最近一条药名分句，避免把孕期/
@@ -6277,6 +6343,8 @@ def _has_patient_subject(clause: str) -> bool:
     # 岳父/岳母/公公/婆婆/孙子/外甥/闺女等同样是家属（第一百零五轮 [6]）
     return re.search(
         r"我(?!的?(?:爸|妈|父母|父|母|爷|奶|外公|外婆|姥姥|姥爷|哥|姐|弟|妹|"
+        r"大哥|大姐|小弟|小妹|大嫂|大伯|伯父|姑父|姨夫|表哥|表姐|"
+        r"堂哥|堂弟|大姨|小姨|婶婶|继父|继母|"
         r"儿|女|爱人|对象|丈夫|妻子|配偶|老公|老婆|家人|亲|"
         r"家|孩|宝|娃|岳父|岳母|公公|婆婆|女婿|儿媳|孙子|孙女|"
         r"外孙|外甥|侄|叔|伯|姑|姨|舅|婶|嫂|闺女|老爷子|老太太|"
