@@ -864,6 +864,23 @@ function resolveLaunchNewSession(created) {
   launchNewSessionWaiters = [];
   waiters.forEach((resolve) => resolve(created));
 }
+//: 一次性启动动作参数：任何一次会话创建成功，或启动动作已失败/
+//: 被接管后都要移除，避免 ?action=new 长期驻留并劫持后续刷新
+//: （第一百四十二轮 [13]）
+function clearLaunchActionParam() {
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('action')) return;
+    url.searchParams.delete('action');
+    window.history.replaceState(
+      {},
+      '',
+      `${url.pathname}${url.search}${url.hash}`
+    );
+  } catch {
+    // 隐私模式忽略
+  }
+}
 //: 用户最近一次手动切换档案的序号：恢复会话的晚到响应据此放弃
 let profileSelectionSeq = 0;
 //: 当前是否正在恢复会话（用于切换档案时按“已有会话”处理）
@@ -3429,6 +3446,7 @@ async function ensureSession(signal) {
   sessionId = data.session_id;
   persistSessionId(sessionId);
   setSessionUrl(sessionId);
+  clearLaunchActionParam();
   markFreshSession(sessionId);
   // 空状态直接点常用主诉/没有会话时的新建：输入框草稿归属到新会话
   reassignDraftToCurrentSession();
@@ -3481,6 +3499,7 @@ async function startNewSession() {
     sessionId = data.session_id;
     persistSessionId(sessionId);
     setSessionUrl(sessionId);
+    clearLaunchActionParam();
     markFreshSession(sessionId);
     renderedSessionId = '';
     lastServerMessageId = 0;
@@ -20830,23 +20849,19 @@ async function handleLaunchAction() {
   const action = params.get('action');
   if (!action) return;
 
-  const clearActionParam = () => {
-    const url = new URL(window.location.href);
-    url.searchParams.delete('action');
-    window.history.replaceState(
-      {},
-      '',
-      `${url.pathname}${url.search}${url.hash}`
-    );
-  };
+  const clearActionParam = clearLaunchActionParam;
 
   if (action === 'new') {
     const created = await startNewSession();
     resolveLaunchNewSession(Boolean(created));
-    // 动作成功前保留 URL 参数：刷新/恢复时可以重试；排队中的主诉
-    // 已由 pendingLaunchNewSession 等待本次建会话（第一百一十六轮
-    // [17]）
-    if (created !== false) clearActionParam();
+    clearActionParam();
+    if (created === false) {
+      // 新建失败：下一次提交不能落进恢复出来的上一会话——标记
+      // 下次提交换新会话（第一百四十二轮 [7]）；一次性快捷方式
+      // 参数同时移除，避免刷新反复重试并劫持当前会诊
+      // （第一百四十二轮 [13]）
+      setPendingSessionReset(true);
+    }
     return;
   }
   clearActionParam();

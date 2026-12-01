@@ -771,6 +771,14 @@ def _has_pregnancy_bleeding(text: str) -> bool:
             # 「否认腹痛及阴道出血/无腹痛、阴道出血」：枚举否定覆盖
             # 到出血部位（第一百一十六轮 [6]）
             or _enum_negated(internal_body)
+            # 「没有分泌物带血」：否定词与出血词之间允许隔一个名词
+            # （第一百四十二轮 [3]）
+            or re.search(
+                r"(?:没有|没|无|未|否认)"
+                r"[^，。；;,.!?！？\n]{1,6}$",
+                internal_body,
+            )
+            is not None
         ):
             # 出血词后紧贴的「了」说明曾经出血、现已停止（妊娠
             # 语境仍需排查宫外孕/先兆流产，第一百轮 [1] 口径、
@@ -839,6 +847,29 @@ def _has_pregnancy_bleeding(text: str) -> bool:
             ):
                 return True
             start = text.find(term, start + len(term))
+    # 妊娠语境为正时，褐色/粉色分泌物等不论离孕周锚点多远都按
+    # 出血评估（第一百四十二轮 [8]）
+    if (
+        PREGNANCY_WEEK_PATTERN.search(text)
+        or any(
+            _pregnancy_term_positive(text, term)
+            for term in PREGNANCY_TERMS
+        )
+    ):
+        for discharge_pattern in (
+            r"(?:褐色|粉色|咖啡色|暗红色|血性)(?:的)?分泌物",
+            r"(?:褐色|粉色)血丝",
+            r"分泌物带血",
+        ):
+            for match in re.finditer(discharge_pattern, text):
+                prefix = _clause_prefix(text, match.start())
+                if _non_pregnancy_bleeding_site(match.group(0), prefix):
+                    continue
+                if _is_negated(
+                    prefix, _clause_suffix(text, match.end())
+                ):
+                    continue
+                return True
     if _colloquial_bleeding_positive(text):
         return True
     return False
@@ -1108,7 +1139,16 @@ def _colloquial_bleeding_positive(text: str) -> bool:
             continue
         if _non_pregnancy_bleeding_site(span, prefix):
             continue
-        if not _is_negated(prefix, _clause_suffix(text, match.end())):
+        if not (
+            _is_negated(prefix, _clause_suffix(text, match.end()))
+            # 「没有分泌物带血」：否定词后可隔一个名词宾语
+            # （第一百四十二轮 [3]）
+            or re.search(
+                r"(?:没有|没|无|未|否认)"
+                r"[^，。；;,.!?！？\n]{0,6}$",
+                prefix,
+            )
+        ):
             return True
     return False
 
@@ -1706,11 +1746,17 @@ _DEFINITION_SUFFIX_RE = re.compile(
 #: 下会咯血」情态词直接接红旗症状同样是科普提问（第一百零六轮 [7]）
 _DEFINITION_LEAD_Q_RE = re.compile(
     r"^(?:请问)?(?:什么病|什么疾病|哪些病|哪些疾病|何种疾病|什么原因|"
-    r"什么情况|哪些原因|哪类疾病|哪类病)"
+    r"什么情况|哪些原因|哪类疾病|哪类病|什么药|什么药物|哪些药|"
+    r"哪些药物|哪种药|哪种药物|什么食物|哪些食物|什么运动|"
+    r"哪些运动|什么活动|哪些活动|哪种运动|哪种活动|什么习惯|"
+    r"哪些习惯)"
     r"[^，。；]{0,10}?(?:会|能|可以|可能|容易)?\s*"
     r"(?:引起|引发|导致|造成|诱发|出现)"
     r"|^(?:请问)?(?:什么病|什么疾病|哪些病|哪些疾病|何种疾病|"
-    r"什么原因|什么情况|哪些原因|哪类疾病|哪类病)"
+    r"什么原因|什么情况|哪些原因|哪类疾病|哪类病|什么药|什么药物|"
+    r"哪些药|哪些药物|哪种药|哪种药物|什么食物|哪些食物|"
+    r"什么运动|哪些运动|什么活动|哪些活动|哪种运动|哪种活动|"
+    r"什么习惯|哪些习惯)"
     r"[^，。；]{0,10}?(?:会|能|可以|可能|容易)\s*"
     r"(?=(?:胸痛|胸疼|胸口|心口|心前区|胸部|胸骨|咯血|咳血|抽搐|惊厥|"
     r"呼吸困难|喘不上气|晕厥|昏迷|呕血|吐血|黑便|血便|剧烈头痛))"
@@ -3191,6 +3237,11 @@ _NEGATED_SYMPTOM_TERMS = tuple(
         "流鼻涕", "鼻涕", "打喷嚏", "嗜睡", "耳鸣", "口苦", "口干",
         "肌肉酸痛", "酸痛", "腹胀", "反酸", "烧心", "嗳气", "便溏",
         "食欲不振", "精神差", "犯困",
+        # 头部外伤与孕产期出血的具体表现同样是可枚举否定的症状项
+        # （第一百四十二轮 [2][3]）
+        "摔倒", "跌倒", "摔跤", "摔到", "撞到", "磕到", "碰到",
+        "碰头", "撞伤", "磕伤", "血丝", "褐色分泌物", "粉色分泌物",
+        "咖啡色分泌物", "暗红色分泌物", "血性分泌物", "分泌物带血",
     }
 )
 IMMUNOSUPPRESSION_TERMS = (
@@ -3338,10 +3389,12 @@ _HEAD_TRAUMA_RE = re.compile(
     r"|(?:(?<![趾指骨枕馒拳舌木砖石车脚乳鼻龟眉肩膝腕踝奶榔斧锄镐老丫码念跟苦])"
     r"头(?:部)?|脑袋|额头|前额|头顶|后脑(?:勺)?|枕部)"
     r"[^，。；,.!?！？\n]{0,4}挨(?:了|过)"
-    r"(?:(?:一|记|个|顿|大|重|重重|狠狠|闷|板|酒|耳|嘴|巴|"
-    r"掌|地|的)\s*){0,4}"
-    r"(?:闷棍|板砖|酒瓶|耳光|嘴巴子|鞋底|凳子|椅子|拳|棍|棒|"
-    r"打|敲|击|揍|巴(?:掌|子)|脚|砖(?:头)?|下|记|肘)"
+    r"(?:(?:一|二|两|三|四|五|六|七|八|九|十|几|数|多|半|通|"
+    r"记|个|顿|大|重|重重|狠狠|闷|板|酒|耳|嘴|巴|掌|地|的)"
+    r"\s*){0,4}"
+    r"(?:闷棍|板砖|酒瓶|耳光|嘴巴子|鞋底|凳子|椅子|毒打|胖揍|"
+    r"痛打|暴打|群殴|围殴|拳|棍|棒|打|敲|击|揍|巴(?:掌|子)|脚|"
+    r"砖(?:头)?|下|记|肘)"
 )
 
 
@@ -4485,6 +4538,63 @@ def _long_stop_targets_clause(clause: str) -> bool:
     if _LONG_STOP_CURRENT_USE_RE.search(clause):
         return False
     return True
+
+
+def _stop_clause_drug_token(stop_clause: str) -> str:
+    """远期停药分句点名的药名（无法确定时返回空串）。"""
+    text_value = re.sub(
+        r"[，,](?=\s*(?:已经?|已|早就)?\s*"
+        r"(?:停用|停药|停了|停的|停掉|停掉了|停服|停止服用|不吃了?))",
+        "",
+        str(stop_clause or ""),
+    )
+    match = re.search(
+        r"([\u4e00-\u9fa5A-Za-z0-9]{2,10})\s*"
+        r"(?:[（(【「『][^）)】」』]{0,20}[）)】」』]\s*)?"
+        r"(?:已经?|已)?\s*"
+        r"(?:停用|停药|停了|停的|停掉|停掉了|停服|停止服用|不吃了?)",
+        text_value,
+    )
+    if match is None:
+        return ""
+    raw_token = match.group(1).strip()
+    if _stop_token_is_determiner(raw_token):
+        return ""
+    token = _normalize_stop_token(raw_token)
+    if _STOP_TIME_OBJECT_RE.match(token or raw_token):
+        return ""
+    if len(token) < 2 or token in _STOP_SELF_REFERENCES:
+        return ""
+    return token
+
+
+def _residual_active_clause(clause: str, stop_token: str) -> str:
+    """多药列表分句中剔除被远期停药的单项后保留的在用药物。"""
+    if not stop_token:
+        return ""
+    pieces = [
+        piece.strip()
+        for piece in re.split(r"[、,，和与及跟/＋]|\s+", clause)
+    ]
+    residual = []
+    stopped_seen = False
+    for piece in pieces:
+        if not piece:
+            continue
+        if stop_token in piece:
+            stopped_seen = True
+            continue
+        if (
+            any(term in piece for term in _OTHER_STOP_DRUG_TAILS)
+            or _GENERIC_DRUG_NAME_RE.search(piece)
+            or _MED_CATEGORY_RE.search(piece)
+            or _BRAND_DRUG_NAME_RE.search(piece)
+            or _names_known_group_drug(piece)
+        ):
+            residual.append(piece)
+    if not stopped_seen:
+        return ""
+    return "、".join(residual)
 
 
 def _ended_treatment_targets_clause(clause: str) -> bool:
@@ -5883,6 +5993,13 @@ def _active_medical_text(
                 and not _RESTART_TEXT_RE.search(clause)
                 and not _RESTART_TEXT_RE.search(restart_window)
             ):
+                residual_clause = _residual_active_clause(
+                    clause, _stop_clause_drug_token(stop_clause)
+                )
+                if residual_clause:
+                    # 多药列表只停其中一项时保留其余在用药物
+                    # （第一百四十二轮 [1]）
+                    kept.append(residual_clause)
                 # 「华法林吃了三年，去年胃出血，停了一年多了」：本句
                 # 是停药分句之前最近的一条药名分句时，药名不能继续
                 # 算作当前用药。只看最近一条药名分句，避免把孕期/
