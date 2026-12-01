@@ -3564,6 +3564,55 @@ class SessionStore:
                     return True
         return False
 
+    def _profile_rename_info(
+        self, name: str, after: str = ""
+    ) -> Tuple[str, str]:
+        """仅按改名记录解析目标与首跳改名时间（忽略重名短路）。"""
+        original = _normalize_profile_name(name)
+        if not original:
+            return "", ""
+        current = original
+        first_renamed_at = ""
+        visited = {original}
+        with self._lock:
+            for _ in range(10):
+                query = (
+                    "SELECT new_name, renamed_at FROM profile_renames"
+                    " WHERE old_name = ?"
+                )
+                params: List[Any] = [current]
+                if after:
+                    query += " AND renamed_at >= ?"
+                    params.append(after)
+                query += " ORDER BY renamed_at ASC, id ASC LIMIT 1"
+                row = self._conn.execute(
+                    query, tuple(params)
+                ).fetchone()
+                if row is None:
+                    break
+                target = _normalize_profile_name(row["new_name"])
+                if not target or target in visited:
+                    return "", ""
+                if not first_renamed_at:
+                    first_renamed_at = str(row["renamed_at"] or "")
+                visited.add(target)
+                current = target
+        if current == original:
+            return "", ""
+        return current, first_renamed_at
+
+    def _local_profile_created_at(self, name: str) -> str:
+        """本地档案的创建时间（用于区分改名后重建的同名成员）。"""
+        normalized = _normalize_profile_name(name)
+        if not normalized:
+            return ""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT created_at FROM patient_profiles WHERE name = ?",
+                (normalized,),
+            ).fetchone()
+        return str(row["created_at"] or "")[:40] if row else ""
+
     def resolve_profile_alias(self, name: str, after: str = "") -> str:
         """把已改名档案的旧名称解析到当前名称。
 
@@ -8929,8 +8978,24 @@ class SessionStore:
                         and backup_tails
                         and tail_where is not None
                         and _backup_content_shared_with_sibling()
-                        and not _candidate_edited(claim_row)
                         and not _tail_matches(claim_row)
+                        and (
+                            not _candidate_edited(claim_row)
+                            # 编辑过的同号行在内容孪生且尾字段打平时：
+                            # 软字段（标题）明确属于兄弟备份行且备注
+                            # 也不是本行备注的编辑形态时，不能凭同源自
+                            # 认领，按被删记录补回（第一百四十四轮 [4]）
+                            or (
+                                not _tail_signature_unique_for_row(
+                                    raw_id
+                                )
+                                and not _soft_matches(claim_row)
+                                and not _note_edit_related(
+                                    _local_note_key(claim_row) or "",
+                                    _expected_note_key(raw_id) or "",
+                                )
+                            )
+                        )
                     )
                 ):
                     claimable_row = True
@@ -10257,6 +10322,19 @@ class SessionStore:
                     # 同秒撞号的另一条记录，本行补插
                     # （第一百二十二轮 [6]）
                     pass
+                elif (
+                    backup_contents
+                    and backup_tails
+                    and tail_where is not None
+                    and _backup_content_shared_with_sibling()
+                    and not _tail_matches(raw_id)
+                    and not _tail_signature_unique_for_row(raw_id)
+                    and _candidate_content_matches_backup(raw_id)
+                    # 同秒同内容孪生（非 note 尾字段打平）：主键上的
+                    # 编辑行可能是兄弟记录的存活版本，无法判定时按
+                    # 被删记录补回，不能认领（第一百四十四轮 [4]）
+                ):
+                    pass
                 elif not _candidate_from_other_backup(raw_id):
                     # 合并备份：raw 主键上的本地行若由另一份备份
                     # 创建，不能当作本行旧版本认领（第一百一十三轮 [3]）
@@ -10305,6 +10383,19 @@ class SessionStore:
                         # 主键上的行备注属于兄弟备份行时它是兄弟的
                         # 存活版本（第一百三十二轮 [9]）
                         and not _note_owned_by_other(raw_id)
+                        # 同秒同内容孪生的非 note 尾字段打平且组内
+                        # 有缺行：编辑行可能属于兄弟记录，按被删记录
+                        # 补回（第一百四十四轮 [4]）
+                        and not (
+                            backup_contents
+                            and backup_tails
+                            and _backup_content_shared_with_sibling()
+                            and not _tail_matches(raw_id)
+                            and not _tail_signature_unique_for_row(
+                                raw_id
+                            )
+                            and _candidate_content_matches_backup(raw_id)
+                        )
                     ):
                         return _claim(raw_id)
                     if (
@@ -11721,16 +11812,40 @@ class SessionStore:
                     resolved = self.resolve_profile_alias(
                         name, after=exported_at
                     )
+                    normalized_name = _normalize_profile_name(name)
                     if (
                         exported_at
                         and resolved != name
                         and live_created.get(
-                            _normalize_profile_name(name), ""
+                            normalized_name, ""
                         ) >= exported_at
                     ):
                         # 快照内该旧名仍由一位新成员存活（改名后重建）：
                         # 改名记录已体现在快照里，不能把新成员并过去
                         resolved = name
+                    elif resolved == name and exported_at:
+                        # 旧名仍被本地使用可能只是改名后重建的新成员：
+                        # 快照里的同名档案早于导出时间、本地同名档案
+                        # 晚于改名时，快照记录仍属于改名前的旧成员
+                        # （第一百四十四轮 [9]）
+                        snapshot_created = live_created.get(
+                            normalized_name, ""
+                        )
+                        target, renamed_at = self._profile_rename_info(
+                            name, after=exported_at
+                        )
+                        local_created = self._local_profile_created_at(
+                            name
+                        )
+                        if (
+                            target
+                            and snapshot_created
+                            and snapshot_created < exported_at
+                            and local_created
+                            and renamed_at
+                            and local_created >= renamed_at
+                        ):
+                            resolved = target
                     cache[name] = resolved or name
                 except Exception:
                     cache[name] = name
@@ -15437,6 +15552,17 @@ class SessionStore:
                                 # 早期版本只记档案名：按完全匹配处理
                                 marker_legacy = True
                                 marker_profile = str(deleted_marker)
+                        if marker_profile:
+                            # 档案改名后墓碑仍存旧名：按本机改名链
+                            # 解析后再比较（第一百四十四轮 [17]）
+                            try:
+                                marker_profile = (
+                                    self.resolve_profile_alias(
+                                        marker_profile
+                                    )
+                                )
+                            except sqlite3.Error:
+                                pass
                         marker_plan = _AUTO_REMINDER_PLAN_RE.match(
                             str(raw.get("note") or "").strip()
                         )
@@ -15502,10 +15628,15 @@ class SessionStore:
                                 stale_day = str(
                                     appt_row["scheduled_at"] or ""
                                 )[:10]
-                                stale_rescheduled = bool(
-                                    str(appt_row["updated_at"] or "")
-                                    != str(appt_row["created_at"] or "")
-                                )
+                                try:
+                                    stale_rescheduled = bool(
+                                        self.get_app_state(
+                                            "appointment_rescheduled_"
+                                            f"{int(raw_appointment_id)}"
+                                        )
+                                    )
+                                except sqlite3.Error:
+                                    stale_rescheduled = False
                                 stale_title_ok = bool(
                                     stale_auto
                                     and str(
@@ -19026,6 +19157,21 @@ class SessionStore:
             )
             if cursor.rowcount == 0:
                 return None
+            if (
+                str(previous["scheduled_at"] or "")
+                != str(normalized["scheduled_at"] or "")
+            ):
+                # 只有真正改写计划日才是「改期」：取消/完成等任何
+                # PATCH 都会刷新 updated_at，不能拿它当改期证据
+                # （第一百四十四轮 [8][10][16]）
+                try:
+                    self.set_app_state(
+                        "appointment_rescheduled_"
+                        f"{int(appointment_id)}",
+                        "1",
+                    )
+                except sqlite3.Error:
+                    pass
             # 预约改档案时提醒跟随；档案未变时不刷新 updated_at，
             # 否则已完成提醒的时间戳会晚于删除墓碑，改期重建会把
             # 用户已删除的提醒复活。已完成提醒是历史：只迁移档案，

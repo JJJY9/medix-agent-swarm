@@ -21331,11 +21331,23 @@ async function send(question, composerSubmit = false) {
     ? pendingComposerProfile
     : null;
   if (composerSubmit) pendingComposerProfile = null;
-  if (composerSubmit && String(question || '').trim()) {
+  if (
+    composerSubmit
+    && String(question || '').trim()
+    && !busy
+    && !sendInFlight
+    && !launchSendQueued
+  ) {
     // 提交在确认框之前已清空输入与草稿：先落一份在途记录，
     // 确认期间页面被关闭或 PWA 被回收后仍能恢复主诉
-    // （第一百四十三轮 [13]）
+    // （第一百四十三轮 [13]）。并发/排队中的提交不能覆盖主槽里
+    // 已有的在途记录（第一百四十四轮 [15]）
     try {
+      const earlyOwner = (
+        pendingSessionReset
+        || (pendingLaunchNewSession && !launchNewSessionSettled)
+        || creatingSessionPromise
+      ) ? '' : (sessionId || '');
       const inflightProfileRaw = (
         submittedProfileSnapshot
         || activeProfileName || readStoredProfile() || ''
@@ -21345,8 +21357,12 @@ async function send(question, composerSubmit = false) {
         || inflightProfileRaw === DELETED_DRAFT_PROFILE
         || inflightProfileRaw === '__mixed_draft__'
       ) ? '' : inflightProfileRaw;
+      // 先归档主槽里属于其它会话/未展示的旧主诉，再写本轮快照：
+      // 停止后切换会话的未落库主诉只能靠备份槽保留
+      // （第一百四十四轮 [6][15]）
+      preserveOtherSessionInflight(earlyOwner, question);
       safeSessionSet(INFLIGHT_QUESTION_KEY, JSON.stringify({
-        sessionId: pendingSessionReset ? '' : (sessionId || ''),
+        sessionId: earlyOwner,
         profile: inflightProfileClean,
         question: String(question).trim(),
         at: Date.now(),

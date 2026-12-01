@@ -262,7 +262,11 @@ def test_cancelled_never_rescheduled_day_mismatch_imports(tmp_path):
             "妈妈", "复诊：高血压", scheduled_at="2026-12-11T09:00",
             status="upcoming",
         )
+        # 取消发生在创建之后的另一秒：updated_at 变化不代表改期
+        # （第一百四十四轮 [8][10][16]）
+        st._now = lambda: T2
         st.update_appointment_partial(int(appt["id"]), status="cancelled")
+        st._now = lambda: T
         record = _csv_record(
             "复诊：高血压", "复诊 2026-12-31 内科 王医生",
             int(appt["id"]),

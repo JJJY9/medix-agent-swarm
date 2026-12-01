@@ -26,6 +26,12 @@ DRUG_GROUPS: Dict[str, Tuple[Tuple[str, Tuple[str, ...]], ...]] = {
         ("美洛昔康", ("美洛昔康", "meloxicam")),
         ("塞来昔布", ("塞来昔布", "celecoxib")),
         ("吲哚美辛", ("吲哚美辛", "indomethacin")),
+        ("依托考昔", ("依托考昔", "etoricoxib", "安康信")),
+        ("艾瑞昔布", ("艾瑞昔布", "imrecoxib")),
+        ("尼美舒利", ("尼美舒利", "nimesulide")),
+        ("氟比洛芬", ("氟比洛芬", "flurbiprofen")),
+        ("吡罗昔康", ("吡罗昔康", "piroxicam")),
+        ("酮洛芬", ("酮洛芬", "ketoprofen")),
     ),
     "inr_raisers": (
         ("阿奇霉素", ("阿奇霉素", "azithromycin")),
@@ -465,7 +471,11 @@ ALLERGY_RULES: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...]], ...] = (
         (
             "非甾体抗炎药", "非甾体类抗炎药", "非甾体消炎药",
             "阿司匹林", "布洛芬", "双氯芬酸", "萘普生",
+            "依托考昔", "艾瑞昔布", "尼美舒利", "氟比洛芬",
+            "吡罗昔康", "酮洛芬",
             "nsaid", "nsaids",
+            "etoricoxib", "imrecoxib", "nimesulide", "flurbiprofen",
+            "piroxicam", "ketoprofen",
             "aspirin", "ibuprofen", "diclofenac",
         ),
         ("nsaids",),
@@ -564,6 +574,30 @@ _NEGATED_USE_PREFIX = re.compile(
     r"进行|感染|得)(?:过|了)?)"
     r"[^，。；,.!?！？\n]{0,4}$"
 )
+#: 否定词后若是与被问药物无关的症状名（没有胃病/没有发烧），
+#: 不是对用药的否认（第一百四十四轮 [2]）
+_NEGATED_USE_TAIL_SYMPTOM_RE = re.compile(
+    r"(?:病|烧|痛|咳|痰|喘|炎|感冒|症状|不适|过敏|呕吐|腹泻|"
+    r"头晕|皮疹|瘙痒)"
+)
+
+
+def _negated_use_prefix_matches(prefix: str) -> bool:
+    """否定前缀是否确在否认用药（而不是否认无关症状）。"""
+    match = _NEGATED_USE_PREFIX.search(str(prefix or ""))
+    if match is None:
+        return False
+    tail = match.group(0)
+    body = re.sub(
+        r"^(?:没有|没吃|没喝|没在吃|没再吃|未用|未服|否认|并非|无需|"
+        r"不需要|不必|不用|不要|不再吃|不在吃|不服用|不吃|未|无|"
+        r"没吃了?)",
+        "",
+        tail,
+    )
+    return _NEGATED_USE_TAIL_SYMPTOM_RE.search(body) is None
+
+
 #: 双重否定表示仍在用药：「不得不吃华法林/不能不吃华法林」
 _USE_DOUBLE_NEGATION = re.compile(
     r"(?:不得不|不能不|没法不|无法不|忍不住|不是不|并非不|"
@@ -2123,7 +2157,7 @@ def _alias_matches(text: str, alias: str) -> bool:
                     )
                 )
                 or _ADHERENCE_USE_PREFIX.search(prefix)
-                and _NEGATED_USE_PREFIX.search(prefix)
+                and _negated_use_prefix_matches(prefix)
                 or _RECENT_STOP_PREFIX.search(prefix)
                 or _RECENT_STOP_PREFIX_EN.search(prefix)
                 or _RECENT_STOP_SUFFIX.search(suffix)
@@ -2169,7 +2203,7 @@ def _alias_matches(text: str, alias: str) -> bool:
                     and not _bracket_stop_is_recent(suffix)
                 )
                 or _STOPPED_USE_PREFIX_EN.search(prefix)
-                or _NEGATED_USE_PREFIX.search(prefix)
+                or _negated_use_prefix_matches(prefix)
                 or _PAST_USE_PREFIX.search(prefix)
                 or _PAST_USE_PREFIX_EN.search(prefix)
                 or _NEGATED_USE_PREFIX_EN.search(prefix)
@@ -2239,7 +2273,7 @@ def _alias_matches(text: str, alias: str) -> bool:
             or _RECENT_NO_EAT_CONTEXT.search(long_suffix)
             or (
                 _ADHERENCE_USE_PREFIX.search(prefix)
-                and _NEGATED_USE_PREFIX.search(prefix)
+                and _negated_use_prefix_matches(prefix)
             )
         ):
             return True
@@ -2270,7 +2304,7 @@ def _alias_matches(text: str, alias: str) -> bool:
                 and not _bracket_stop_is_recent(suffix)
             )
             or _PAST_USE_SUFFIX.search(suffix)
-            or _NEGATED_USE_PREFIX.search(prefix)
+            or _negated_use_prefix_matches(prefix)
             or (
                 _PAST_USE_PREFIX.search(prefix)
                 and not (
@@ -2550,11 +2584,16 @@ _FAMILY_MEDICATION_MARKERS = (
     "外孙女", "对象", "男朋友", "女朋友", "闺女", "嫂子", "弟妹",
     "姐夫", "妹夫", "亲家", "侄子", "侄女", "外甥", "外甥女",
     "老爷子", "老太太",
+    # 长幼/姻亲/表堂/继亲称谓（第一百四十四轮 [11]）
+    "大哥", "大姐", "小弟", "小妹", "大嫂", "大伯", "伯父",
+    "姑父", "姨夫", "表哥", "表姐", "堂哥", "堂弟", "大姨",
+    "小姨", "婶婶", "继父", "继母",
     # 英文家属表述
     "my father", "my mother", "my dad", "my mom", "my mum",
     "my husband", "my wife", "my son", "my daughter", "my brother",
     "my sister", "my grandfather", "my grandmother", "my grandma",
     "my grandpa", "my parents", "my family",
+    "my uncle", "my aunt", "my cousin", "my nephew", "my niece",
 )
 #: 患儿档案下这些称谓指患者本人（与 triage 的家属口径一致）
 _CHILD_SELF_MARKERS = (
