@@ -20852,14 +20852,15 @@ async function handleLaunchAction() {
   const clearActionParam = clearLaunchActionParam;
 
   if (action === 'new') {
+    const launchSessionId = sessionId;
     const created = await startNewSession();
     resolveLaunchNewSession(Boolean(created));
     clearActionParam();
-    if (created === false) {
+    if (created === false && sessionId === launchSessionId) {
       // 新建失败：下一次提交不能落进恢复出来的上一会话——标记
-      // 下次提交换新会话（第一百四十二轮 [7]）；一次性快捷方式
-      // 参数同时移除，避免刷新反复重试并劫持当前会诊
-      // （第一百四十二轮 [13]）
+      // 下次提交换新会话（第一百四十二轮 [7]）。仅当会话未被用户
+      // 打开历史/手动新建接管时才标记：被接管时 startNewSession
+      // 也会返回 false，但那不是失败（第一百四十三轮 [10]）
       setPendingSessionReset(true);
     }
     return;
@@ -21330,6 +21331,30 @@ async function send(question, composerSubmit = false) {
     ? pendingComposerProfile
     : null;
   if (composerSubmit) pendingComposerProfile = null;
+  if (composerSubmit && String(question || '').trim()) {
+    // 提交在确认框之前已清空输入与草稿：先落一份在途记录，
+    // 确认期间页面被关闭或 PWA 被回收后仍能恢复主诉
+    // （第一百四十三轮 [13]）
+    try {
+      const inflightProfileRaw = (
+        submittedProfileSnapshot
+        || activeProfileName || readStoredProfile() || ''
+      );
+      const inflightProfileClean = (
+        inflightProfileRaw === UNASSIGNED_DRAFT_PROFILE
+        || inflightProfileRaw === DELETED_DRAFT_PROFILE
+        || inflightProfileRaw === '__mixed_draft__'
+      ) ? '' : inflightProfileRaw;
+      safeSessionSet(INFLIGHT_QUESTION_KEY, JSON.stringify({
+        sessionId: pendingSessionReset ? '' : (sessionId || ''),
+        profile: inflightProfileClean,
+        question: String(question).trim(),
+        at: Date.now(),
+      }));
+    } catch {
+      // 隐私模式忽略
+    }
+  }
   if (pendingLaunchNewSession && !launchNewSessionSettled) {
     if (launchSendQueued) {
       // 早先的提交已排队等待新建会话：第二次提交不能覆盖它的

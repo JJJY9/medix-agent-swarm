@@ -9671,14 +9671,8 @@ class SessionStore:
                                     # （第一百零六轮 [8]）
                                     and not (
                                         local_group_size
-                                        + _group_inserted_total()
                                         >= backup_group_size
-                                        and (
-                                            _tied_sibling_survives(sole)
-                                            or _tied_sibling_exact_restored(
-                                                sole
-                                            )
-                                        )
+                                        and _tied_sibling_survives(sole)
                                     )
                                 )
                             )
@@ -9713,13 +9707,8 @@ class SessionStore:
                             )
                             and not _raw_signature_present(sole)
                             and not (
-                                local_group_size
-                                + _group_inserted_total()
-                                >= backup_group_size
-                                and (
-                                    _tied_sibling_survives(sole)
-                                    or _tied_sibling_exact_restored(sole)
-                                )
+                                local_group_size >= backup_group_size
+                                and _tied_sibling_survives(sole)
                             )
                             # 本行自身主键、同源且仅备注被编辑：存活行
                             # 就是本行版本，不能因尾字段与兄弟打平而补插
@@ -10183,8 +10172,7 @@ class SessionStore:
             and (pre_existing_ids is None or raw_id in pre_existing_ids)
             and (
                 backup_group_size <= 1
-                or local_group_size + _group_inserted_total() \
-                >= backup_group_size
+                or local_group_size >= backup_group_size
                 # 同源库中本地 id==备份主键且创建时间一致：即使组内
                 # 确有缺行（另一条同秒记录被删），这一行也确定是本行
                 # 的存活版本，编辑后应认领自身而不是补插旧副本
@@ -15454,16 +15442,17 @@ class SessionStore:
                         )
                         marker_clue = bool(
                             (
-                                marker_title
+                                marker_day
+                                and marker_plan is not None
+                                and marker_plan.group(1) == marker_day
+                            )
+                            or (
+                                not marker_day
+                                and marker_title
                                 and _bare_auto_reminder_title(marker_title)
                                 == _bare_auto_reminder_title(
                                     raw.get("title")
                                 )
-                            )
-                            or (
-                                marker_day
-                                and marker_plan is not None
-                                and marker_plan.group(1) == marker_day
                             )
                         )
                         if (
@@ -15483,7 +15472,8 @@ class SessionStore:
                             continue
                         appt_row = self._conn.execute(
                             "SELECT id, profile, status, scheduled_at,"
-                            " title FROM appointments WHERE id = ?",
+                            " title, created_at, updated_at"
+                            " FROM appointments WHERE id = ?",
                             (raw_appointment_id,),
                         ).fetchone()
                         if (
@@ -15512,6 +15502,10 @@ class SessionStore:
                                 stale_day = str(
                                     appt_row["scheduled_at"] or ""
                                 )[:10]
+                                stale_rescheduled = bool(
+                                    str(appt_row["updated_at"] or "")
+                                    != str(appt_row["created_at"] or "")
+                                )
                                 stale_title_ok = bool(
                                     stale_auto
                                     and str(
@@ -15522,6 +15516,15 @@ class SessionStore:
                                     )
                                     == _bare_auto_reminder_title(
                                         raw.get("title")
+                                    )
+                                    # 计划日与本地预约日矛盾且预约从未
+                                    # 改期：标题相同也可能只是跨安装撞号
+                                    # （第一百四十三轮 [12]）
+                                    and (
+                                        stale_plan is None
+                                        or not stale_day
+                                        or stale_plan.group(1) == stale_day
+                                        or stale_rescheduled
                                     )
                                 )
                                 stale_day_ok = bool(
@@ -20746,22 +20749,30 @@ class SessionStore:
                 return False
             if appt_row is not None:
                 try:
-                    self.set_app_state(
-                        "appointment_deleted_"
-                        f"{int(appointment_id)}",
-                        json.dumps(
-                            {
-                                "profile": _normalize_profile_name(
-                                    str(appt_row["profile"] or "")
-                                ),
-                                "title": str(
-                                    appt_row["title"] or ""
-                                ),
-                                "scheduled_at": str(
-                                    appt_row["scheduled_at"] or ""
-                                )[:10],
-                            },
-                            ensure_ascii=False,
+                    # 不走 set_app_state：它按 200 字符截断，长档案名 +
+                    # 长标题的 JSON 会被截成非法 JSON 而失去保护
+                    # （第一百四十三轮 [9]）
+                    self._conn.execute(
+                        "INSERT INTO app_state(key, value) VALUES (?, ?)"
+                        " ON CONFLICT(key) DO UPDATE SET value ="
+                        " excluded.value",
+                        (
+                            "appointment_deleted_"
+                            f"{int(appointment_id)}",
+                            json.dumps(
+                                {
+                                    "profile": _normalize_profile_name(
+                                        str(appt_row["profile"] or "")
+                                    ),
+                                    "title": str(
+                                        appt_row["title"] or ""
+                                    ),
+                                    "scheduled_at": str(
+                                        appt_row["scheduled_at"] or ""
+                                    )[:10],
+                                },
+                                ensure_ascii=False,
+                            ),
                         ),
                     )
                 except sqlite3.Error:

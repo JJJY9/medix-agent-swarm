@@ -320,7 +320,7 @@ def test_web_launch_branch_keeps_profile():
         ROOT / "web" / "app.js"
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     start = source.index("async function send(")
-    block = source[start:start + 3200]
+    block = source[start:start + 4200]
     assert "preserveDraftProfile(launchDraftProfile" in block
     assert "detachedComposerText = els.input.value" in block
 

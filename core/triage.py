@@ -771,14 +771,6 @@ def _has_pregnancy_bleeding(text: str) -> bool:
             # 「否认腹痛及阴道出血/无腹痛、阴道出血」：枚举否定覆盖
             # 到出血部位（第一百一十六轮 [6]）
             or _enum_negated(internal_body)
-            # 「没有分泌物带血」：否定词与出血词之间允许隔一个名词
-            # （第一百四十二轮 [3]）
-            or re.search(
-                r"(?:没有|没|无|未|否认)"
-                r"[^，。；;,.!?！？\n]{1,6}$",
-                internal_body,
-            )
-            is not None
         ):
             # 出血词后紧贴的「了」说明曾经出血、现已停止（妊娠
             # 语境仍需排查宫外孕/先兆流产，第一百轮 [1] 口径、
@@ -1141,11 +1133,12 @@ def _colloquial_bleeding_positive(text: str) -> bool:
             continue
         if not (
             _is_negated(prefix, _clause_suffix(text, match.end()))
-            # 「没有分泌物带血」：否定词后可隔一个名词宾语
-            # （第一百四十二轮 [3]）
+            # 「没有分泌物带血」：否定词后只允许分泌物类名词宾语，
+            # 「无痛性/未止住」等阳性修饰不算否认
+            # （第一百四十二轮 [3]、第一百四十三轮 [1][2]）
             or re.search(
-                r"(?:没有|没|无|未|否认)"
-                r"[^，。；;,.!?！？\n]{0,6}$",
+                r"(?:没有|没|无|未|否认)(?:任何|明显)?"
+                r"(?:分泌物|血丝|阴道分泌物|血性分泌物)$",
                 prefix,
             )
         ):
@@ -1519,7 +1512,7 @@ def _enum_negated(prefix: str) -> bool:
         body,
     )
     first_item = re.split(r"、|和|及|与|以及|或|或者", body, maxsplit=1)[0]
-    if not any(term in first_item for term in _NEGATED_SYMPTOM_TERMS):
+    if not any(term in first_item for term in _ENUM_NEGATED_FIRST_TERMS):
         return False
     # 显式肯定项（有/偶有/时有/少量/有痰…）或急性修饰（突然/突发）
     # 会终止否定范围：「无发热、有咯血」「无发热、突然胸痛」不是
@@ -3237,12 +3230,17 @@ _NEGATED_SYMPTOM_TERMS = tuple(
         "流鼻涕", "鼻涕", "打喷嚏", "嗜睡", "耳鸣", "口苦", "口干",
         "肌肉酸痛", "酸痛", "腹胀", "反酸", "烧心", "嗳气", "便溏",
         "食欲不振", "精神差", "犯困",
-        # 头部外伤与孕产期出血的具体表现同样是可枚举否定的症状项
-        # （第一百四十二轮 [2][3]）
-        "摔倒", "跌倒", "摔跤", "摔到", "撞到", "磕到", "碰到",
-        "碰头", "撞伤", "磕伤", "血丝", "褐色分泌物", "粉色分泌物",
-        "咖啡色分泌物", "暗红色分泌物", "血性分泌物", "分泌物带血",
+        # 孕产期出血的具体表现是可枚举否定的症状项
+        # （第一百四十二轮 [3]）
+        "血丝", "褐色分泌物", "粉色分泌物", "咖啡色分泌物",
+        "暗红色分泌物", "血性分泌物", "分泌物带血",
     }
+)
+#: 枚举否定的首个症状项：外伤动词常出现在与症状无关的口语里
+#: （碰到个老同学），不能并入症状语境投票（第一百四十三轮 [7]）
+_ENUM_NEGATED_FIRST_TERMS = _NEGATED_SYMPTOM_TERMS + (
+    "摔倒", "跌倒", "摔跤", "摔到", "撞到", "磕到", "碰到",
+    "碰头", "撞伤", "磕伤",
 )
 IMMUNOSUPPRESSION_TERMS = (
     "化疗", "放疗", "免疫抑制", "器官移植", "骨髓移植", "造血干细胞移植",
@@ -3389,7 +3387,7 @@ _HEAD_TRAUMA_RE = re.compile(
     r"|(?:(?<![趾指骨枕馒拳舌木砖石车脚乳鼻龟眉肩膝腕踝奶榔斧锄镐老丫码念跟苦])"
     r"头(?:部)?|脑袋|额头|前额|头顶|后脑(?:勺)?|枕部)"
     r"[^，。；,.!?！？\n]{0,4}挨(?:了|过)"
-    r"(?:(?:一|二|两|三|四|五|六|七|八|九|十|几|数|多|半|通|"
+    r"(?:(?:一|二|两|三|四|五|六|七|八|九|十|几|数|多|半|好|通|"
     r"记|个|顿|大|重|重重|狠狠|闷|板|酒|耳|嘴|巴|掌|地|的)"
     r"\s*){0,4}"
     r"(?:闷棍|板砖|酒瓶|耳光|嘴巴子|鞋底|凳子|椅子|毒打|胖揍|"
@@ -4045,6 +4043,15 @@ _ENGLISH_STOP_PASSIVE_RE = re.compile(
     r"(?:stopped(?!\s+working)|discontinued|ceased|quit)\b",
     re.IGNORECASE,
 )
+#: 英文当前否认服药：「I am not taking warfarin」「no longer on aspirin」；
+#: 与 medication_safety._NEGATED_USE_PREFIX_EN 同口径（第一百四十三轮 [8]）
+_EN_ACTIVE_NEGATION_RE = re.compile(
+    r"(?:do(?:es)? not|don't|doesn't|didn't|am not|is not|are not|not)"
+    r"\s+(?:currently\s+)?(?:taking|take|using|use)\s*$"
+    r"|no longer\s+(?:taking|on)\s*$"
+    r"|not\s+on\s*$",
+    re.I,
+)
 _ENGLISH_NO_LONGER_RE = re.compile(
     r"\b(?:no\s+longer\s+(?:taking|on)|not\s+(?:on|taking))\b",
     re.IGNORECASE,
@@ -4555,9 +4562,34 @@ def _stop_clause_drug_token(stop_clause: str) -> str:
         r"(?:停用|停药|停了|停的|停掉|停掉了|停服|停止服用|不吃了?)",
         text_value,
     )
-    if match is None:
-        return ""
-    raw_token = match.group(1).strip()
+    if match is not None:
+        raw_token = match.group(1).strip()
+    else:
+        # 动词在前：「停了阿司匹林两年」「停用阿司匹林两年了」
+        # （第一百四十三轮 [3][5]）
+        after = re.search(
+            r"(?:已经?|已|早就|刚|刚刚)?\s*"
+            r"(?:停用|停药|停了|停的|停掉|停掉了|停服|停止服用|不吃了?)"
+            r"\s*(?:了)?\s*"
+            r"([\u4e00-\u9fa5A-Za-z]{2,8}?)"
+            r"(?=\s*(?:[0-9一二两三四五六七八九十半几]+(?:个)?(?:多)?"
+            r"(?:年|月|天|周|日|星期)|半年(?:多)?|大半年|多月|多年|"
+            r"很久|好久|了|$))",
+            text_value,
+        )
+        if after is not None:
+            raw_token = after.group(1).strip()
+        else:
+            # 英文停药：「stopped aspirin 2 years ago」
+            english = re.search(
+                r"(?:stopped|discontinued|quit)\s+"
+                r"(?:taking\s+|using\s+)?([A-Za-z][A-Za-z\-]{2,30})",
+                text_value,
+                re.I,
+            )
+            if english is None:
+                return ""
+            raw_token = english.group(1).strip()
     if _stop_token_is_determiner(raw_token):
         return ""
     token = _normalize_stop_token(raw_token)
@@ -4581,7 +4613,7 @@ def _residual_active_clause(clause: str, stop_token: str) -> str:
     for piece in pieces:
         if not piece:
             continue
-        if stop_token in piece:
+        if stop_token.lower() in piece.lower():
             stopped_seen = True
             continue
         if (
@@ -5227,6 +5259,7 @@ def _active_term_mention(text: str, term: str) -> bool:
                     )
                 )
                 or _MED_USE_NEGATION_RE.search(prefix) is not None
+                or _EN_ACTIVE_NEGATION_RE.search(prefix) is not None
                 or _MED_USE_STOP_SUFFIX_RE.search(suffix) is not None
                 or _MED_USE_PAST_SUFFIX_RE.search(suffix) is not None
             )
