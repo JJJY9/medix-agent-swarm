@@ -1570,6 +1570,9 @@ _RECENT_STOP_CONTEXT_EN = re.compile(
     r"(?:(?:[1-9]|1[0-4]|a|an|one|two|three|four|five|six|seven|"
     r"eight|nine|ten|eleven|twelve|thirteen|fourteen|"
     r"few|several|many|a\s+few)\s+days?\s+ago"
+    r"|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|"
+    r"1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|"
+    r"a\s+few\s+weeks?)\s+ago"
     r"|(?:1|2|a|an|one|two)\s*weeks?\s+ago)"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"(?:yesterday|today|last night|last week|this week|"
@@ -2133,6 +2136,9 @@ def _alias_matches(text: str, alias: str) -> bool:
                 # 英文跨分句近期停药：I used to take warfarin,
                 # stopped yesterday 与中文「之前吃…昨天停药」同义
                 or _RECENT_STOP_CONTEXT_EN.search(far_suffix)
+                # 「1.5 weeks ago」的小数点会截断子句边界：把名称前的
+                # stopped 与远后缀拼接后再判一次（第一百三十八轮 [6]）
+                or _RECENT_STOP_CONTEXT_EN.search(prefix + far_suffix)
                 or _RECENT_STOP_OFF_EN.search(far_suffix)
                 or _RECENT_SINCE_EN.search(prefix + far_suffix)
             ):
@@ -2635,7 +2641,8 @@ def _patient_self_mentioned(clause: str) -> bool:
         r"(?:吃|喝|服用|服)(?:了|完|饱)?(?:药|药片|药水|药物)"
         r"(?=时|的时候|期间|前后|以后|之后|后|中)"
         r"|(?:带|看|哄|抱|养|照顾|陪|接|送|接送)(?:着|了)?"
-        r"(?:孩子|宝宝|娃|小孩)"
+        r"(?:孩子|宝宝|娃|小孩|我妈|我爸爸?|妈妈|爸爸|爸妈|父母|"
+        r"老人|老伴|爷爷|奶奶)"
         # 「哄孩子吃了布洛芬/把布洛芬吃了」是给孩子服药：
         # 照护动词仍属家属语境（第一百三十四轮 [10]）
         r"(?!吃|喝|服用|服(?![气])|用|"
@@ -2697,6 +2704,16 @@ def _patient_self_mentioned(clause: str) -> bool:
         marker in clause.lower()
         for marker in _FAMILY_MEDICATION_MARKERS
     ):
+        if re.search(
+            r"(?:给|为|喂|让|哄|帮|替)(?:他|她)"
+            r"(?:吃|喝|服用|服(?!气)|用|喂)"
+            r"|(?:^|[，。；;?？\s]|后|然后|接着)(?:他|她)"
+            r"(?:自己)?\s*(?:吃|喝|服用|服(?!气)|用)(?:了)?",
+            clause,
+        ):
+            # 「我喂孩子吃完饭给他吃了布洛芬」：归一化擦掉了家属
+            # 称谓，但余句仍是给他人服药（第一百三十八轮 [11]）
+            return False
         # 归一化后已无任何家属称谓（生完孩子→产后/给孩子喂奶→
         # 产后）：孩子词只是患者本人的产后/哺乳语境，直接按患者
         # 本人处理（第一百三十二轮 [6]）

@@ -23466,7 +23466,25 @@ function saveDraft() {
       if (els.input.value.trim()) {
         safeSessionSet(DRAFT_KEY, els.input.value);
         safeSessionSet(DRAFT_OWNER_KEY, ownerSnapshot);
-        safeSessionSet(DRAFT_PROFILE_KEY, draftProfileSnapshot());
+        const draftProfileValue = draftProfileSnapshot();
+        const adoptedNotRendered = Boolean(
+          ownerSnapshot
+          && ownerSnapshot === sessionId
+          && !initialSessionFromUrl
+          && safeSessionGet(ADOPTED_SESSION_KEY) === ownerSnapshot
+          && renderedSessionId !== ownerSnapshot
+        );
+        if (!draftProfileValue && adoptedNotRendered) {
+          // 采纳的其它标签页会话尚未渲染完成：此期间输入的草稿属于
+          // 本页用户，不能默认归入该会话绑定档案；标记未归属，
+          // 发送前必须经用户确认（第一百三十八轮 [12]）
+          safeSessionSet(
+            DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE
+          );
+          draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+        } else {
+          safeSessionSet(DRAFT_PROFILE_KEY, draftProfileValue);
+        }
       } else {
         safeSessionRemove(DRAFT_KEY);
         safeSessionRemove(DRAFT_OWNER_KEY);
