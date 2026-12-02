@@ -6901,6 +6901,10 @@ class SessionStore:
                 return False
             for row in rows:
                 local_id = int(row["id"])
+                if local_id in reserved:
+                    # 归属不可判别的行不能为兄弟行充当存活证据
+                    # （第一百四十八轮 [12]）
+                    continue
                 if (
                     local_id in moved or local_id in matched
                 ) and claim_owner.get(local_id) != other_id:
@@ -7786,6 +7790,30 @@ class SessionStore:
                 return False
             origin_map = (provenance.get("origins") or {}).get(table) or {}
             return bool(origin_map.get(str(candidate)))
+
+        def _foreign_local_new_blocked(candidate: int) -> bool:
+            """外来源备份导入时，本地新建（无导入来源）的行不能认领。
+
+            本地新建、从未进过任何备份库的行不可能是这份外来源备份
+            记录被编辑后的存活版本；凭同秒/内容相近认领会吞掉备份行
+            （第一百四十八轮 [5][7]）。本机自己导出的备份不受影响。
+            """
+            if _import_from_own_source():
+                return False
+            if not getattr(self, "_import_provenance", None):
+                return False
+            if _candidate_has_import_origin(candidate):
+                return False
+            # 备注与备份行完全一致且内容命中：只是标题/状态被本地
+            # 编辑，按漂移存活行认领（round36 契约）
+            local_note = _local_note_key(candidate)
+            if (
+                local_note is not None
+                and local_note == _expected_note_key(raw_id)
+                and _candidate_content_matches_backup(candidate)
+            ):
+                return False
+            return True
 
         def _import_from_own_source() -> bool:
             """本次导入是否是本机自己导出的快照。"""
@@ -9662,6 +9690,7 @@ class SessionStore:
                     skip_sole = False
                     if (
                         not _foreign_claim_blocked(sole)
+                        and not _foreign_local_new_blocked(sole)
                         and _owns_edited_candidate(sole)
                         and not _content_owned_by_other(sole)
                         and not _candidate_from_other_backup(sole)
@@ -9977,6 +10006,10 @@ class SessionStore:
                             if alt is not None:
                                 return _claim(alt, mark_moved=True)
                             return _ambiguous()
+                        if _foreign_local_new_blocked(sole):
+                            # 外来源备份：本地新建行不能兜底认领，
+                            # 本行按被删记录补插（第一百四十八轮 [5]）
+                            return _ambiguous()
                         return _claim(sole, mark_moved=True)
         if soft_where is not None and created_at_value and pre_existing_ids:
             # 改挂到其他成员并编辑内容列、且主键漂移时，身份组里
@@ -10242,6 +10275,13 @@ class SessionStore:
                 # 合并备份：另一来源创建的行不能认领给本备份行
                 # （第一百一十五轮 [4]）
                 deferred_candidate = None
+            if (
+                deferred_candidate is not None
+                and _foreign_local_new_blocked(deferred_candidate)
+            ):
+                # 外来源备份：本地新建行不能当本备份行的编辑版本，
+                # 备份记录按被删记录补插（第一百四十八轮 [5][7]）
+                return _ambiguous()
             if deferred_candidate is not None and (
                 (
                     raw_id > 0
@@ -20394,6 +20434,7 @@ class SessionStore:
                         # 脱钩待办随墓碑一并清理，避免无引用幽灵
                         # （第八十八轮）
                         restored_reminder_id = 0
+                        tomb_plan_stale = False
                         if visit_owner:
                             linked_row = self._conn.execute(
                                 "SELECT followup_reminder_id"
@@ -20472,6 +20513,12 @@ class SessionStore:
                                             " WHERE followup_reminder_id = ?",
                                             (tomb_reminder,),
                                         )
+                        if tomb_plan_stale:
+                            # 旧计划墓碑不适用于当前计划：保留就诊的
+                            # 脱钩提醒并作为恢复后预约的提醒，避免
+                            # 链接写回后被当作无引用提醒清理
+                            # （第一百四十八轮 [8]）
+                            restored_reminder_id = tomb_reminder
                     else:
                         restored_reminder_id = 0
                         # 导入的「仅提醒链接」脱钩待办：接管它，否则

@@ -434,6 +434,8 @@ PREGNANCY_TERMS = (
     # 是同一场景的常见写法人称（第一百零四轮 [6]）
     "试管移植", "胚胎移植", "囊胚移植", "冻胚移植", "鲜胚移植",
     "胚胎植入", "囊胚植入", "人工授精", "试管婴儿移植",
+    # 口语「怀上了/刚怀上/怀着孕」（第一百四十八轮 [3]）
+    "怀上", "怀着孕",
 )
 #: 「剖宫产术后N天/剖宫产术后（无天数）/刚做完剖宫产」都是近期产科
 #: 状态；「剖宫产5年了/剖宫产术后5年」是既往史，不算当前妊娠
@@ -637,7 +639,14 @@ _PREGNANCY_EVIDENCE_RE = re.compile(
     r"(?:自然|不全|完全)流产(?!史)|流产了|"
     r"(?:药流|人流|引产)(?:后|完|了)|刚流产|"
     r"(?<!史)流产(?!史)|"
-    r"怀(?:上)?(?:二胎|二宝|第[二三四]胎))",
+    r"怀(?:上|上了|着)?(?:二胎|二宝|第[二三四]胎)"
+    # 「我怀上了」本身即妊娠证据（第一百四十八轮 [3]）
+    r"|怀上了|怀着孕"
+    # 「之前没发现/没测出怀孕」是刚发现妊娠，不是否认
+    # （第一百四十八轮 [2]）
+    r"|(?:之前|以前|去年|前年|早先)[^，。；]{0,4}?"
+    r"(?:没发现|没测出|没查出|不知道|不晓得)[^，。；]{0,2}?"
+    r"(?:怀孕|妊娠|怀上))",
     re.IGNORECASE,
 )
 #: 「孕12周」「孕 28 周」「孕4个月」等写法（排除避孕/备孕等）；
@@ -1209,7 +1218,11 @@ _PAST_OBSTETRIC_YEARS = re.compile(
     # 「曾经怀孕/去年怀孕过/既往怀孕史：2次」是既往史，不是当前
     # 妊娠（第一百四十七轮 [5]）
     r"|(?:曾经|以前|之前|去年|前年|既往|早些年|多年前)"
-    r"[^，。；]{0,4}?(?:怀孕|妊娠|孕史|孕产史)"
+    # 认知/否定成分（之前不知道怀孕了/没发现怀孕）是刚发现妊娠，
+    # 不是既往史（第一百四十八轮 [2]）
+    r"(?:(?!不知道|不晓得|没发现|没测出|没查出|不确定|以为|"
+    r"以为没)[^，。；]){0,4}?"
+    r"(?:怀孕|妊娠|孕史|孕产史)"
     r"(?:史(?:[:：]\s*[0-9一二两三四五六七八九十]+(?:次|胎)?)?)?"
     r"(?:过|了)?"
 )
@@ -1922,8 +1935,15 @@ def _is_red_flag_text(text: str) -> bool:
         return True
     if _has_head_trauma(text):
         return True
-    # 孕产期出血同样是确定性急症信号（阴道出血/见红）
-    return _has_pregnancy_bleeding(text)
+    if _has_pregnancy_bleeding(text):
+        # 孕产期出血同样是确定性急症信号（阴道出血/见红）
+        return True
+    # 插入修饰的胸痛/呼吸困难变体同样是红旗：定义问句的保留
+    # 条件必须与 detect_red_flags 同口径（第一百四十八轮 [1]）
+    return bool(
+        _CHEST_PAIN_VARIANT_RE.search(text)
+        or _DYSPNEA_VARIANT_RE.search(text)
+    )
 
 
 def _definition_multi_symptom(prefix: str) -> bool:
@@ -2443,13 +2463,11 @@ def _clean_complaint_clause(
     feature = _FEATURE_QUESTION_RE.search(clause)
     if feature:
         prefix = clause[: feature.start()].strip(" ，,、")
-        if (
-            _is_red_flag_text(prefix)
-            or _has_fever(prefix)
-            or re.search(r"\d", prefix) is not None
-        ):
-            # 发热读数同样要保留：3 个月以下婴儿/免疫抑制的发热
-            # 规则依赖它（第一百四十五轮 [5]）
+        if _is_red_flag_text(prefix) or _has_fever(prefix):
+            # 发热读数由 _has_fever（温度正则）覆盖；任意数字
+            # （1型糖尿病/高血压2级）是科普术语的一部分，不能
+            # 保留成患者主诉（第一百四十五轮 [5]、第一百四十八轮
+            # [10]）
             return prefix
         return ""
     cause = _CAUSE_TAIL_RE.search(clause)
@@ -3495,9 +3513,14 @@ _HEAD_TRAUMA_RE = re.compile(
     r"缝(?:了)?\s*[0-9一二两三四五六七八九十]{0,3}\s*针|缝针|缝了?几针|"
     r"(?:受到?|遭到?)[^，。；,.!?！？\n]{0,4}撞击|"
     r"被[^，。；,.!?！？\n]{0,6}(?:撞|磕|碰|砸|打|夹)"
+    # 敲/拍/击 需撞击后缀，避免「被敲门声吵醒」等名词化误报
+    # （第一百四十八轮 [6]）
+    r"|被[^，。；,.!?！？\n]{0,6}(?:敲|拍|击)(?:了|着|到|伤|破)"
     # 长施事的被动语序：后脑勺被楼上掉下来的花盆砸到
-    # （第一百四十七轮 [4]）
-    r"|被[^，。；,.!?！？\n]{0,24}?(?:撞|磕|碰|砸))"
+    # （第一百四十七轮 [4]）；击打类动词要求撞击后缀
+    # （第一百四十八轮 [6]）
+    r"|被[^，。；,.!?！？\n]{0,24}?"
+    r"(?:撞|磕|碰|砸|打|敲|拍|击|夹)(?:了|着|到|伤|破))"
     r"|头皮(?:上)?(?:磕破|碰破|撞破|磕|撞|碰|破|流血|出血|裂|擦破)"
     r"|(?:撞|磕|碰|砸|打|摔)(?:在|到)(?:了)?"
     r"(?:我|他|她|患者|宝宝|孩子|本人)?(?:的)?"
@@ -5495,16 +5518,41 @@ _NON_BODY_TEMPERATURE_WORDS = (
 )
 
 
+def _burn_sense_near(text: str, start: int, end: int) -> bool:
+    """「烧」是否烧灼/烧伤/烧煮语境而非发热。
+
+    第一百四十七轮 [6][10] 只在「有点烧」分支排除了胃/咽喉等部位；
+    持续发热（一直烧）与「烧起来」必须同口径（第一百四十八轮
+    [11]）。
+    """
+    following = text[end:end + 1]
+    if following in (
+        "心", "灼", "烤", "开", "水", "油", "伤", "焦",
+        "喉", "嗓", "菜", "饭", "纸", "煤", "热", "火", "香",
+    ):
+        return True
+    before = text[max(0, start - 4):start]
+    return re.search(
+        r"(?:胃里|胃|嗓子|喉咙|喉|胸口|嘴里|舌|手臂|皮肤|伤口|"
+        r"菜|饭)$",
+        before,
+    ) is not None
+
+
 def _has_fever(text: str) -> bool:
     # 持续发热口语形态：发热短语被后置否定后，「现在还在烧/一直没退」
     # 仍是当前发热（第一百三十七轮 [1]）
-    if re.search(
+    for match in re.finditer(
         r"(?:还|还是|仍然|依然|一直|持续|继续)(?:在)?\s*"
         r"(?:发烧|发热|低烧|高烧|"
         r"烧(?!水|饭|菜|开|热|火|油|香|纸|煤|心|灼))"
         r"|(?:还|一直|持续|仍然|依然)没(?:有)?退(?:烧)?",
         text,
     ):
+        if match.group(0).endswith("烧") and _burn_sense_near(
+            text, match.start(), match.end()
+        ):
+            continue
         return True
     for match in re.finditer(
         # 口语发热：有点烧/体温偏高/体温有点高（排除烧心/烧灼等）
@@ -5513,20 +5561,10 @@ def _has_fever(text: str) -> bool:
         r"|(?:有点|稍微|有些|略微)\s*烧",
         text,
     ):
-        if match.group(0).endswith("烧"):
-            following = text[match.end():match.end() + 1]
-            if following in (
-                "心", "灼", "烤", "开", "水", "油", "伤", "焦",
-                "喉", "嗓", "菜", "饭", "纸", "煤", "热", "火", "香",
-            ):
-                continue
-            before = text[max(0, match.start() - 4):match.start()]
-            if re.search(
-                r"(?:胃里|胃|嗓子|喉咙|喉|胸口|嘴里|舌|手臂|"
-                r"皮肤|伤口|菜|饭)$",
-                before,
-            ):
-                continue
+        if match.group(0).endswith("烧") and _burn_sense_near(
+            text, match.start(), match.end()
+        ):
+            continue
         prefix = _clause_prefix(text, match.start())
         if _is_negated_with_trailing(
             prefix, _clause_suffix(text, match.end())
@@ -5544,6 +5582,12 @@ def _has_fever(text: str) -> bool:
             ):
                 # 「没有发烧，也没有发高烧」：同一分句里对其它发热词
                 # 的否认同样生效
+                start = text.find(term, start + len(term))
+                continue
+            if term == "烧起来" and _burn_sense_near(
+                text, start, start + len(term)
+            ):
+                # 「胃里烧起来了」是烧灼感（第一百四十八轮 [11]）
                 start = text.find(term, start + len(term))
                 continue
             if term == "烧了" and (
