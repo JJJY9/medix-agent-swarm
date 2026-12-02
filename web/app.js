@@ -5374,6 +5374,9 @@ let openSessionSeq = 0;
 //: 历史会话消息读取在途：提交入口必须拒绝，否则问题会按旧会话
 //: 的 sessionId/档案落库（第一百四十五轮 [10]）
 let sessionOpenInFlight = false;
+//: 正在打开的历史会话 id：在途草稿标记绑定到它，无关结算不消费
+//: （第一百五十五轮 [15]）
+let openSessionTarget = '';
 
 async function openSession(id) {
   if (sendInFlight) {
@@ -5409,6 +5412,7 @@ async function openSession(id) {
   );
   const seq = ++openSessionSeq;
   sessionOpenInFlight = true;
+  openSessionTarget = id;
   // 上一次打开失败可能留下在途草稿标记：新一次打开开始时清除，
   // 避免被无关的草稿结算消费（第一百五十四轮 [15]）
   try {
@@ -5584,7 +5588,10 @@ async function openSession(id) {
   } finally {
     // 只有本请求仍是最新一次打开时才清位：被新打开请求接替时
     // 由接替者负责（第一百四十五轮 [10]）
-    if (seq === openSessionSeq) sessionOpenInFlight = false;
+    if (seq === openSessionSeq) {
+      sessionOpenInFlight = false;
+      openSessionTarget = '';
+    }
   }
 }
 
@@ -5803,6 +5810,24 @@ async function deleteHistory(item) {
     return;
   }
   if (!window.confirm(`删除「${title}」的会诊记录？删除后不可恢复。`)) return;
+  // 切换会话时暂存的未发送草稿随会话删除会永久不可取回：
+  // 先取出、删除时放回输入框并转为未归属草稿（第一百五十五轮
+  // [16]）
+  let deletedDeferredDraft = '';
+  try {
+    const rawDeferred = safeSessionGet(
+      'medix.deferredDraft.' + item.id
+    );
+    if (rawDeferred) {
+      const parsedDeferred = JSON.parse(rawDeferred);
+      deletedDeferredDraft = String(
+        (parsedDeferred && parsedDeferred.text) || ''
+      );
+    }
+    safeSessionRemove('medix.deferredDraft.' + item.id);
+  } catch {
+    // 隐私模式忽略
+  }
 
   try {
     const res = await fetch(`/api/sessions/${encodeURIComponent(item.id)}`, {
@@ -5812,6 +5837,21 @@ async function deleteHistory(item) {
 
     if (item.id === sessionId && !busy && !sendInFlight) {
       clearCurrentSession();
+    }
+    if (deletedDeferredDraft && !els.input.value.trim()) {
+      els.input.value = deletedDeferredDraft;
+      autoGrow();
+      try {
+        safeSessionSet(DRAFT_KEY, deletedDeferredDraft);
+        safeSessionSet(DRAFT_OWNER_KEY, '');
+        safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      } catch {
+        // 隐私模式忽略
+      }
+      setVitals(
+        'warn', '已删除会诊的未发送草稿已放回输入框'
+      );
     }
     await loadHistory(els.historySearch.value.trim());
     await loadRecentFeedback();
@@ -21550,7 +21590,10 @@ async function send(question, composerSubmit = false) {
         pendingSessionReset ? '' : (sessionId || '')
       );
       if (sessionOpenInFlight) {
-        safeSessionSet(INFLIGHT_READ_DRAFT_KEY, '1');
+        safeSessionSet(
+          INFLIGHT_READ_DRAFT_KEY,
+          JSON.stringify({ target: openSessionTarget || '' })
+        );
       }
     } catch {
       // 隐私模式忽略
@@ -23914,11 +23957,40 @@ function settleDraftForSession(targetId, sessionProfile = '') {
   // 出现在另一位患者的会话页面，更不能按回车写进该会话
   const target = targetId || '';
   const owner = safeSessionGet(DRAFT_OWNER_KEY);
-  if (safeSessionGet(INFLIGHT_READ_DRAFT_KEY) === '1') {
+  const inflightReadRaw = safeSessionGet(INFLIGHT_READ_DRAFT_KEY);
+  let inflightReadTarget = '';
+  if (inflightReadRaw) {
+    try {
+      const parsedInflight = JSON.parse(inflightReadRaw);
+      inflightReadTarget = (
+        parsedInflight && parsedInflight.target
+      ) ? String(parsedInflight.target) : '';
+    } catch {
+      inflightReadTarget = '';
+    }
+  }
+  if (inflightReadTarget && inflightReadTarget === target) {
     // 历史会话读取在途时输入的主诉：不属于正在打开的旧会话，
     // 保留在输入框由用户在目标会话里确认归属，不能暂存进旧
-    // 患者会话（第一百五十二轮 [10]）
+    // 患者会话（第一百五十二轮 [10]）。标记绑定打开目标，无关的
+    // 对账结算不消费也不删除（第一百五十五轮 [15]）
     safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+    if (
+      els.input.value.trim()
+      && sessionProfile
+      && !safeSessionGet(DRAFT_PROFILE_KEY)
+      && !draftProfileMemory
+    ) {
+      // 草稿没有档案归属而目标会话绑定档案：按未归属处理，重试
+      // 提交必须经用户确认，不能按会话档案静默发送
+      // （第一百五十五轮 [10][11]）
+      try {
+        safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      } catch {
+        // 隐私模式忽略
+      }
+    }
     return;
   }
   // 待重置期间草稿属于即将新建的会话（owner 为空），不是上一位

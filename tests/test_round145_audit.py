@@ -489,7 +489,9 @@ def test_web_open_session_inflight_blocks_send():
     end = source.index("async function toggleFavorite", start)
     block = source[start:end]
     assert "sessionOpenInFlight = true;" in block
-    assert "if (seq === openSessionSeq) sessionOpenInFlight = false;" in block
+    # 第一百五十五轮 [15] 在原清位分支里同步清理打开目标
+    assert "if (seq === openSessionSeq) {" in block
+    assert "sessionOpenInFlight = false;" in block
     send_block = source[
         source.index("async function send("):source.index(
             "async function send(") + 6000

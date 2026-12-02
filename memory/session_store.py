@@ -6542,6 +6542,15 @@ class SessionStore:
                 or not _same_backup_origin()
             ):
                 return False
+            origin_raw = _row_raw_origin(candidate)
+            if origin_raw is not None and origin_raw == raw_id:
+                # 行级来源证明候选就是本行：不能归因给撞号的兄弟
+                # （第一百五十五轮 [14]）
+                return False
+            if _other_backup_row_survives(candidate, count_own_claims=True):
+                # 撞号的那条备份记录另有存活行：候选更可能是本行的
+                # 改期/编辑存活版本（第一百五十五轮 [14]）
+                return False
             # 主键相等只说明编号空间重叠：候选内容必须对得上它撞号的
             # 那条备份行，否则它可能只是本行自己的编辑存活版本
             # （第一百一十五轮 [13]）
@@ -11917,6 +11926,19 @@ class SessionStore:
             return _claim(sole, mark_moved=True)
         if (
             raw_id <= 0
+            and tail_where is not None
+            and not _tail_matches(sole)
+            and _candidate_content_matches_backup(sole)
+            and _local_note_key(sole) == _expected_note_key(raw_id)
+            and not _note_owned_by_other(sole)
+            and not _candidate_from_other_backup(sole)
+        ):
+            # 无 id 行 note 与本行唯一一致、内容精确命中：候选就是本行
+            # （完成/改提前天数后的存活版本），重复导入不补插编辑前
+            # 旧副本（第一百五十五轮 [7]）
+            return _claim(sole, mark_moved=True)
+        if (
+            raw_id <= 0
             and (backup_group_size > 1 or not _candidate_edited(sole))
             and tail_where is not None
             and not _tail_matches(sole)
@@ -17038,18 +17060,10 @@ class SessionStore:
                             plan_match.group(1)
                             if plan_match is not None else ""
                         )
-                        if not plan_day:
-                            try:
-                                plan_day = (
-                                    datetime.strptime(
-                                        str(
-                                            reminder_row["due_at"] or ""
-                                        )[:10],
-                                        "%Y-%m-%d",
-                                    ) + timedelta(days=1)
-                                ).strftime("%Y-%m-%d")
-                            except (ValueError, TypeError):
-                                plan_day = ""
+                        # 备注没有明确计划日时不从 due_at 推断：用户
+                        # snooze 或同日钳制都会让 due+1 偏离计划日，
+                        # 不能据此把提醒当旧计划丢弃（第一百五十五轮
+                        # [8]）
                         local_day = str(
                             visit_row["next_followup_date"] or ""
                         )[:10]
@@ -17686,12 +17700,6 @@ class SessionStore:
                                         (dup_id,),
                                     ).fetchall()
                                     if int(row["id"]) in removable_ids
-                                    or "复诊" in str(row["title"] or "")
-                                    or "复查" in str(row["title"] or "")
-                                    or re.search(
-                                        r"\d{4}-\d{2}-\d{2}",
-                                        str(row["note"] or ""),
-                                    ) is not None
                                 ]
                                 if doomed:
                                     doomed_places = ",".join(
