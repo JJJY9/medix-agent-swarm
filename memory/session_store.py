@@ -1033,6 +1033,22 @@ def _frequency_count(token: str) -> Optional[int]:
     return _CN_DIGITS.get(token)
 
 
+def _weekday_index(token: str) -> int:
+    """星期字/数字转 1-7（周一到周日）；无法识别时返回 0。"""
+    token = str(token or "").strip()
+    mapping = {
+        "一": 1, "二": 2, "三": 3, "四": 4,
+        "五": 5, "六": 6, "日": 7, "天": 7,
+    }
+    if token in mapping:
+        return mapping[token]
+    try:
+        value = int(token)
+    except (TypeError, ValueError):
+        return 0
+    return value if 1 <= value <= 7 else 0
+
+
 #: 剂量中的数字+剂型，用于按实际服用量扣减库存
 _DOSE_QUANTITY_PATTERN = re.compile(
     r"^(\d+(?:\.\d+)?)\s*(片|粒|袋|支|丸|包|毫升|ml|滴|喷)",
@@ -1087,6 +1103,34 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         count = _frequency_count(every_hours.group(1))
         if count and 1 <= count <= 24:
             return 24 / count
+    weekday_range = re.search(
+        # 工作日区间：每周一至周五/每周1-5（第一百五十一轮 [11]）
+        r"每(?:周|星期|礼拜)\s*(?:周|星期|礼拜)?\s*"
+        r"([一二三四五六日天\d])\s*(?:至|到|~|～|—|－|-)\s*"
+        r"(?:周|星期|礼拜)?\s*([一二三四五六日天\d])",
+        text,
+    )
+    if weekday_range:
+        start = _weekday_index(weekday_range.group(1))
+        end = _weekday_index(weekday_range.group(2))
+        if start and end and end >= start:
+            return (end - start + 1) / 7
+    weekday_number_list = re.search(
+        # 数字星期列表：每周1、3、5（第一百五十一轮 [11]）
+        r"每(?:周|星期|礼拜)\s*"
+        r"(\d(?:\s*[、，,和及]\s*(?:周|星期|礼拜)?\s*\d)+)",
+        text,
+    )
+    if weekday_number_list:
+        days = {
+            _weekday_index(token)
+            for token in re.findall(
+                r"\d", weekday_number_list.group(1)
+            )
+        }
+        days.discard(0)
+        if days:
+            return len(days) / 7
     weekday_list = re.search(
         r"每(?:周|星期|礼拜)\s*"
         # 「每周三次」是频次不是星期三：星期列表后不能紧跟「次」
@@ -1105,6 +1149,20 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     if weekly:
         count = _frequency_count(weekly.group(1) or "")
         return count / 7 if count else None
+    span_week = re.search(
+        # 隔周/每隔周/隔一周：每两周一剂（第一百五十一轮 [12]）
+        r"隔\s*(?:(?:[一二两三四五六七八九十\d]+)\s*个?\s*)?"
+        r"(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*次",
+        text,
+    )
+    if span_week:
+        gap_match = re.match(
+            r"隔\s*([一二两三四五六七八九十\d]+)", text
+        )
+        count = _frequency_count(span_week.group(1))
+        gap = _frequency_count(gap_match.group(1)) if gap_match else 0
+        if count:
+            return count / (7 * ((gap or 1) + 1))
     bare_week = re.search(
         # 无「每」写法：一周一次/一周三次/两周一次（第一百五十轮 [9]）
         r"(?:^|[^\d一二两三四五六七八九十每])\s*"
@@ -5754,6 +5812,38 @@ class SessionStore:
             state[identity] = claimed
             return candidate
 
+        def _row_raw_origin(candidate: int) -> Optional[int]:
+            """候选行由哪条备份原始主键导入创建（无记录时 None）。
+
+            导入时逐行记录来源（app_state 侧车键）：同秒孪生「删一
+            改一」后，只有来源恰为当前备份行的候选才能自认领；历史
+            库无记录时返回 None，沿用旧宽策略兼容
+            （第一百五十一轮 [3]）。
+            """
+            cache_key = (table, "__raw_origins__")
+            cache = state.get(cache_key)
+            if cache is None:
+                cache = {}
+                try:
+                    for origin_row in self._conn.execute(
+                        "SELECT key, value FROM app_state"
+                        " WHERE key LIKE ?",
+                        (f"import_raw_origin:{table}:%",),
+                    ).fetchall():
+                        try:
+                            local_key = int(
+                                str(origin_row["key"]).rsplit(":", 1)[1]
+                            )
+                            cache[local_key] = int(
+                                str(origin_row["value"])
+                            )
+                        except (TypeError, ValueError):
+                            continue
+                except sqlite3.Error:
+                    cache = {}
+                state[cache_key] = cache
+            return cache.get(int(candidate))
+
         def _cross_profile_twin_candidate() -> Optional[int]:
             """本行在原档案已无存活行时，可互换认领的跨档案同秒孪生。
 
@@ -6655,6 +6745,56 @@ class SessionStore:
                 if other_sig == local_sig:
                     return True
             return False
+
+        def _candidate_exactly_matches_sibling_backup(
+            candidate: int,
+        ) -> bool:
+            """候选是否逐字段等于另一条同秒兄弟备份行（归属明确）。
+
+            兄弟的完整尾签名（含备注）与本地行全等时，候选就是那条
+            备份记录的存活行，不应进保留集，否则真正的属主无法认领、
+            重复导入会补插旧副本（第一百五十一轮 [9]）。
+            """
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table)
+            if not tail_columns or not backup_tails:
+                return False
+            try:
+                row = self._conn.execute(
+                    f"SELECT {', '.join(tail_columns)}"
+                    f" FROM {table} WHERE id = ?",
+                    (candidate,),
+                ).fetchone()
+            except sqlite3.Error:
+                return False
+            if row is None:
+                return False
+            local_tail = self._db_content_fingerprint(row, tail_columns)
+            if len(local_tail) != len(tail_columns):
+                return False
+            created_key = str(created_at_value or "")
+            for other_id, other in backup_tails.items():
+                if other_id <= 0 or other_id == raw_id or other is None:
+                    continue
+                if len(other) != len(tail_columns):
+                    continue
+                if tuple(local_tail) != tuple(other):
+                    continue
+                if (
+                    backup_created
+                    and backup_created.get(other_id) != created_key
+                ):
+                    continue
+                if (
+                    backup_profiles
+                    and _normalize_profile_name(
+                        backup_profiles.get(other_id) or ""
+                    )
+                    != _normalize_profile_name(row_profile)
+                ):
+                    continue
+                return True
+            return False
+
 
         def _tail_only_note_differs(
             candidate: int, target_raw_id: int
@@ -9137,6 +9277,10 @@ class SessionStore:
                 if (
                     claim_row == raw_id
                     and _same_backup_origin()
+                    # 行级来源记录明确指向另一条备份行时不能自认领：
+                    # 同秒孪生「删一改一」后本地号行是兄弟的存活行
+                    # （第一百五十一轮 [3]）
+                    and _row_raw_origin(claim_row) in (None, raw_id)
                     # 同秒同内容孪生尾字段不命中本行时，主键相等只是
                     # 撞号：未编辑的同号行是兄弟备份记录的存活行，
                     # 不能凭同源自认领（第一百零四轮 [4]）；导出后
@@ -9205,10 +9349,14 @@ class SessionStore:
                     and _soft_matches(claim_row)
                     and _local_note_key(claim_row)
                     != _expected_note_key(raw_id)
+                    and not _candidate_exactly_matches_sibling_backup(
+                        claim_row
+                    )
                 ):
                     # 尾签名指向兄弟、标题与备注都无法判别归属：双方
                     # 都不认领，各自补插自己的备份行（第一百四十六轮
-                    # [2]）
+                    # [2]）。候选逐字段等于兄弟备份行时归属明确，
+                    # 不进保留集（第一百五十一轮 [9]）
                     reserved.add(claim_row)
                 if (
                     claimable_row
@@ -12112,6 +12260,33 @@ class SessionStore:
             result["profiles"] = new_profiles
         return result if changed else data
 
+    def _record_import_row_origin(
+        self, table: str, local_id: Any, raw_id: Any
+    ) -> None:
+        """记录导入插入行的备份原始主键（同秒孪生归属的最强证据）。
+
+        侧车键与导入同一事务写入；历史库没有记录时读取方按旧宽策略
+        兼容（第一百五十一轮 [3]）。
+        """
+        try:
+            local_value = int(local_id)
+            raw_value = int(raw_id)
+        except (TypeError, ValueError):
+            return
+        if local_value <= 0 or raw_value <= 0:
+            return
+        try:
+            self._conn.execute(
+                "INSERT INTO app_state(key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (
+                    f"import_raw_origin:{table}:{local_value}",
+                    str(raw_value),
+                ),
+            )
+        except sqlite3.Error:
+            pass
+
     def import_data(
         self, data: Any, max_sessions: int = 100000
     ) -> Dict[str, int]:
@@ -13226,6 +13401,9 @@ class SessionStore:
                             ),
                         )
                         actual_id = int(cursor.lastrowid)
+                        self._record_import_row_origin(
+                            "medications", actual_id, raw.get("id")
+                        )
                         medications_imported += 1
                     try:
                         raw_id = int(raw.get("id"))
@@ -13608,6 +13786,9 @@ class SessionStore:
                             ),
                         )
                         vaccination_id = int(cursor.lastrowid)
+                        self._record_import_row_origin(
+                            "vaccinations", vaccination_id, raw_id
+                        )
                         vaccinations_imported += 1
                     if raw_id > 0 and vaccination_id > 0:
                         raw_vaccination_id_map[raw_id] = vaccination_id
@@ -13968,6 +14149,9 @@ class SessionStore:
                             ),
                         )
                         appointment_id = int(cursor.lastrowid)
+                        self._record_import_row_origin(
+                            "appointments", appointment_id, raw_id
+                        )
                         imported_appointment_ids.add(appointment_id)
                         imported_appointment_raw_notes[appointment_id] = (
                             str(normalized["note"] or "")
@@ -14888,6 +15072,9 @@ class SessionStore:
                     raw_visit_key = _safe_db_id(raw.get("id"))
                     if raw_visit_key and new_visit_id:
                         visit_raw_local_map[raw_visit_key] = new_visit_id
+                        self._record_import_row_origin(
+                            "visit_records", new_visit_id, raw_visit_key
+                        )
                     if new_visit_id and (
                         mapped_followup_appointment_id
                         or raw_followup_reminder
@@ -16518,6 +16705,9 @@ class SessionStore:
                     if new_reminder_id:
                         imported_reminder_ids.add(new_reminder_id)
                         inserted_reminder_ids.add(new_reminder_id)
+                        self._record_import_row_origin(
+                            "reminders", new_reminder_id, reminder_id
+                        )
                     if reminder_id > 0 and new_reminder_id:
                         raw_reminder_id_map[reminder_id] = new_reminder_id
                     if new_reminder_id and repeats_from > 0:
@@ -26498,6 +26688,11 @@ class SessionStore:
                 # （第八十二轮）。脱钩待办（appointment_id=0）按其
                 # 仍被哪些就诊链接，为对应预约写墓碑（第八十八轮）
                 marker_targets = set()
+                #: 半挂接就诊（fa=0）反查出的预约 → 就诊当前复诊日：
+                #: 遗留预约日期可能早于计划日，安排复诊会把它改期，
+                #: 计划日等于就诊复诊日时同样要写墓碑
+                #: （第一百五十一轮 [10]）
+                visit_plan_days: Dict[int, str] = {}
                 plan_day = ""
                 note_text = str(doomed_row["note"] or "")
                 note_day = re.search(
@@ -26535,13 +26730,17 @@ class SessionStore:
                     # 归属反查其待就诊自动预约，同样写墓碑，否则改期
                     # 会重建用户刚删除的提醒（第一百零二轮 [10]）
                     unlinked_visits = self._conn.execute(
-                        "SELECT id, profile FROM visit_records"
+                        "SELECT id, profile, next_followup_date"
+                        " FROM visit_records"
                         " WHERE followup_reminder_id = ?"
                         " AND followup_appointment_id = 0",
                         (int(reminder_id),),
                     ).fetchall()
                     for visit_row in unlinked_visits:
                         visit_id = int(visit_row["id"])
+                        visit_day = str(
+                            visit_row["next_followup_date"] or ""
+                        )[:10]
                         marker_text = (
                             f"由就诊记录 #{visit_id} 自动创建"
                         )
@@ -26557,9 +26756,12 @@ class SessionStore:
                                 f"%{marker_text}%",
                             ),
                         ).fetchall()
-                        marker_targets.update(
-                            int(row["id"]) for row in owned
-                        )
+                        for owned_row in owned:
+                            marker_targets.add(int(owned_row["id"]))
+                            if visit_day:
+                                visit_plan_days[
+                                    int(owned_row["id"])
+                                ] = visit_day
                 if plan_day and not doomed_appointment:
                     # 日期过滤只用于脱钩的旧计划提醒；附着在预约上的
                     # 提醒（appointment_id 命中的）已是当前预约的提醒，
@@ -26575,8 +26777,14 @@ class SessionStore:
                             continue
                         if str(appt_row["status"] or "") != "upcoming":
                             continue
-                        if (
-                            str(appt_row["scheduled_at"] or "")[:10]
+                        appt_day = str(
+                            appt_row["scheduled_at"] or ""
+                        )[:10]
+                        if appt_day == plan_day or (
+                            # 半挂接遗留预约：计划日等于就诊当前复诊日
+                            # 时安排复诊会改期该预约，墓碑同样有效
+                            # （第一百五十一轮 [10]）
+                            visit_plan_days.get(int(target_id))
                             == plan_day
                         ):
                             day_targets.add(int(target_id))

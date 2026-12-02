@@ -21576,6 +21576,10 @@ async function send(question, composerSubmit = false) {
       try {
         safeSessionSet(DRAFT_KEY, question);
         safeSessionSet(DRAFT_PROFILE_KEY, draftProfile);
+        safeSessionSet(
+          DRAFT_OWNER_KEY,
+          pendingSessionReset ? '' : (sessionId || '')
+        );
       } catch {
         // 隐私模式忽略
       }
@@ -21602,6 +21606,10 @@ async function send(question, composerSubmit = false) {
           // 再次回车仍按未归属草稿拦截（第一百三十四轮 [11]）
           safeSessionSet(DRAFT_KEY, question);
           safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+          safeSessionSet(
+            DRAFT_OWNER_KEY,
+            pendingSessionReset ? '' : (sessionId || '')
+          );
           draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
         } catch {
           // 隐私模式忽略
@@ -21622,6 +21630,10 @@ async function send(question, composerSubmit = false) {
           // （第一百三十四轮 [11]）
           safeSessionSet(DRAFT_KEY, question);
           safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+          safeSessionSet(
+            DRAFT_OWNER_KEY,
+            pendingSessionReset ? '' : (sessionId || '')
+          );
           draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
         } catch {
           // 隐私模式忽略
@@ -21667,6 +21679,10 @@ async function send(question, composerSubmit = false) {
         try {
           safeSessionSet(DRAFT_KEY, question);
           safeSessionSet(DRAFT_PROFILE_KEY, deletedTarget);
+          safeSessionSet(
+            DRAFT_OWNER_KEY,
+            pendingSessionReset ? '' : (sessionId || '')
+          );
         } catch {
           // 隐私模式忽略
         }
@@ -21686,6 +21702,10 @@ async function send(question, composerSubmit = false) {
       try {
         safeSessionSet(DRAFT_KEY, question);
         safeSessionSet(DRAFT_PROFILE_KEY, DELETED_DRAFT_PROFILE);
+        safeSessionSet(
+          DRAFT_OWNER_KEY,
+          pendingSessionReset ? '' : (sessionId || '')
+        );
       } catch {
         // 隐私模式忽略
       }
@@ -21714,6 +21734,10 @@ async function send(question, composerSubmit = false) {
       try {
         safeSessionSet(DRAFT_KEY, question);
         safeSessionSet(DRAFT_PROFILE_KEY, draftProfile);
+        safeSessionSet(
+          DRAFT_OWNER_KEY,
+          pendingSessionReset ? '' : (sessionId || '')
+        );
       } catch {
         // 隐私模式忽略
       }
@@ -21904,6 +21928,10 @@ async function send(question, composerSubmit = false) {
           );
           try {
             safeSessionSet(DRAFT_KEY, els.input.value.trim());
+            safeSessionSet(
+              DRAFT_OWNER_KEY,
+              pendingSessionReset ? '' : (sessionId || '')
+            );
           } catch {
             // 隐私模式忽略
           }

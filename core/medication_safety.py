@@ -1800,6 +1800,10 @@ def _restart_tail_is_other(tail: str, alias_lower: str) -> bool:
     )
     tail = re.sub(r"^(?:一|两|二|三)?片半\s*", "", tail)
     tail = re.sub(r"^半\s*", "", tail)
+    # 括号残留（被截断的规格）与「/次」「/日」续用后缀不是药名
+    # （第一百五十一轮 [2]）
+    tail = re.sub(r"^[（(][^）)]*[）)]?\s*", "", tail)
+    tail = re.sub(r"^[/／]\s*(?:次|日|天|晚|早|周|月)\s*", "", tail)
     tail = re.sub(r"(?:着|呢|啊|呀|吧|了|啦)+$", "", tail).strip()
     tail = re.sub(
         r"(?:起来|下去|上来|下来|上去|上|下)$", "", tail
@@ -1821,6 +1825,10 @@ def _restart_tail_is_other(tail: str, alias_lower: str) -> bool:
         "同样的", "一样的", "同样", "一样", "这", "该", "此",
         "原来", "之前",
     ):
+        return False
+    if lowered in _LONG_STOP_CATEGORY_HINTS:
+        # 类别词（抗凝药/化疗药/免疫抑制剂）是同类自指，不是他药
+        # （第一百五十一轮 [2]）
         return False
     if alias_lower in lowered or lowered in alias_lower:
         return False
@@ -1857,8 +1865,15 @@ def _restart_names_other_medication(
     text = str(follow or "")
     match = _RESTART_USE_CORE.search(text)
     if match is not None:
+        # 括号规格（一片（2.5mg））不是他药宾语：先剔除括号内容，
+        # 否则其中的小数点会把截断点提前（第一百五十一轮 [2]）
+        remainder = re.sub(
+            r"[（(][^）)]*[）)]",
+            "",
+            text[match.end():],
+        )
         tail = re.split(
-            r"[，。；,.!?！？\n]", text[match.end():], maxsplit=1
+            r"[，。；,.!?！？\n]", remainder, maxsplit=1
         )[0][:12]
         if _restart_tail_is_other(tail, alias_lower):
             # 首个续用说的是另一种药（还在吃阿司匹林/在吃布洛芬）：

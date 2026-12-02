@@ -612,11 +612,12 @@ def _pregnancy_evidence(text: str) -> bool:
         r"(?:以为|怀疑|觉得|好像)(?:自己)?\s*(?:可能)?\s*"
         r"(?:怀上|怀孕)[^。；]{0,8}(?:结果|后来|其实)"
         # 只有否定词结束陈述才算假设-否定；「没有保住/没有孕囊」
-        # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉「有」：
-        # 否则「没有保住」会回溯匹配单个「没」，「有保住」不在
-        # 保护词表里，整段仍被剥离
-        r"(?:(?:没有|没)(?!\s*(?:有)?\s*(?:保住|孕囊|胎囊|胎心|胎芽|"
-        r"看到|见|查出|宫外孕))|不是|是月经|是例假)",
+        # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉情态词
+        # （没能保住/没能够保住/没保得住）与「有」：否则「没有保住」
+        # 会回溯匹配单个「没」，整段仍被剥离（第一百五十一轮 [6]）
+        r"(?:(?:没有|没)(?!\s*(?:有|能|能够|可以|成功|法)?\s*"
+        r"(?:保住|保得住|孕囊|胎囊|胎心|胎芽|看到|见|查出|宫外孕))"
+        r"|不是|是月经|是例假)",
         "",
         str(text or ""),
     )
@@ -1596,6 +1597,15 @@ def _enum_negated(prefix: str) -> bool:
              "间发", "阵发", "反复", "多次")
         ):
             return False
+        if text_item.startswith(
+            # 顿号后接时间/顺序词是新分句：「无咳嗽、今天抽搐了」
+            # 不是在否认抽搐（第一百五十一轮 [1]）
+            ("今天", "今日", "今早", "昨天", "昨晚", "前天", "刚才",
+             "刚刚", "现在", "目前", "最近", "这两天", "这几天",
+             "然后", "接着", "后来", "随后", "之后", "此后",
+             "早上", "上午", "中午", "下午", "晚上", "半夜", "夜里")
+        ):
+            return False
         if text_item.endswith(("伴", "并", "且")):
             # 「无发热、咳嗽伴胸痛」：伴发成分是新的阳性描述
             return False
@@ -2064,11 +2074,12 @@ def _pregnancy_term_positive(text: str, term: str) -> bool:
         r"(?:以为|怀疑|觉得|好像)(?:自己)?\s*(?:可能)?\s*"
         r"(?:怀上|怀孕)[^。；]{0,8}(?:结果|后来|其实)"
         # 只有否定词结束陈述才算假设-否定；「没有保住/没有孕囊」
-        # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉「有」：
-        # 否则「没有保住」会回溯匹配单个「没」，「有保住」不在
-        # 保护词表里，整段仍被剥离
-        r"(?:(?:没有|没)(?!\s*(?:有)?\s*(?:保住|孕囊|胎囊|胎心|胎芽|"
-        r"看到|见|查出|宫外孕))|不是|是月经|是例假)",
+        # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉情态词
+        # （没能保住/没能够保住/没保得住）与「有」：否则「没有保住」
+        # 会回溯匹配单个「没」，整段仍被剥离（第一百五十一轮 [6]）
+        r"(?:(?:没有|没)(?!\s*(?:有|能|能够|可以|成功|法)?\s*"
+        r"(?:保住|保得住|孕囊|胎囊|胎心|胎芽|看到|见|查出|宫外孕))"
+        r"|不是|是月经|是例假)",
         text,
     ):
         # 「以为怀上了，结果没有」是假设-否定（第一百四十九轮 [11]）
@@ -2197,7 +2208,13 @@ def _clean_complaint_clause(
                     "大汗", "冷汗",
                 )
             )
-            or _definition_multi_symptom(rest)
+            or (
+                # 并写多症状（抽搐吐白沫）是真实病程描述；带并列连接
+                # 词的多症状是科普罗列（什么是胸痛和呼吸困难）
+                # （第一百五十一轮 [8] 与 round67 契约）
+                _definition_multi_symptom(rest)
+                and re.search(r"和|及|与|、|或者|以及", rest) is None
+            )
             or _has_head_trauma(rest)
             or (help_follows and _is_red_flag_text(rest))
             # 「什么是抽搐？已经抽了五分钟了」：后置分句的病程/严重度
@@ -2502,7 +2519,12 @@ def _clean_complaint_clause(
     if feature:
         prefix = clause[: feature.start()].strip(" ，,、")
         if _is_red_flag_text(prefix) or (
-            _has_fever(prefix) and _fever_patient_evidence(prefix)
+            _has_fever(prefix)
+            and (
+                _fever_patient_evidence(prefix)
+                or course_follows or help_follows
+                or patient_context_seen
+            )
         ):
             # 发热读数由 _has_fever（温度正则）覆盖；任意数字
             # （1型糖尿病/高血压2级）是科普术语的一部分，不能
@@ -3092,6 +3114,7 @@ def patient_complaint_text(text: str) -> str:
     kept = []
     context_seen = False
     symptom_context_seen = False
+    quote_context = False
     for position, clause in enumerate(clauses):
         # 求助/病程线索可能隔着一两个中间分句（「胸痛是什么病，
         # 现在还疼，需要去医院吗」）：扫描全部后续分句而不是只看
@@ -3149,11 +3172,42 @@ def patient_complaint_text(text: str) -> str:
             _VITALS_READING_RE.search(text_follow) is not None
             for text_follow in patient_follows
         )
-        cleaned = _clean_complaint_clause(
-            clause.strip(), context_seen, help_follows,
-            course_follows or severity_follows or vitals_follows,
-            symptom_context_seen,
+        stripped_clause = clause.strip()
+        # 「看了篇文章，说胸痛要警惕」：媒体词与引述谓词被逗号拆开时，
+        # 引述分句仍是科普内容而非主诉（第一百五十一轮 [7]）
+        quote_continuation = bool(
+            quote_context
+            and stripped_clause
+            and re.match(
+                r"^(?:还|也|又)?\s*(?:说|讲|写|称|表示|提到|指出|"
+                r"建议|强调|报道|上面|里面|文中|文章里|视频里|新闻里)",
+                stripped_clause,
+            ) is not None
+            and re.match(r"^说(?:不上|不定|明)", stripped_clause) is None
+            and not _has_patient_subject(stripped_clause)
         )
+        new_quote_context = bool(
+            stripped_clause
+            and any(
+                word in stripped_clause
+                for word in _EDUCATION_BLOCKERS_STRONG
+            )
+            and not _is_red_flag_text(stripped_clause)
+            and not _has_fever(stripped_clause)
+            and not any(
+                term in stripped_clause for term in PREGNANCY_TERMS
+            )
+            and not _symptom_context_clause(stripped_clause)
+        )
+        if quote_continuation:
+            cleaned = ""
+        else:
+            cleaned = _clean_complaint_clause(
+                clause.strip(), context_seen, help_follows,
+                course_follows or severity_follows or vitals_follows,
+                symptom_context_seen,
+            )
+        quote_context = quote_continuation or new_quote_context
         if cleaned:
             kept.append(cleaned)
             if _symptom_context_clause(clause) or any(
@@ -5173,6 +5227,27 @@ _MED_OBJECT_IN_CLAUSE = re.compile(
 )
 
 
+def _strip_restart_dose_prefix(obj: str) -> str:
+    """剥掉续用宾语前的剂量（中文分数优先，与 medication_safety 同口径）。"""
+    obj = re.sub(
+        r"^[一二两三四五六七八九十]+分之[一二三四五六七八九十]+"
+        r"\s*(?:片|粒|丸)?\s*",
+        "",
+        obj,
+    )
+    obj = re.sub(
+        r"^[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?"
+        r"(?:\s*[/／]\s*[0-9一二三四五六七八九十]+)?\s*"
+        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
+        r"颗|枚|贴|吸)\s*",
+        "",
+        obj,
+        flags=re.IGNORECASE,
+    )
+    obj = re.sub(r"^(?:一|两|二|三)?片半\s*", "", obj)
+    return obj
+
+
 def _restart_names_other_medication(follow: str, clause: str) -> bool:
     """续用分句是否在说另一种药（「还在吃阿司匹林」）。
 
@@ -5218,16 +5293,10 @@ def _restart_names_other_medication(follow: str, clause: str) -> bool:
             return False
         return True
     obj = re.split(r"[，。；,.!?！？\n和及与、]", match.group(1))[0]
-    # 先剥离数量+单位再看宾语：「每天吃一片阿司匹林」是换药，
-    # 「又吃了两片」才是同一药物的剂量续用
-    obj = re.sub(
-        r"^[0-9一二两三四五六七八九十半几]+\s*"
-        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
-        r"颗|枚|贴|吸)\s*",
-        "",
-        obj,
-        flags=re.IGNORECASE,
-    )
+    # 先剥离剂量再看宾语：「每天吃一片阿司匹林」是换药，
+    # 「又吃了两片/四分之一片」才是同一药物的剂量续用
+    # （中文分数与小数同口径，第一百五十一轮 [5]）
+    obj = _strip_restart_dose_prefix(obj)
     # 时间补语/语气助词不是药名宾语：「一直吃到现在/现在还吃着呢」
     obj = re.sub(
         r"(?:到现在|到今天|至今|到现在为止|以来|为止|一直)$", "", obj
@@ -5262,14 +5331,7 @@ def _restart_object_non_medication(follow: str, clause: str) -> bool:
     if match is None:
         return False
     obj = re.split(r"[，。；,.!?！？\n和及与、]", match.group(1))[0]
-    obj = re.sub(
-        r"^[0-9一二两三四五六七八九十半几]+\s*"
-        r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
-        r"颗|枚|贴|吸)\s*",
-        "",
-        obj,
-        flags=re.IGNORECASE,
-    )
+    obj = _strip_restart_dose_prefix(obj)
     obj = re.sub(r"(?:着|呢|啊|呀|吧|了|啦)+$", "", obj).strip()
     obj = re.sub(
         r"(?:起来|下去|上来|下来|上去|上|下)$", "", obj
@@ -5416,11 +5478,8 @@ def _chinese_restart_known_drug_fragment(text: str) -> str:
         obj = re.split(
             r"[，。；,.!?！？\n和及与、]", match.group(1) or ""
         )[0].strip()
-        obj = re.sub(
-            r"^[0-9一二两三四五六七八九十半几]+\s*"
-            r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu)\s*",
-            "",
-            obj,
+        obj = _strip_restart_dose_prefix(
+            re.split(r"[，。；,.!?！？\n和及与、]", match.group(1) or "")[0]
         )
         obj = re.sub(r"(?:着|呢|啊|呀|吧|了|啦)+$", "", obj).strip()
         if not obj:
