@@ -3280,7 +3280,8 @@ function makeFailureRetry(wrap, retry, label = '重试本次会诊') {
     // 传输中断不代表服务端没有保存：先核对本轮问答，已落库时恢复而不是重发
     if (sessionId) {
       const restored = await restoreCurrentSession(
-        retry.question, Number(retry.baselineMessageId) || 0
+        retry.question, Number(retry.baselineMessageId) || 0,
+        false, Number(retry.startedAt) || 0
       );
       if (restored) {
         retry.askTurn?.remove();
@@ -20911,7 +20912,8 @@ async function handleLaunchAction() {
 }
 
 async function restoreCurrentSession(
-  expectedQuestion = '', baselineMessageId = 0, restorePending = false
+  expectedQuestion = '', baselineMessageId = 0, restorePending = false,
+  notBeforeMs = 0
 ) {
   if (!sessionId) return false;
   const expectedSession = sessionId;
@@ -21027,7 +21029,8 @@ async function restoreCurrentSession(
     );
     if (expectedQuestion) {
       const freshStart = Boolean(!baselineMessageId && freshSession);
-      if (!baselineMessageId && !freshStart) {
+      const attemptFresh = Boolean(!baselineMessageId && notBeforeMs > 0);
+      if (!baselineMessageId && !freshStart && !attemptFresh) {
         // 本页从未成功同步过该会话（基线为 0）：同文本的旧问答会被
         // 误判为本轮已落库，静默吞掉新提问；无法证明时按未落库重发。
         // 本页新建的空会话例外：创建时没有任何消息，本轮问答可证
@@ -21048,18 +21051,29 @@ async function restoreCurrentSession(
             (message) => message.role === 'assistant'
           );
         if (!persisted) return false;
-      } else if (freshStart) {
-        // 本标签页新建且创建时为空：任何同文本用户消息之后已有回答
-        // 都说明本轮已落库；会话此后的追问不会让「最后一条用户消息」
-        // 不再等于该主诉而误判未落库（第一百轮 [10]，与在途恢复
-        // baseline=0 分支口径一致）
-        const persisted = messages.some(
-          (message, index) => message.role === 'user'
-            && message.content === expectedQuestion
-            && messages.slice(index + 1).some(
-              (inner) => inner.role === 'assistant'
-            )
-        );
+      } else if (freshStart || attemptFresh) {
+        // 本标签页新建且创建时为空：同文本用户消息之后已有回答都
+        // 说明本轮已落库（第一百轮 [10]）。带尝试时刻记录（失败/停止
+        // 卡片的再次对账）还必须晚于该时刻，避免把更早历史的同文本
+        // 问答误判成本次已落库（第一百四十九轮 [9]）
+        const freshCutoff = (
+          attemptFresh && notBeforeMs > 5000
+        ) ? notBeforeMs - 5000 : 0;
+        const persisted = messages.some((message, index) => {
+          if (message.role !== 'user') return false;
+          if (message.content !== expectedQuestion) return false;
+          if (freshCutoff > 0) {
+            const created = Date.parse(
+              String(message.created_at || '').replace(' ', 'T')
+            );
+            if (!Number.isFinite(created) || created < freshCutoff) {
+              return false;
+            }
+          }
+          return messages.slice(index + 1).some(
+            (inner) => inner.role === 'assistant'
+          );
+        });
         if (!persisted) return false;
       } else {
         // 本轮提问和回答都必须比中止前的最大消息 ID 更新；否则只是同文本的
@@ -21318,7 +21332,9 @@ async function restoreCurrentSession(
   }
 }
 
-function scheduleAbortReconcile(session, question, baselineMessageId) {
+function scheduleAbortReconcile(
+  session, question, baselineMessageId, startedAt = 0
+) {
   // 停止接收不等于服务端没有保存结果；稍后拉取一次会话，
   // 仅当本轮问答已落库时恢复，避免清掉停止提示并重复会诊
   let secondTimer = 0;
@@ -21975,6 +21991,9 @@ async function send(question, composerSubmit = false) {
 
   resetRail();
   const baselineMessageId = lastServerMessageId;
+  //: 本轮发送的开始时刻：baseline=0 的对账据此区分「本次尝试落库」
+  //: 与「更早历史的同文本问答」（第一百四十九轮 [9]）
+  const attemptStartedAt = Date.now();
   const askTurn = renderAsk(question);
 
   const startedAt = performance.now();
@@ -22317,9 +22336,12 @@ async function send(question, composerSubmit = false) {
         }
       }
       renderStopped({
-        question, askTurn, baselineMessageId, profile: sendProfile,
+        question, askTurn, baselineMessageId,
+        profile: sendProfile, startedAt: attemptStartedAt,
       });
-      scheduleAbortReconcile(sessionId, question, baselineMessageId);
+      scheduleAbortReconcile(
+        sessionId, question, baselineMessageId, attemptStartedAt
+      );
       AGENT_IDS.forEach((id) => setAgentState(id, 'idle', '已停止'));
       els.readout.mode.textContent = '已停止';
       logStep('用户停止了本次会诊', false);
@@ -22365,7 +22387,10 @@ async function send(question, composerSubmit = false) {
       preserveDraftProfile(sendProfile, question);
       renderError(
         err.message || String(err),
-        { question, askTurn, baselineMessageId, profile: sendProfile }
+        {
+          question, askTurn, baselineMessageId,
+          profile: sendProfile, startedAt: attemptStartedAt,
+        }
       );
       if (lastRestoredComposerText) {
         // 失败恢复同样登记在途恢复来源：用户整体替换文本后输入
@@ -22380,7 +22405,9 @@ async function send(question, composerSubmit = false) {
           inflightRestoredKeyName = INFLIGHT_QUESTION_KEY;
         }
       }
-      scheduleAbortReconcile(sessionId, question, baselineMessageId);
+      scheduleAbortReconcile(
+        sessionId, question, baselineMessageId, attemptStartedAt
+      );
       AGENT_IDS.forEach((id) => setAgentState(id, 'idle', '待命'));
       els.readout.mode.textContent = '中断';
       logStep(`中断：${err.message || err}`, false);
@@ -24423,6 +24450,24 @@ function restoreInflightForOpenSession(targetId, messages) {
             (inner) => inner.role === 'assistant'
           )
       );
+    } else if (at > 0) {
+      // 极早记录没有 baseline 且会话不是本页新建：只接受该记录
+      // 发送时刻之后落库的同文本问答，更早历史的旧问答不能被
+      // 误判为本轮已落库（第一百四十九轮 [9]）
+      const inflightCutoff = at - 5000;
+      persisted = list.some((message, index) => {
+        if (message.role !== 'user') return false;
+        if (String(message.content || '').trim() !== question) return false;
+        const created = Date.parse(
+          String(message.created_at || '').replace(' ', 'T')
+        );
+        if (!Number.isFinite(created) || created < inflightCutoff) {
+          return false;
+        }
+        return list.slice(index + 1).some(
+          (inner) => inner.role === 'assistant'
+        );
+      });
     }
   }
   if (persisted) {

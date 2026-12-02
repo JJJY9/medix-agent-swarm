@@ -454,8 +454,8 @@ def test_web_fresh_start_uses_any_matching_question():
     source = (
         ROOT / "web" / "app.js"
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
-    start = source.index("else if (freshStart)")
-    block = source[start:start + 720]
+    start = source.index("else if (freshStart || attemptFresh)")
+    block = source[start:start + 900]
     assert "messages.some(" in block, block
     assert "lastUserIndex" not in block, block
     start = source.index("persistedThisRound = messages.some(")

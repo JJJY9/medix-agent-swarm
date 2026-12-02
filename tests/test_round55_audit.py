@@ -443,7 +443,10 @@ def test_frontend_round55_guards():
     # baseline=0 且无法证明会话为空时不做「同文本旧问答已落库」
     # 判定；第六十五轮起本页新建的空会话允许按最后一条用户消息对账
     assert "const freshStart = Boolean(!baselineMessageId && freshSession);" in app_js
-    assert "if (!baselineMessageId && !freshStart) {" in app_js
+    # 第一百四十九轮起：失败/停止重试携带尝试时刻，允许在
+    # baseline=0 且非新建会话时按发送时刻对账
+    assert "const attemptFresh = Boolean(" in app_js
+    assert "if (!baselineMessageId && !freshStart && !attemptFresh) {" in app_js
     # 深链预恢复窗口内拒绝切换会话
     open_body = app_js[
         app_js.index("async function openSession"):
