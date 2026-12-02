@@ -1090,7 +1090,8 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     weekday_list = re.search(
         r"每(?:周|星期|礼拜)\s*"
         # 「每周三次」是频次不是星期三：星期列表后不能紧跟「次」
-        r"([一二三四五六日天](?:[\s、，,和及]+[一二三四五六日天])*)"
+        r"((?:周|星期|礼拜)?\s*[一二三四五六日天](?:[\s、，,和及]+"
+        r"(?:周|星期|礼拜)?\s*[一二三四五六日天])*)"
         r"(?!\s*次)",
         text,
     )
@@ -1104,6 +1105,18 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     if weekly:
         count = _frequency_count(weekly.group(1) or "")
         return count / 7 if count else None
+    bare_week = re.search(
+        # 无「每」写法：一周一次/一周三次/两周一次（第一百五十轮 [9]）
+        r"(?:^|[^\d一二两三四五六七八九十每])\s*"
+        r"(?:([一二两三四五六七八九十\d]+)\s*个?\s*)?"
+        r"(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*次",
+        text,
+    )
+    if bare_week:
+        weeks = _frequency_count(bare_week.group(1) or "") or 1
+        count = _frequency_count(bare_week.group(2))
+        if count and weeks > 0:
+            return count / (7 * weeks)
     if re.search(r"隔日|隔天|每隔一天|每隔1天|每两天|每二天", text):
         return 1 / 2
     every_days = re.search(
@@ -6604,9 +6617,14 @@ class SessionStore:
                 for index, value in enumerate(local)
                 if index != note_index
             )
-            if local[note_index] == expected[note_index]:
-                # 备注与本行完全一致：候选的归属仍是本行，尾字段只是
-                # 被编辑成了兄弟行的状态值（第一百四十六轮 [2]）
+            if local[note_index] == expected[note_index] and (
+                _candidate_edited(candidate)
+            ):
+                # 备注与本行完全一致且本地行有编辑痕迹：候选的归属
+                # 仍是本行，尾字段只是被编辑成了兄弟行的状态值
+                # （第一百四十六轮 [2]）。未编辑的同备注行不受此
+                # 保护：尾字段精确等于另一条兄弟备份行时它是那条
+                # 记录的存活行（第一百五十轮 [8]）
                 return False
             created_key = str(created_at_value or "")
             for other_id, other in backup_tails.items():
@@ -9208,7 +9226,13 @@ class SessionStore:
                     # 备份行（且内容也相同）的候选属于那条记录：本行按
                     # 被删记录补插；软字段命中的合法存活行（同标题孪生）
                     # 仍照常认领（第八十三/八十四轮）
-                    return _claim(claim_row)
+                    # 认领被拒（保留候选/外来源本地新建行）时不能直接
+                    # 返回 None 触发补插：后续内容配对仍可找到上一轮
+                    # 导入补插的精确副本，保持重复导入幂等
+                    # （第一百五十轮 [4]）
+                    claimed_row = _claim(claim_row)
+                    if claimed_row is not None:
+                        return claimed_row
         if raw_id > 0 and content_where and created_at_value:
             # 记录被 PATCH 改挂到另一档案：主键 + 创建时间 + 内容仍能确认
             # 是同一条，恢复旧备份时不能在原档案名下重新插入
@@ -9357,8 +9381,11 @@ class SessionStore:
                 if claimable:
                     # 同一候选行不能再被任何身份组（目标档案的内容配对
                     # 与兜底）重复认领，否则被删的同秒记录会被当成
-                    # “已存在”
-                    return _claim(candidate, mark_moved=True)
+                    # “已存在”。认领被拒时同样继续后续配对
+                    # （第一百五十轮 [4]）
+                    claimed_candidate = _claim(candidate, mark_moved=True)
+                    if claimed_candidate is not None:
+                        return claimed_candidate
             if (
                 soft_where is not None
                 and created_at_value
@@ -9420,7 +9447,11 @@ class SessionStore:
                     ):
                         # 候选软字段命中同档案另一条同秒备份记录时
                         # 留给那条记录认领，本行按漂移/内容配对
-                        return _claim(candidate, mark_moved=True)
+                        claimed_candidate = _claim(
+                            candidate, mark_moved=True
+                        )
+                        if claimed_candidate is not None:
+                            return claimed_candidate
 
             # 跨库/合并恢复导致主键漂移后，改挂不能只靠主键相等识别：
             # 按「创建时间 + 内容」在导入前已存在的行中找唯一候选
@@ -17632,11 +17663,14 @@ class SessionStore:
         # 预约，绝不改写导入前既有计划（第一百一十四轮 [11][15]）；
         # 整段持有锁与事务，无 source_id 的旧备份也保证提交
         # （第一百一十四轮 [14]）
-        target_appointment_ids = set(imported_appointment_ids) | {
+        backup_appointment_ids = {
+            int(appt_id) for appt_id in imported_appointment_ids
+        } | {
             int(appt_id)
             for appt_id in raw_appointment_id_map.values()
             if int(appt_id) > 0
         }
+        target_appointment_ids = set(backup_appointment_ids)
         provenance = getattr(self, "_import_provenance", None) or {}
         origin_map = (
             (provenance.get("origins") or {}).get("reminders") or {}
@@ -17649,15 +17683,14 @@ class SessionStore:
                 continue
             if origin_id > 0:
                 lineage_reminder_ids.add(origin_id)
-        # 只删除本次插入或备份谱系（曾由备份导入）的提醒：纯本地
-        # 新建的提醒不能被备份删掉（第一百一十六轮 [13]、第一百四十九
-        # 轮 [10]），而合并两份备份时前一份带来的重复待办仍应清理
-        # （第一百二十二轮 [18]）
-        imported_reminder_ids = {
+        # 只删除本次插入的提醒，或谱系提醒在保留预约已有其它待办
+        # 覆盖时才视为「替换」删除：仅曾进过备份不能成为任意后续
+        # 备份删除导入前待办的理由（第一百五十轮 [11]）
+        inserted_reminder_int_ids = {
             int(reminder_id)
             for reminder_id in inserted_reminder_ids
             if int(reminder_id) > 0
-        } | lineage_reminder_ids
+        }
         local_backup_visit_ids = {
             int(local_vid)
             for local_vid in visit_raw_local_map.values()
@@ -17852,6 +17885,14 @@ class SessionStore:
                             ),
                         )[0]
                     keeper_id = int(keeper["id"])
+                    keeper_pending = (
+                        self._conn.execute(
+                            "SELECT 1 FROM reminders WHERE done = 0"
+                            " AND appointment_id = ? LIMIT 1",
+                            (keeper_id,),
+                        ).fetchone()
+                        is not None
+                    )
                     for marker_row in marker_rows:
                         dup_id = int(marker_row["id"])
                         if dup_id == keeper_id:
@@ -17871,10 +17912,21 @@ class SessionStore:
                                     " AND appointment_id = ?",
                                     (dup_id,),
                                 ).fetchall()
-                                # 只删除本次导入带来的待办：导入前既有
-                                # 的本地提醒不能被备份删掉
-                                # （第一百一十六轮 [13]）
-                                if int(row["id"]) in imported_reminder_ids
+                                # 只删除本次导入带来的待办；谱系提醒
+                                # 仅当保留预约已有待办覆盖时才是
+                                # 「替换」而非纯删除，导入前既有的
+                                # 本地提醒不能被备份删掉
+                                # （第一百一十六轮 [13]、第一百五十轮
+                                # [11]）
+                                if (
+                                    int(row["id"])
+                                    in inserted_reminder_int_ids
+                                    or (
+                                        int(row["id"])
+                                        in lineage_reminder_ids
+                                        and keeper_pending
+                                    )
+                                )
                             ]
                             if doomed:
                                 doomed_places = ",".join(
@@ -17893,39 +17945,43 @@ class SessionStore:
                                         " WHERE followup_reminder_id = ?",
                                         (doomed_id,),
                                     )
-                        dup_raw_note = appointment_raw_notes.get(dup_id)
-                        stripped_marker = re.search(
-                            r"由就诊记录 #(\d+) 自动创建",
-                            str(
-                                dup_raw_note
-                                if dup_raw_note is not None
-                                else marker_row["note"] or ""
-                            ),
-                        )
-                        try:
-                            self.set_app_state(
-                                f"appointment_marker_stripped_{dup_id}",
-                                (
-                                    str(int(stripped_marker.group(1)))
-                                    if stripped_marker is not None
-                                    else "1"
+                        if dup_id in backup_appointment_ids:
+                            # 只清理本备份实际带来的预约：本地标记
+                            # 扫描带入的既有预约不在备份中，不能改写
+                            # 其备注/归属（第一百五十轮 [11]）
+                            dup_raw_note = appointment_raw_notes.get(dup_id)
+                            stripped_marker = re.search(
+                                r"由就诊记录 #(\d+) 自动创建",
+                                str(
+                                    dup_raw_note
+                                    if dup_raw_note is not None
+                                    else marker_row["note"] or ""
                                 ),
                             )
-                        except sqlite3.Error:
-                            pass
-                        self._conn.execute(
-                            "UPDATE appointments SET owner_visit_id = 0,"
-                            " note = ?, updated_at = ? WHERE id = ?",
-                            (
-                                re.sub(
-                                    r"由就诊记录 #\d+ 自动创建",
-                                    "",
-                                    str(marker_row["note"] or ""),
-                                ).strip()[:300],
-                                now,
-                                dup_id,
-                            ),
-                        )
+                            try:
+                                self.set_app_state(
+                                    f"appointment_marker_stripped_{dup_id}",
+                                    (
+                                        str(int(stripped_marker.group(1)))
+                                        if stripped_marker is not None
+                                        else "1"
+                                    ),
+                                )
+                            except sqlite3.Error:
+                                pass
+                            self._conn.execute(
+                                "UPDATE appointments SET owner_visit_id = 0,"
+                                " note = ?, updated_at = ? WHERE id = ?",
+                                (
+                                    re.sub(
+                                        r"由就诊记录 #\d+ 自动创建",
+                                        "",
+                                        str(marker_row["note"] or ""),
+                                    ).strip()[:300],
+                                    now,
+                                    dup_id,
+                                ),
+                            )
 
         if revived_sessions:
             with self._lock:
@@ -20620,6 +20676,22 @@ class SessionStore:
                             # 链接写回后被当作无引用提醒清理
                             # （第一百四十八轮 [8]）
                             restored_reminder_id = tomb_reminder
+                            # 系统已为当前计划保留提醒：墓碑必须撤销，
+                            # 否则下次取消→恢复会把它当作当前计划的
+                            # opt-out 永久删除（第一百五十轮 [13]）
+                            for tomb_key in (
+                                f"reminder_deleted_{int(appointment_id)}",
+                                "reminder_deleted_plan_"
+                                f"{int(appointment_id)}",
+                            ):
+                                try:
+                                    self._conn.execute(
+                                        "DELETE FROM app_state"
+                                        " WHERE key = ?",
+                                        (tomb_key,),
+                                    )
+                                except sqlite3.Error:
+                                    pass
                     else:
                         restored_reminder_id = 0
                         # 导入的「仅提醒链接」脱钩待办：接管它，否则
@@ -26740,7 +26812,21 @@ class SessionStore:
                 " WHERE id = ? AND done = 0 AND appointment_id = 0",
                 (int(appointment), due_at, note, now, int(reminder)),
             )
-            return int(cursor.rowcount or 0) > 0
+            if int(cursor.rowcount or 0) <= 0:
+                return False
+            # 系统为该预约接管复诊提醒：撤销删除墓碑，否则下一次
+            # 取消→恢复待就诊会把这条系统刚接管的提醒当作「当前
+            # 计划 opt-out」清理，复诊提醒永久丢失
+            # （第一百五十轮 [13]）
+            self._conn.execute(
+                "DELETE FROM app_state WHERE key = ?",
+                (f"reminder_deleted_{int(appointment)}",),
+            )
+            self._conn.execute(
+                "DELETE FROM app_state WHERE key = ?",
+                (f"reminder_deleted_plan_{int(appointment)}",),
+            )
+            return True
 
         if _in_transaction:
             # 调用方（update_appointment）已持有写锁与事务：内层再进

@@ -611,7 +611,12 @@ def _pregnancy_evidence(text: str) -> bool:
         # （第一百四十九轮 [11]）
         r"(?:以为|怀疑|觉得|好像)(?:自己)?\s*(?:可能)?\s*"
         r"(?:怀上|怀孕)[^。；]{0,8}(?:结果|后来|其实)"
-        r"(?:没有|没|不是|是月经|是例假)",
+        # 只有否定词结束陈述才算假设-否定；「没有保住/没有孕囊」
+        # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉「有」：
+        # 否则「没有保住」会回溯匹配单个「没」，「有保住」不在
+        # 保护词表里，整段仍被剥离
+        r"(?:(?:没有|没)(?!\s*(?:有)?\s*(?:保住|孕囊|胎囊|胎心|胎芽|"
+        r"看到|见|查出|宫外孕))|不是|是月经|是例假)",
         "",
         str(text or ""),
     )
@@ -2058,7 +2063,12 @@ def _pregnancy_term_positive(text: str, term: str) -> bool:
     if re.search(
         r"(?:以为|怀疑|觉得|好像)(?:自己)?\s*(?:可能)?\s*"
         r"(?:怀上|怀孕)[^。；]{0,8}(?:结果|后来|其实)"
-        r"(?:没有|没|不是|是月经|是例假)",
+        # 只有否定词结束陈述才算假设-否定；「没有保住/没有孕囊」
+        # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉「有」：
+        # 否则「没有保住」会回溯匹配单个「没」，「有保住」不在
+        # 保护词表里，整段仍被剥离
+        r"(?:(?:没有|没)(?!\s*(?:有)?\s*(?:保住|孕囊|胎囊|胎心|胎芽|"
+        r"看到|见|查出|宫外孕))|不是|是月经|是例假)",
         text,
     ):
         # 「以为怀上了，结果没有」是假设-否定（第一百四十九轮 [11]）
@@ -2491,7 +2501,9 @@ def _clean_complaint_clause(
     feature = _FEATURE_QUESTION_RE.search(clause)
     if feature:
         prefix = clause[: feature.start()].strip(" ，,、")
-        if _is_red_flag_text(prefix) or _has_fever(prefix):
+        if _is_red_flag_text(prefix) or (
+            _has_fever(prefix) and _fever_patient_evidence(prefix)
+        ):
             # 发热读数由 _has_fever（温度正则）覆盖；任意数字
             # （1型糖尿病/高血压2级）是科普术语的一部分，不能
             # 保留成患者主诉（第一百四十五轮 [5]、第一百四十八轮
@@ -2507,8 +2519,11 @@ def _clean_complaint_clause(
             _has_fever(cause_prefix)
             and not _is_red_flag_text(cause_prefix)
             and not _fever_patient_evidence(cause_prefix)
+            and not (course_follows or help_follows or patient_context_seen)
         ):
-            # 「发热是什么原因」是纯科普（第一百四十九轮 [6]）
+            # 「发热是什么原因」是纯科普（第一百四十九轮 [6]）；
+            # 后续分句有病程/求助或前文已有患者语境时仍保留
+            # （第一百五十轮 [3][6]）
             return ""
         return cause_prefix
     definition = _DEFINITION_SUFFIX_RE.match(clause)
@@ -2586,7 +2601,7 @@ def _clean_complaint_clause(
             # 前文已明确患者本人（「宝宝发烧，抽搐是什么病」）：
             # 单一红旗症状也按真实主诉保留
             or (
-                patient_context_seen
+                (patient_context_seen or course_follows or help_follows)
                 and (
                     _is_red_flag_text(prefix)
                     or _colloquial_bleeding_positive(prefix)
@@ -5114,7 +5129,18 @@ _RESTART_OBJECT_RE = re.compile(
     r"(?:开始(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|"
     r"汤|粥|面|零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服)(?:了)?"
     r"|(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
-    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服)(?:上了|了)))"
+    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服)(?:上了|了))"
+    # 时段词/纯剂量的无动词续用：宾语同样参与他药归属
+    # （第一百五十轮 [7][12]）
+    r"|(?:现在|目前|当前|如今)(?:都|也|还)?"
+    r"(?:每天|每日|天天|一天|一日|每晚|每早)"
+    r"(?:早上|早晨|上午|中午|下午|晚上|晚间|睡前|饭前|饭后)?"
+    r"(?:都|也|还|在)?\s*(?:吃|服用|口服|用)?\s*"
+    r"(?:[0-9一二两三四五六七八九十半]+(?:\.[0-9]+)?\s*"
+    r"(?:mg|毫克|g|克|片|粒|单位|iu|ug)|一片半?|半片|一片)?"
+    # 「现在每日一次」是频次不是他药宾语：捕获前排除频次词
+    r"(?!(?:一次|两次|三次|四次|五次|六次|七次|八次|九次|十次|"
+    r"[0-9一二两三四五六七八九十半]+次)))"
     r"(?:了)?\s*([一-龥A-Za-z0-9]{1,10})"
 )
 #: 代词/泛称宾语（还在吃这个/那种药）仍指同一药物
@@ -5617,6 +5643,11 @@ def _fever_patient_evidence(text: str) -> bool:
     if re.search(
         r"(?:婴儿|宝宝|孩子|小孩|新生儿|老人|患者)", value
     ) is not None:
+        return True
+    if re.search(
+        r"(?:发烧|发热|低烧|高烧|烧)(?:了|啦)", value
+    ) is not None:
+        # 「发烧了是什么原因」是已发生事件（第一百五十轮 [3]）
         return True
     if re.search(
         # 治疗/病程线索：化疗后发烧/术后发热（第一百三十七轮 [2]、
@@ -6318,8 +6349,18 @@ def _active_medical_text(
                 )
             )[:60]
             if (
-                _RESTART_TEXT_RE.search(clause)
-                or _RESTART_TEXT_RE.search(restart_window)
+                (
+                    _RESTART_TEXT_RE.search(clause)
+                    and not _continuation_names_other_drug(
+                        clause, clause
+                    )
+                )
+                or (
+                    _RESTART_TEXT_RE.search(restart_window)
+                    and not _continuation_names_other_drug(
+                        restart_window, clause
+                    )
+                )
                 or (
                     _CONTINUATION_AFTER_PAST.search(clause)
                     and not _continuation_names_other_drug(
