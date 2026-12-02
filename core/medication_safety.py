@@ -568,7 +568,7 @@ _AMBIGUOUS_SHORT_ALIASES = {"安定"}
 _INTENT_USE_SUFFIX = re.compile(
     r"(?:能不能|可以|可不可以|能否|可否|想吃|想用|准备吃|打算吃|"
     r"要吃|今天吃|吃一次|吃一片|吃一颗|用一片|需要吃|该不该吃|"
-    r"是否能吃|能服用)"
+    r"是否能吃|能服用|(?<![不别未])能吃|行不行|行吗)"
 )
 _NEGATED_USE_PREFIX = re.compile(
     r"(?:没有|没吃|没喝|没在吃|没再吃|未用|未服|未|否认|并非|无需|"
@@ -1462,6 +1462,31 @@ def _mentions_other_drug_alias(text: str, alias_lower: str) -> bool:
     return False
 
 
+#: 拟用问句的宾语明显是食物/其它药物时，不能据此把被否认的药
+#: 当成正在使用（没吃过布洛芬，今天想吃火锅可以吗）
+#: （第一百五十五轮 [6]）
+_INTENT_OTHER_TARGET_RE = re.compile(
+    r"^\s*(?:火锅|烧烤|酒|啤酒|白酒|红酒|咖啡|茶|奶茶|饮料|饭|菜|"
+    r"水果|零食|牛奶|豆浆|肉|海鲜|辣条|冷饮|冰淇淋|蛋糕|糖)"
+)
+
+
+def _intent_targets_other(text: str, alias_lower: str) -> bool:
+    """拟用询问的宾语是否指向其它药物或食物。"""
+    source = str(text or "")
+    match = _INTENT_USE_SUFFIX.search(source)
+    if match is None:
+        return False
+    after = re.split(
+        r"[；;，,。.！!？?\n]",
+        source[match.end():match.end() + 12],
+        maxsplit=1,
+    )[0]
+    if _mentions_other_drug_alias(after, alias_lower):
+        return True
+    return _INTENT_OTHER_TARGET_RE.match(after) is not None
+
+
 def _dose_continuation_names_other(text: str, alias_lower: str) -> bool:
     """剂量延续语的直接宾语是否是另一种药。
 
@@ -2265,7 +2290,17 @@ def _alias_matches(text: str, alias: str) -> bool:
                 )
                 or _STOPPED_USE_PREFIX.search(prefix)
                 or _STOPPED_USE_PREFIX_LONG.search(prefix)
-                or _STOPPED_USE_SUFFIX.search(suffix)
+                # 药名后置的既往否定 + 拟用询问（布洛芬没吃过，
+                # 想吃一片可以吗）按拟用处理（第一百五十五轮 [4]）
+                or (
+                    _STOPPED_USE_SUFFIX.search(suffix)
+                    and not (
+                        _INTENT_USE_SUFFIX.search(long_suffix)
+                        and not _intent_targets_other(
+                            long_suffix, alias_lower
+                        )
+                    )
+                )
                 or _dose_stop_suffix(suffix, alias_lower) == "stopped"
                 or (
                     _BRACKET_STOP_SUFFIX.search(suffix)
@@ -2280,10 +2315,17 @@ def _alias_matches(text: str, alias: str) -> bool:
                 )
                 or _STOPPED_USE_PREFIX_EN.search(prefix)
                 # 否定既往用药后紧跟拟用询问（没吃过布洛芬，想吃一片
-                # 可以吗）仍按拟用参与相互作用（第一百五十四轮 [7]）
+                # 可以吗）仍按拟用参与相互作用；拟用宾语是其它药/食物
+                # 时豁免不生效（第一百五十四轮 [7]、第一百五十五轮
+                # [6]）
                 or (
                     _negated_use_prefix_matches(prefix)
-                    and not _INTENT_USE_SUFFIX.search(long_suffix)
+                    and not (
+                        _INTENT_USE_SUFFIX.search(long_suffix)
+                        and not _intent_targets_other(
+                            long_suffix, alias_lower
+                        )
+                    )
                 )
                 or _PAST_USE_PREFIX.search(prefix)
                 or _PAST_USE_PREFIX_EN.search(prefix)
@@ -2374,7 +2416,15 @@ def _alias_matches(text: str, alias: str) -> bool:
             or _list_shared_stop_matches(long_suffix, prefix)
             or _STOPPED_USE_PREFIX.search(prefix)
             or _STOPPED_USE_PREFIX_LONG.search(prefix)
-            or _STOPPED_USE_SUFFIX.search(suffix)
+            # 药名后置的既往否定 + 拟用询问（布洛芬没吃过，想吃一片
+            # 可以吗）按拟用处理（第一百五十五轮 [4]）
+            or (
+                _STOPPED_USE_SUFFIX.search(suffix)
+                and not (
+                    _INTENT_USE_SUFFIX.search(long_suffix)
+                    and not _intent_targets_other(long_suffix, alias_lower)
+                )
+            )
             or _dose_stop_suffix(suffix, alias_lower) == "stopped"
             # 「华法林两年前就改成氯吡格雷了」：本药已被换掉；剂量/
             # 频次/服法变化（改成吃半片/隔天一次）不算换药
@@ -2386,10 +2436,14 @@ def _alias_matches(text: str, alias: str) -> bool:
             )
             or _PAST_USE_SUFFIX.search(suffix)
             # 否定既往用药后紧跟拟用询问（没吃过布洛芬，想吃一片
-            # 可以吗）仍按拟用参与相互作用（第一百五十四轮 [7]）
+            # 可以吗）仍按拟用参与相互作用；拟用宾语是其它药/食物
+            # 时豁免不生效（第一百五十四轮 [7]、第一百五十五轮 [6]）
             or (
                 _negated_use_prefix_matches(prefix)
-                and not _INTENT_USE_SUFFIX.search(long_suffix)
+                and not (
+                    _INTENT_USE_SUFFIX.search(long_suffix)
+                    and not _intent_targets_other(long_suffix, alias_lower)
+                )
             )
             or (
                 _PAST_USE_PREFIX.search(prefix)

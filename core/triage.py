@@ -434,6 +434,13 @@ _DYSPNEA_VARIANT_RE = re.compile(
     r"有些|有点点)?\s*(?:困难|费力|吃力|费劲|急促|不畅)"
 )
 
+#: 颅内出血诊断名的容错匹配：脑干/脑室/基底节/硬膜外/量词插入
+#: （第一百五十五轮 [1]）
+_HEMORRHAGE_DIAGNOSIS_VARIANT_RE = re.compile(
+    r"(?:脑部?|脑内|颅内|脑干|脑室|小脑|基底节|丘脑|硬膜下|硬膜外|硬膜|"
+    r"蛛网膜下腔)[^，。；,.!?！？\n]{0,4}(?:出血|血肿)"
+)
+
 #: 呕血/咯血的口语量词变体：吐了一口血/咳出一口血/咯了两口血。
 #: 精确子串（呕血/吐血/咯血/咳血）无法覆盖中间插入的量词
 #: （第一百五十三轮 [3]）
@@ -769,10 +776,12 @@ _PREGNANCY_BLEEDING_RE = re.compile(
     r"|见红|见(?:到)?血(?:了|啦)"
 )
 
-#: 出血性病名中的「出血/血肿」是疾病名称，不是症状描述
-#: （脑出血是什么病，第一百五十四轮 [8]）
+#: 出血性病名中的「出血/血肿」是疾病名称，不是症状描述；部位词
+#: 后允许少量插入（脑干出血/硬膜外血肿/硬膜下少量血肿）
+#: （脑出血是什么病，第一百五十四轮 [8]、第一百五十五轮 [1]）
 _HEMORRHAGE_DIAGNOSIS_NAME_RE = re.compile(
-    r"(?:脑|颅内|脑内|蛛网膜下腔)出血|(?:硬膜下|硬膜外|硬膜)血肿|脑挫裂伤"
+    r"(?:脑部?|脑内|颅内|脑干|脑室|小脑|基底节|丘脑|硬膜下|硬膜外|硬膜|"
+    r"蛛网膜下腔)[^，。；,.!?！？\n]{0,4}(?:出血|血肿)|脑挫裂伤"
 )
 
 #: 口语出血表述：「阴道流了一点血」「有少量血」「内裤上有点血」
@@ -1645,18 +1654,17 @@ def _enum_negated(prefix: str, suffix: str = "") -> bool:
         # 断句判定前先剥离可选主语与「从/自」前缀：「无咳嗽、我今
         # 天抽搐了」「无发热、宝宝今晨发烧了」同样是新分句
         # （第一百五十二轮 [4]）
-        subject_stripped = re.sub(
-            r"^(?:(?:我(?:的)?(?:妈妈|母亲|妈|爸爸|父亲|爸|奶奶|爷爷|"
-            r"外婆|外公|爱人|老婆|老公|家属|亲人|家人))|"
-            r"(?:妈妈|母亲|爸爸|父亲|奶奶|爷爷|外婆|外公|家属|亲人)|"
-            r"(?:我|本人|患者|病人|患儿|宝宝|孩子|小孩|娃|老人|"
-            r"老爷子|老太太|他|她))\s*",
-            "",
-            text_item,
-        )
+        subject_stripped = _ENUM_SUBJECT_STRIP_RE.sub("", text_item)
         subject_stripped = re.sub(
             r"^(?:从|自)\s*", "", subject_stripped
         )
+        if subject_stripped != text_item and re.match(
+            r"^(?:说|讲|称|喊|表示|反映|告诉|嚷|哭诉)",
+            subject_stripped,
+        ):
+            # 亲属转述自己的症状是新分句：「没有发烧、外婆说胸口疼」
+            # （第一百五十五轮 [2]）
+            return False
         if subject_stripped != text_item and not subject_stripped.strip():
             # 末尾枚举项只有主语（「无发热、宝宝」）：主语之后就是
             # 被匹配的短语本身，属于新的分句（第一百五十三轮 [1]）；
@@ -1879,11 +1887,15 @@ _DEFINITION_PREFIX_RE = re.compile(
 #: 特征/信息型问句：X有哪些症状（前缀是症状时保留）
 _FEATURE_QUESTION_RE = re.compile(
     r"(?:有哪些(?:症状|表现|原因|危害|前兆|征兆|先兆)|"
-    r"有什么(?:症状|表现|危害|前兆|征兆|先兆))"
+    r"有什么(?:症状|表现|危害|前兆|征兆|先兆)|"
+    # 名词前置语序：脑出血的症状有哪些（第一百五十五轮 [12]）
+    r"(?:症状|表现|原因|危害|前兆|征兆|先兆)(?:都|又|一般|通常)?"
+    r"(?:有哪些|有什么))"
 )
 #: 「X是什么原因/怎么回事」只去掉疑问尾巴，保留症状描述
 _CAUSE_TAIL_RE = re.compile(
-    r"是?(?:什么原因|怎么回事|咋回事)"
+    r"是?(?:什么原因|怎么回事|咋回事|怎么(?:引起|导致|得)的|"
+    r"如何(?:引起|导致)的|是怎么(?:引起|导致)的)"
     r"(?:造成的|引起的|导致的)?\s*[呢呀啊吧嘛吗]?\s*[？?]?$"
 )
 #: 「X是什么」纯定义问句（含「是什么病/是指什么/是啥」等变体）
@@ -2607,14 +2619,7 @@ def _clean_complaint_clause(
         prefix = clause[: feature.start()].strip(" ，,、")
         # 病名 + 问句是科普（脑出血有哪些症状/有什么前兆），
         # 不是患者主诉（第一百五十四轮 [8]）
-        diagnosis_science = bool(
-            _HEMORRHAGE_DIAGNOSIS_NAME_RE.search(prefix)
-            and not _has_patient_subject(prefix)
-            and not any(
-                marker in prefix for marker in _FAMILY_HISTORY_MARKERS
-            )
-            and _COURSE_MARKER_RE.search(prefix) is None
-        )
+        diagnosis_science = _hemorrhage_diagnosis_science(prefix)
         if (
             _is_red_flag_text(prefix) and not diagnosis_science
         ) or (
@@ -2636,6 +2641,10 @@ def _clean_complaint_clause(
         cause_prefix = (
             clause[: cause.start()].strip(" ，,、").rstrip("是").strip()
         )
+        if _hemorrhage_diagnosis_science(cause_prefix):
+            # 「脑出血是什么原因/是怎么引起的」是病名科普
+            # （第一百五十五轮 [12]）
+            return ""
         if (
             _has_fever(cause_prefix)
             and not _is_red_flag_text(cause_prefix)
@@ -2650,6 +2659,10 @@ def _clean_complaint_clause(
     definition = _DEFINITION_SUFFIX_RE.match(clause)
     if definition:
         prefix = definition.group(1).strip(" ，,、")
+        if _hemorrhage_diagnosis_science(prefix):
+            # 「脑出血是什么病」是病名科普，即使前文有患者语境
+            # （第一百五十五轮 [12]）
+            return ""
         experiential_definition = re.search(
             r"(?:是什么感觉|什么感觉|是什么样的感觉|是什么样感觉|"
             r"什么样的感觉|是啥感觉|是啥样的感觉|啥感觉|"
@@ -3063,6 +3076,15 @@ _STRICT_COURSE_DURATION_RE = re.compile(
 )
 
 
+#: 事件量词病程线索：疼了一会儿/抽了一下/咯了一口/抽了两次
+#: （第一百五十五轮 [3]）
+_COURSE_EVENT_QUANTITY_RE = re.compile(
+    r"(?:疼|痛|抽|咯|咳|吐|晕|喘|烧|发热|发烧|咳嗽|出血|腹泻|呕吐)"
+    r"(?:了|过)?\s*(?:一下|一会儿|好一会儿|一阵子|一阵|几口|"
+    r"(?:[0-9一二两三四五六七八九十半几]+|好几|几)(?:次|口))"
+)
+
+
 def _course_context_clause(clause: str) -> bool:
     """纯病程/时间铺垫分句（最近/两天了/反复发作）建立患者语境。"""
     text = str(clause or "").strip()
@@ -3076,6 +3098,9 @@ def _course_context_clause(clause: str) -> bool:
     return (
         any(marker in text for marker in _COURSE_MARKERS)
         or _COURSE_MARKER_RE.search(text) is not None
+        # 事件量词同样是患者病程：「疼了一会儿」「抽了一下」
+        # 「咯了一口」「抽了两次」（第一百五十五轮 [3]）
+        or _COURSE_EVENT_QUANTITY_RE.search(text) is not None
     )
 
 
@@ -3623,11 +3648,12 @@ ANTICOAGULANT_TERMS = (
     "拜瑞妥", "泰毕全", "艾乐妥", "里先安",
 )
 #: 纯跌倒本身不等于头部外伤；只有确实撞到/碰到头才按头部外伤处理
-#: 诊断表述的头部外伤证据（脑震荡/脑挫伤/颅脑损伤）：只在患者
-#: 本人的抗凝+头外伤规则中使用，避免「什么是脑震荡」这类科普
-#: 问句被当成主诉（第一百五十三轮 [2]）
+#: 诊断表述的头部外伤证据（脑震荡/脑挫伤/颅脑损伤/血肿类）：只在
+#: 患者本人的抗凝+头外伤规则中使用，避免「什么是脑震荡」这类科普
+#: 问句被当成主诉（第一百五十三轮 [2]、第一百五十五轮 [1]）
 _HEAD_TRAUMA_DIAGNOSIS_TERMS = (
     "脑震荡", "脑挫伤", "颅脑损伤",
+    "硬膜下血肿", "硬膜外血肿", "硬膜血肿", "颅内血肿", "脑内血肿",
 )
 HEAD_TRAUMA_TERMS = (
     "头部外伤", "头部受伤", "头部撞击", "头部被撞", "头部着地",
@@ -3964,6 +3990,37 @@ _PATIENT_FAMILY_SUBJECT_RE = re.compile(
     + _FAMILY_SUBJECT_NAMES
     + r")"
 )
+
+#: 枚举否定末项的亲属/患者主语（由亲属称谓表统一生成，长词优先）：
+#: 「无发热、外婆说胸口疼」「无发热、我女儿抽搐」
+#: （第一百五十五轮 [2][5]）
+_ENUM_SUBJECT_STRIP_RE = re.compile(
+    r"^(?:(?:我(?:的)?)?(?:"
+    + _FAMILY_SUBJECT_NAMES
+    + r")|(?:我|本人|患者|病人|患儿|宝宝|孩子|小孩|娃|老人|"
+    r"老爷子|老太太|他|她))\s*"
+)
+
+
+def _hemorrhage_diagnosis_science(text: str) -> bool:
+    """出血性病名 + 问句且无患者语境时按科普处理。
+
+    「脑出血是什么病/是怎么引起的/有哪些症状」是定义问句；
+    「我爸脑出血了」「最近头痛，脑出血怎么办」有患者/病程语境，
+    仍按真实主诉保留（第一百五十四轮 [8]、第一百五十五轮 [12]）。
+    """
+    source = str(text or "")
+    if not _HEMORRHAGE_DIAGNOSIS_NAME_RE.search(source):
+        return False
+    if _has_patient_subject(source):
+        return False
+    if any(marker in source for marker in _FAMILY_HISTORY_MARKERS):
+        return False
+    if _COURSE_MARKER_RE.search(source) is not None:
+        return False
+    if re.search(r"(?:了|啦)\s*$", source) is not None:
+        return False
+    return True
 
 #: 已经结束、停用、否认或仅为过敏的病史/用药不属于当前高危状态
 _CONTEXT_INACTIVE_MARKERS = (
@@ -7117,6 +7174,27 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
                 text, variant_end, prefix
             ):
                 matches.append("呼吸困难")
+                break
+
+    # 颅内出血诊断名的容错匹配：脑干出血/硬膜外血肿/硬膜下少量血肿
+    # （第一百五十五轮 [1]）
+    if "颅内出血" not in matches:
+        for variant in _HEMORRHAGE_DIAGNOSIS_VARIANT_RE.finditer(text):
+            if re.search(
+                r"(?:没有|未见|无|排除|除外|不是|否认)",
+                variant.group(0),
+            ):
+                # 「脑内没有出血」是否认，不是诊断
+                continue
+            prefix = _clause_prefix(text, variant.start())
+            variant_end = variant.end()
+            suffix = _clause_suffix(text, variant_end)
+            if not _is_negated(
+                prefix, suffix
+            ) and not _trailing_negation_in_clause(
+                text, variant_end, prefix
+            ):
+                matches.append("颅内出血")
                 break
 
     # 呕血/咯血的量词变体：「吐了一口血」「咳出一口血」

@@ -325,7 +325,8 @@ def test_web_unassigned_cancel_keeps_sentinel():
 def test_web_adopted_session_writes_sentinel():
     source = _app_js()
     start = source.index("function settleDraftForSession(")
-    body = source[start:start + 1600]
+    # 第一百五十五轮 [10][11] 函数首部新增在途读取标记块，窗口放宽
+    body = source[start:start + 2800]
     assert "safeSessionGet(ADOPTED_SESSION_KEY) === target" in body
     assert "if (sessionProfile && !safeSessionGet(DRAFT_PROFILE_KEY))" in body
     assert body.count("UNASSIGNED_DRAFT_PROFILE") >= 2

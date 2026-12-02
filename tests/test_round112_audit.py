@@ -349,10 +349,25 @@ def test_import_dup_cleanup_clears_shared_reference(tmp_path):
             "妈妈", "复诊：高血压", scheduled_at=_day(18) + "T09:00",
             note=f"由就诊记录 #{v1} 自动创建", owner_visit_id=v1,
         )["id"])
-        r_old = int(store.add_reminder(
-            "复诊：高血压", _day(17), note="复诊",
-            profile="妈妈", appointment_id=a_old,
-        )["id"])
+        # 第一百五十五轮 [9][13]：纯手工提醒不再被标题启发式删除，
+        # 用一次导入让该提醒进入备份谱系，继续验证共享引用清理
+        store.import_data({
+            "source_id": "r" * 32,
+            "reminders": [{
+                "id": 900, "profile": "妈妈", "title": "复诊：高血压",
+                "due_at": _day(17), "note": "复诊", "appointment_id": 0,
+                "done": 0, "created_at": CREATED, "updated_at": CREATED,
+            }],
+        })
+        r_old = int(store._conn.execute(
+            "SELECT id FROM reminders WHERE title='复诊：高血压'"
+            " ORDER BY id LIMIT 1"
+        ).fetchone()["id"])
+        with store._lock, store._conn:
+            store._conn.execute(
+                "UPDATE reminders SET appointment_id = ? WHERE id = ?",
+                (a_old, r_old),
+            )
         v2 = int(store.add_visit_record(
             "妈妈", visit_date="2026-10-02", diagnosis="高血压",
             next_followup_date=_day(14),
