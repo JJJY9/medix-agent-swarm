@@ -4196,6 +4196,9 @@ async function bulkDelete() {
   if (!window.confirm(`删除选中的 ${ids.length} 次会诊？删除后不可恢复。`)) {
     return;
   }
+  // 批量删除同样要保全各会话的暂存草稿：成功后才移除槽位，
+  // 失败时槽位原样保留（第一百五十六轮 [13]）
+  const deletedDrafts = collectSessionDraftTexts(ids);
 
   try {
     const data = await postBulkSessions(
@@ -4205,6 +4208,8 @@ async function bulkDelete() {
     if (ids.includes(sessionId) && !busy && !sendInFlight) {
       clearCurrentSession();
     }
+    dropSessionDraftSlots(ids);
+    restoreDeletedDraftTexts(deletedDrafts);
 
     const missing = (data.missing || []).length;
     selectedSessions.clear();
@@ -5803,6 +5808,58 @@ function clearDeletedSession(id, notice = '') {
   return true;
 }
 
+/* ---------- 删除会话的暂存草稿保全 ---------- */
+//: 删除会话前只收集其暂存草稿；DELETE 成功后才移除槽位并放回
+//: 输入框，失败时会话仍在、槽位必须原样保留，供重新打开时注入
+//: （第一百五十六轮 [9][13]）
+function collectSessionDraftTexts(ids) {
+  const texts = [];
+  for (const id of ids) {
+    try {
+      const raw = safeSessionGet('medix.deferredDraft.' + id);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      const text = String((parsed && parsed.text) || '');
+      if (text) texts.push(text);
+    } catch {
+      // 隐私模式或损坏数据忽略
+    }
+  }
+  return texts;
+}
+
+function dropSessionDraftSlots(ids) {
+  for (const id of ids) {
+    try {
+      safeSessionRemove('medix.deferredDraft.' + id);
+    } catch {
+      // 隐私模式忽略
+    }
+  }
+}
+
+function restoreDeletedDraftTexts(texts) {
+  if (!texts.length) return;
+  const joined = texts.join('\n\n');
+  const hadDraft = Boolean(els.input.value.trim());
+  // 输入框已有草稿时合并而不是丢弃：两段文本都需要用户确认
+  els.input.value = hadDraft
+    ? els.input.value.replace(/\s+$/, '') + '\n\n' + joined
+    : joined;
+  autoGrow();
+  if (!hadDraft) {
+    try {
+      safeSessionSet(DRAFT_KEY, els.input.value);
+      safeSessionSet(DRAFT_OWNER_KEY, '');
+      safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+      draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+    } catch {
+      // 隐私模式忽略
+    }
+  }
+  setVitals('warn', '已删除会诊的未发送草稿已放回输入框');
+}
+
 async function deleteHistory(item) {
   const title = item.title || '这次会诊';
   if (busy && item.id === sessionId) {
@@ -5810,24 +5867,10 @@ async function deleteHistory(item) {
     return;
   }
   if (!window.confirm(`删除「${title}」的会诊记录？删除后不可恢复。`)) return;
-  // 切换会话时暂存的未发送草稿随会话删除会永久不可取回：
-  // 先取出、删除时放回输入框并转为未归属草稿（第一百五十五轮
-  // [16]）
-  let deletedDeferredDraft = '';
-  try {
-    const rawDeferred = safeSessionGet(
-      'medix.deferredDraft.' + item.id
-    );
-    if (rawDeferred) {
-      const parsedDeferred = JSON.parse(rawDeferred);
-      deletedDeferredDraft = String(
-        (parsedDeferred && parsedDeferred.text) || ''
-      );
-    }
-    safeSessionRemove('medix.deferredDraft.' + item.id);
-  } catch {
-    // 隐私模式忽略
-  }
+  // 切换会话时暂存的未发送草稿随会话删除会永久不可取回：先收集，
+  // 删除成功后再放回输入框并转为未归属草稿（第一百五十五轮
+  // [16]、第一百五十六轮 [9]）
+  const deletedDrafts = collectSessionDraftTexts([item.id]);
 
   try {
     const res = await fetch(`/api/sessions/${encodeURIComponent(item.id)}`, {
@@ -5838,21 +5881,8 @@ async function deleteHistory(item) {
     if (item.id === sessionId && !busy && !sendInFlight) {
       clearCurrentSession();
     }
-    if (deletedDeferredDraft && !els.input.value.trim()) {
-      els.input.value = deletedDeferredDraft;
-      autoGrow();
-      try {
-        safeSessionSet(DRAFT_KEY, deletedDeferredDraft);
-        safeSessionSet(DRAFT_OWNER_KEY, '');
-        safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
-        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
-      } catch {
-        // 隐私模式忽略
-      }
-      setVitals(
-        'warn', '已删除会诊的未发送草稿已放回输入框'
-      );
-    }
+    dropSessionDraftSlots([item.id]);
+    restoreDeletedDraftTexts(deletedDrafts);
     await loadHistory(els.historySearch.value.trim());
     await loadRecentFeedback();
     await loadQualityInsights();
