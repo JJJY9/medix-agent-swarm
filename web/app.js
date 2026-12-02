@@ -5418,10 +5418,25 @@ async function openSession(id) {
   const seq = ++openSessionSeq;
   sessionOpenInFlight = true;
   openSessionTarget = id;
-  // 上一次打开失败可能留下在途草稿标记：新一次打开开始时清除，
-  // 避免被无关的草稿结算消费（第一百五十四轮 [15]）
+  // 上一次打开可能留下在途草稿标记：只清除不属于本次打开目标的
+  // 残留；同一目标的重试要保留标记，让结算把输入框主诉留在原处
+  // （第一百五十四轮 [15]、第一百五十七轮 [15]）
   try {
-    safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+    const rawInflightMarker = safeSessionGet(INFLIGHT_READ_DRAFT_KEY);
+    if (rawInflightMarker) {
+      let inflightMarkerTarget = '';
+      try {
+        const parsedInflightMarker = JSON.parse(rawInflightMarker);
+        inflightMarkerTarget = (
+          parsedInflightMarker && parsedInflightMarker.target
+        ) ? String(parsedInflightMarker.target) : '';
+      } catch {
+        inflightMarkerTarget = '';
+      }
+      if (!inflightMarkerTarget || inflightMarkerTarget !== id) {
+        safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+      }
+    }
   } catch {
     // 隐私模式忽略
   }
@@ -5553,12 +5568,15 @@ async function openSession(id) {
     els.input.focus();
     return true;
   } catch (err) {
-    // 打开失败：清掉在途草稿标记，防止残留标记跳过之后无关会话
-    // 的草稿归属结算（第一百五十四轮 [15]）
-    try {
-      safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
-    } catch {
-      // 隐私模式忽略
+    // 打开失败：最新一次尝试清掉在途草稿标记，防止残留标记跳过
+    // 之后无关会话的草稿归属结算（第一百五十四轮 [15]）；被更晚
+    // 的打开请求接替时由接替者负责（第一百五十七轮 [15]）
+    if (seq === openSessionSeq) {
+      try {
+        safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+      } catch {
+        // 隐私模式忽略
+      }
     }
     if (seq !== openSessionSeq || busy) return false;
     closeHistory();
@@ -5813,19 +5831,25 @@ function clearDeletedSession(id, notice = '') {
 //: 输入框，失败时会话仍在、槽位必须原样保留，供重新打开时注入
 //: （第一百五十六轮 [9][13]）
 function collectSessionDraftTexts(ids) {
-  const texts = [];
+  const drafts = [];
   for (const id of ids) {
     try {
       const raw = safeSessionGet('medix.deferredDraft.' + id);
       if (!raw) continue;
       const parsed = JSON.parse(raw);
       const text = String((parsed && parsed.text) || '');
-      if (text) texts.push(text);
+      if (text) {
+        drafts.push({
+          text,
+          profile: parsed && parsed.profile
+            ? String(parsed.profile) : '',
+        });
+      }
     } catch {
       // 隐私模式或损坏数据忽略
     }
   }
-  return texts;
+  return drafts;
 }
 
 function dropSessionDraftSlots(ids) {
@@ -5838,26 +5862,70 @@ function dropSessionDraftSlots(ids) {
   }
 }
 
-function restoreDeletedDraftTexts(texts) {
-  if (!texts.length) return;
-  const joined = texts.join('\n\n');
+function restoreDeletedDraftTexts(drafts) {
+  if (!drafts.length) return;
+  const joined = drafts.map((draft) => draft.text).join('\n\n');
   const hadDraft = Boolean(els.input.value.trim());
   // 输入框已有草稿时合并而不是丢弃：两段文本都需要用户确认
   els.input.value = hadDraft
     ? els.input.value.replace(/\s+$/, '') + '\n\n' + joined
     : joined;
   autoGrow();
-  if (!hadDraft) {
-    try {
-      safeSessionSet(DRAFT_KEY, els.input.value);
-      safeSessionSet(DRAFT_OWNER_KEY, '');
+  let currentOwner = '';
+  let storedOwner = '';
+  try {
+    currentOwner = String(
+      draftProfileMemory || safeSessionGet(DRAFT_PROFILE_KEY) || ''
+    );
+    storedOwner = safeSessionGet(DRAFT_OWNER_KEY) || '';
+  } catch {
+    currentOwner = '';
+  }
+  const uniqueProfiles = Array.from(new Set(
+    drafts
+      .map((draft) => String(draft.profile || ''))
+      .filter(Boolean)
+  ));
+  let mixed = false;
+  let targetProfile = currentOwner;
+  if (uniqueProfiles.length > 1) {
+    // 多份被删草稿分属不同档案：无法确定归属
+    mixed = true;
+  } else if (uniqueProfiles.length === 1) {
+    const single = uniqueProfiles[0];
+    if (!hadDraft) {
+      targetProfile = single;
+    } else if (!currentOwner || currentOwner !== single) {
+      mixed = true;
+    }
+  } else if (hadDraft && currentOwner) {
+    // 已有归属的草稿并入来源未知的文本：不能整体按现有归属发送
+    mixed = true;
+  }
+  try {
+    safeSessionSet(DRAFT_KEY, els.input.value);
+    safeSessionSet(DRAFT_OWNER_KEY, hadDraft ? storedOwner : '');
+    if (mixed) {
+      // 跨患者文本混在同一输入框：写混合哨兵，发送守卫强制用户
+      // 整体改写后再发送（第一百五十七轮 [11][12][14]）
+      safeSessionSet(DRAFT_PROFILE_KEY, '__mixed_draft__');
+      draftProfileMemory = '__mixed_draft__';
+    } else if (targetProfile) {
+      safeSessionSet(DRAFT_PROFILE_KEY, targetProfile);
+      draftProfileMemory = targetProfile;
+    } else {
       safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
       draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
-    } catch {
-      // 隐私模式忽略
     }
+  } catch {
+    // 隐私模式忽略
   }
-  setVitals('warn', '已删除会诊的未发送草稿已放回输入框');
+  setVitals(
+    'warn',
+    mixed
+      ? '已删除会诊的草稿已并入输入框，含不同档案的文本，请整体改写后再发送'
+      : '已删除会诊的未发送草稿已放回输入框'
+  );
 }
 
 async function deleteHistory(item) {
@@ -24003,7 +24071,9 @@ function settleDraftForSession(targetId, sessionProfile = '') {
     // 历史会话读取在途时输入的主诉：不属于正在打开的旧会话，
     // 保留在输入框由用户在目标会话里确认归属，不能暂存进旧
     // 患者会话（第一百五十二轮 [10]）。标记绑定打开目标，无关的
-    // 对账结算不消费也不删除（第一百五十五轮 [15]）
+    // 对账结算不消费也不删除（第一百五十五轮 [15]）。消费后把
+    // 草稿归属改挂到目标会话，同一目标的重试/再次打开不会把它
+    // 当作别的会话草稿清掉（第一百五十七轮 [15]）
     safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
     if (
       els.input.value.trim()
@@ -24017,6 +24087,14 @@ function settleDraftForSession(targetId, sessionProfile = '') {
       try {
         safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
         draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      } catch {
+        // 隐私模式忽略
+      }
+    }
+    if (els.input.value.trim()) {
+      try {
+        safeSessionSet(DRAFT_KEY, els.input.value);
+        safeSessionSet(DRAFT_OWNER_KEY, target);
       } catch {
         // 隐私模式忽略
       }

@@ -1468,47 +1468,56 @@ def _mentions_other_drug_alias(
     return False
 
 
-#: 拟用问句的宾语明显是食物/其它药物时，不能据此把被否认的药
-#: 当成正在使用（没吃过布洛芬，今天想吃火锅可以吗）。口语里宾语
-#: 前常带动词/量词（能不能吃火锅/想吃点火锅），因此允许前缀
-#: （第一百五十五轮 [6]、第一百五十六轮 [5]）
-_INTENT_OTHER_TARGET_RE = re.compile(
-    r"(?:吃|喝|服|用|点|来)?\s*"
+#: 拟用问句宾语只有作为意图动词的直接宾语时才豁免：宾语可在
+#: 意图词之后（能不能吃火锅/可以吃火锅吗），也可前置并以情态词
+#: 收尾（吃火锅行吗）；分句其它位置的食物状语（喝酒后）与症状
+#: （血糖高）不是拟用宾语（第一百五十五轮 [6]、第一百五十七轮
+#: [5][13]）
+_INTENT_OBJECT_VERB_RE = re.compile(
+    r"^\s*(?:吃|喝|服|用|点|来)?\s*"
     r"(?:点|些|一点|一些|一片|一颗|一口|一杯|一瓶|一碗)?\s*"
-    r"(?:火锅|烧烤|酒(?!店|精)|啤酒|白酒|红酒|咖啡|茶(?!叶)|"
+)
+_INTENT_OTHER_TARGET_RE = re.compile(
+    r"^(?:火锅|烧烤|酒(?!店|精)|啤酒|白酒|红酒|咖啡|茶(?!叶)|"
     r"奶茶|饮料|饭(?!后|前|店|量)|菜(?!刀|市场)|水果|零食|"
     r"牛奶|豆浆|肉(?!眼)|海鲜|辣条|冷饮|冰淇淋|蛋糕|糖(?!尿))"
+)
+_INTENT_FOOD_BEFORE_RE = re.compile(
+    r"(?:吃|喝|服|用|点)(?:点|些|一点|一些)?\s*"
+    r"(?:火锅|烧烤|酒(?!店|精)|啤酒|白酒|红酒|咖啡|茶(?!叶)|"
+    r"奶茶|饮料|饭(?!后|前|店|量)|菜(?!刀|市场)|水果|零食|"
+    r"牛奶|豆浆|肉(?!眼)|海鲜|辣条|冷饮|冰淇淋|蛋糕|糖(?!尿))\s*$"
 )
 
 
 def _intent_targets_other(text: str, alias_lower: str) -> bool:
-    """拟用询问的宾语是否指向其它药物或食物。
+    """拟用询问的直接宾语是否指向其它药物或食物。
 
-    宾语可能在意图词之后（想吃火锅可以吗）、隔着动词
-    （能不能吃火锅），或整句以情态词收尾时宾语在前面
-    （吃火锅行吗）：取包含意图词的分句整窗判断
-    （第一百五十六轮 [5]）。
+    只检查意图词附近的直接宾语：宾语在意图词之后
+    （能不能吃火锅/可以吃火锅吗/想吃点火锅可以吗），或以情态词
+    收尾时紧邻其前（吃火锅行吗）；分句其它位置的症状、时间状语
+    不是拟用宾语（第一百五十五轮 [6]、第一百五十七轮 [5][13]）。
     """
     source = str(text or "")
     match = _INTENT_USE_SUFFIX.search(source)
     if match is None:
         return False
-    segment_start = 0
-    for ch in "；;，,。.！!？?\n":
-        pos = source.rfind(ch, 0, match.start())
-        if pos + 1 > segment_start:
-            segment_start = pos + 1
-    segment_end = len(source)
-    for ch in "；;，,。.！!？?\n":
-        pos = source.find(ch, match.end())
-        if pos != -1 and pos < segment_end:
-            segment_end = pos
-    window = source[segment_start:segment_end]
+    after = re.split(
+        r"[；;，,。.！!？?\n]",
+        source[match.end():match.end() + 16],
+        maxsplit=1,
+    )[0]
+    after = _INTENT_OBJECT_VERB_RE.sub("", after, count=1)
     if _mentions_other_drug_alias(
-        window, alias_lower, include_generic=False
+        after, alias_lower, include_generic=False
     ):
         return True
-    return _INTENT_OTHER_TARGET_RE.search(window) is not None
+    if _INTENT_OTHER_TARGET_RE.match(after) is not None:
+        return True
+    before_seg = re.split(
+        r"[；;，,。.！!？?\n]", source[:match.start()]
+    )[-1]
+    return _INTENT_FOOD_BEFORE_RE.search(before_seg) is not None
 
 
 def _dose_continuation_names_other(text: str, alias_lower: str) -> bool:
@@ -1593,10 +1602,14 @@ _RECENT_NO_EAT_CONTEXT = re.compile(
     # 天/日只认 ≤14 天（含两三天/三四天范围）、周只认 ≤2 周
     # （含一周半/半周），更久按远期停药（第一百二十九/一百三十轮）
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
+    # 口语副词不能打断近期停药判定：不吃了才两天/刚两天/不到两天
+    # （第一百五十七轮 [1]）
+    r"(?:才|刚刚?|只|仅|不到|将近|快|就)?\s*"
     r"(?:1[0-4]|[1-9]|[一二两三四五六七八九十]|十[一二三四]?|"
     r"[一二两三四五六七八九][一二两三四五六七八九]|半|几|好几)"
     r"\s*(?:天|日)(?:了)?"
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
+    r"(?:才|刚刚?|只|仅|不到|将近|快|就)?\s*"
     r"(?:(?:1|一)\s*(?:个)?\s*(?:周|星期|礼拜)\s*(?:半)?"
     r"|半\s*(?:个)?\s*(?:周|星期|礼拜)"
     r"|(?:2|两|二)\s*(?:个)?\s*(?:周|星期|礼拜)(?!半))(?:了)?"

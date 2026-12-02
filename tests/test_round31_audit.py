@@ -282,8 +282,9 @@ def test_open_session_clears_deleted_persisted_id():
     start = app_js.index("async function openSession(id)")
     # 第八十九/九十轮给 openSession 增加了待重置草稿保留逻辑：窗口
     # 相应放宽，函数尾部（sessionDeleted 清理）仍在切片内；
-    # 第一百五十四轮 [15] 在函数开头新增在途草稿标记清理，再放宽
-    body = app_js[start:start + 6200]
+    # 第一百五十四轮 [15] 在函数开头新增在途草稿标记清理，再放宽；
+    # 第一百五十七轮 [15] 标记判定为目标绑定与 seq 门控，继续放宽
+    body = app_js[start:start + 7400]
     assert "error.sessionDeleted = true" in body
     # 清理逻辑抽到 clearDeletedSession，与启动/深链恢复路径共用
     assert "clearDeletedSession(" in body

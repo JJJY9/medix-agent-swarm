@@ -6771,6 +6771,11 @@ class SessionStore:
                 # 不同」：其它尾字段（advice/facility/active 等）的
                 # 差异说明候选可能是被删兄弟行的存活版本，不能吞掉
                 # 被删记录（第一百三十一轮 [4][7][15]）
+                origin_raw = _row_raw_origin(candidate)
+                if origin_raw not in (None, raw_id):
+                    # 行级来源明确指向另一条备份行：备注编辑豁免
+                    # 不能放行（第一百五十七轮 [4]）
+                    return False
                 if _tail_only_note_differs(candidate, raw_id):
                     return True
             return False
@@ -6822,6 +6827,62 @@ class SessionStore:
                 if other_sig == own_sig:
                     return False
             return True
+
+        def _synthetic_sibling_shares_identity() -> bool:
+            """是否存在与本行同身份的合成负键兄弟（重复主键去重行）。
+
+            同备份重复主键时去重把后续行改为无 id（合成负键）：它
+            与正主键行档案/创建时间/内容/非 note 尾签名全同、只差
+            备注。候选备注与正主键行无关时，它更可能是合成行的存活
+            版本，不能凭本地编号等于 raw_id 自认领
+            （第一百五十七轮 [8]）。
+            """
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table)
+            if not tail_columns or not backup_tails:
+                return False
+            note_index = (
+                tail_columns.index("note")
+                if "note" in tail_columns else -1
+            )
+            expected = backup_tails.get(raw_id)
+            if expected is None or len(expected) != len(tail_columns):
+                return False
+            expected_sig = tuple(
+                value for index, value in enumerate(expected)
+                if index != note_index
+            )
+            created_key = str(created_at_value or "")
+            for other_id, other in backup_tails.items():
+                if other_id > 0 or other is None:
+                    continue
+                if len(other) != len(tail_columns):
+                    continue
+                if (
+                    backup_created
+                    and backup_created.get(other_id) != created_key
+                ):
+                    continue
+                if (
+                    backup_profiles
+                    and _normalize_profile_name(
+                        backup_profiles.get(other_id) or ""
+                    )
+                    != _normalize_profile_name(row_profile)
+                ):
+                    continue
+                if (
+                    backup_contents
+                    and backup_contents.get(other_id)
+                    != backup_contents.get(raw_id)
+                ):
+                    continue
+                other_sig = tuple(
+                    value for index, value in enumerate(other)
+                    if index != note_index
+                )
+                if other_sig == expected_sig:
+                    return True
+            return False
 
         def _local_tail_signature_matches_sibling(
             candidate: int, target_raw_id: int
@@ -9561,6 +9622,17 @@ class SessionStore:
                                     _expected_note_key(raw_id) or "",
                                 )
                             )
+                            # 重复主键去重出的合成兄弟与本行同身份：
+                            # 候选备注与本行无关时它是合成行的存活
+                            # 版本，本行按被删记录补回
+                            # （第一百五十七轮 [8]）
+                            or (
+                                _synthetic_sibling_shares_identity()
+                                and not _note_edit_related(
+                                    _local_note_key(claim_row) or "",
+                                    _expected_note_key(raw_id) or "",
+                                )
+                            )
                         )
                     )
                 ):
@@ -9773,6 +9845,21 @@ class SessionStore:
                 ):
                     # 漂移库中本地编号恰等于备份主键只是巧合：
                     # 尾字段对不上时本行按被删记录补插（第八十七轮）
+                    claimable = False
+                if (
+                    claimable
+                    and candidate == raw_id
+                    and tail_where is not None
+                    and not _tail_matches(candidate)
+                    and _synthetic_sibling_shares_identity()
+                    and not _note_edit_related(
+                        _local_note_key(candidate) or "",
+                        _expected_note_key(raw_id) or "",
+                    )
+                ):
+                    # 重复主键去重出的合成兄弟与本行同身份、候选备注
+                    # 又与本行无关：候选是合成行的存活版本，本行按
+                    # 被删记录补回（第一百五十七轮 [8]）
                     claimable = False
                 if claimable and _note_owned_by_other(candidate):
                     # 候选备注属于（或是其编辑形态）同秒另一条孪生
@@ -12592,6 +12679,17 @@ class SessionStore:
         # 恢复改名前的备份时只跟随本机 rename_profile() 产生的真实
         # 历史，并且只跟随快照导出之后发生的改名（第八十轮）。
         backup_exported_at = str(data.get("exported_at") or "").strip()[:40]
+        #: 无 source_id 旧备份的合成来源必须与档案改名无关：用重映射
+        #: 之前的原始载荷计算校验和，否则两次导入之间发生本机改名会
+        #: 让行级来源证据失效（第一百五十七轮 [9]）
+        try:
+            legacy_origin_checksum = (
+                ""
+                if str(data.get("source_id") or "").strip()
+                else _backup_checksum(data)
+            )
+        except Exception:
+            legacy_origin_checksum = ""
         data = self._remap_import_aliases(data, backup_exported_at)
 
         #: 同一备份内重复主键：后续重复行按无 id 行处理，避免
@@ -12650,11 +12748,10 @@ class SessionStore:
         #: 旧备份重导可命中、不同旧文件互相隔离（第一百五十三轮 [5]）
         if backup_source:
             self._origin_scope = backup_source
+        elif legacy_origin_checksum:
+            self._origin_scope = "legacy:" + legacy_origin_checksum
         else:
-            try:
-                self._origin_scope = "legacy:" + _backup_checksum(data)
-            except Exception:
-                self._origin_scope = ""
+            self._origin_scope = ""
 
         raw_sessions = data.get("sessions")
         raw_profiles = data.get("profiles")
@@ -16404,9 +16501,26 @@ class SessionStore:
                             and raw.get("done") not in (1, True, "1")
                             and _normalize_profile_name(marker_profile)
                             == profile
-                            and marker_plan is not None
                             and _auto_reminder_like(raw)
-                            and (marker_legacy or marker_clue)
+                            and (
+                                marker_legacy
+                                or marker_clue
+                                or (
+                                    # 备注被编辑过（无前导计划日）：
+                                    # 关联预约 ID 正指向被删预约且
+                                    # 自动文案标题一致，仍是同一提醒，
+                                    # 不能复活成无主待办
+                                    # （第一百五十七轮 [10]）
+                                    marker_plan is None
+                                    and marker_title
+                                    and _bare_auto_reminder_title(
+                                        marker_title
+                                    )
+                                    == _bare_auto_reminder_title(
+                                        raw.get("title")
+                                    )
+                                )
+                            )
                         ):
                             # 预约已被删除（无墓碑）：自动复诊文案按过期
                             # 跳过，不落成无主 pending（第一百四十一轮 [18]）。
