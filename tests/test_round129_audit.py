@@ -231,5 +231,8 @@ def test_web_send_deeplink_keeps_context():
     source = (
         ROOT / "web" / "app.js"
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
-    assert "else if (!restoredInflightDraft && !sendInFlight) {" in source
+    # 第一百五十二轮 [16]：提交瞬间补恢复的空深链会话单独成支，
+    # 不再落入「清空上下文」分支
+    assert "else if (!restoredInflightDraft && sendInFlight) {" in source
+    assert "else if (!restoredInflightDraft) {" in source
     assert "提交瞬间的" in source

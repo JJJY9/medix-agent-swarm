@@ -352,8 +352,8 @@ def test_appointment_delete_marker_legacy_profile_still_skips(tmp_path):
 # ---------------------------------------------------------------- [5]
 def test_drift_twin_delete_edit_reimport_restores_deleted(tmp_path):
     # 主键漂移库：孪生删一条、改另一条备注后重导入必须补回被删行；
-    # 无法判定存活行归属时按「宁重复勿丢」保留编辑前旧副本
-    # （第一百四十二轮 [5]，第一百四十三轮 [4] 修订）
+    # 第一百五十二轮 [3] 起行级来源记录确定编辑行归属，不再补插
+    # 编辑前旧副本（round143 [4] 的「允许旧副本」语义随之收敛）
     src = _store(tmp_path, "s5src")
     try:
         src._now = lambda: T
@@ -382,13 +382,13 @@ def test_drift_twin_delete_edit_reimport_restores_deleted(tmp_path):
         st._now = lambda: T2
         st.update_reminder(int(local_b), note="zzz")
         st._now = lambda: T
-        assert st.import_data(copy.deepcopy(backup))["reminders"] == 2
+        assert st.import_data(copy.deepcopy(backup))["reminders"] == 1
         notes = sorted(
             str(r["note"]) for r in st._conn.execute(
                 "SELECT note FROM reminders WHERE title='复查'"
             ).fetchall()
         )
-        assert notes == ["n1", "n2", "zzz"], notes
+        assert notes == ["n1", "zzz"], notes
         assert st.import_data(copy.deepcopy(backup))["reminders"] == 0
     finally:
         st.close()

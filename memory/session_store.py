@@ -1104,10 +1104,12 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         if count and 1 <= count <= 24:
             return 24 / count
     weekday_range = re.search(
-        # 工作日区间：每周一至周五/每周1-5（第一百五十一轮 [11]）
+        # 工作日区间：每周一至周五/每周1-5（第一百五十一轮 [11]）；
+        # 区间后接「次」是次数区间（每周1-5次），不能当星期跨度
+        # （第一百五十二轮 [9]）
         r"每(?:周|星期|礼拜)\s*(?:周|星期|礼拜)?\s*"
         r"([一二三四五六日天\d])\s*(?:至|到|~|～|—|－|-)\s*"
-        r"(?:周|星期|礼拜)?\s*([一二三四五六日天\d])",
+        r"(?:周|星期|礼拜)?\s*([一二三四五六日天\d])(?!\s*次)",
         text,
     )
     if weekday_range:
@@ -1131,17 +1133,32 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         days.discard(0)
         if days:
             return len(days) / 7
+    weekday_concat = re.search(
+        # 连写星期：每周一三五（第一百五十二轮 [15]）
+        r"每(?:周|星期|礼拜)\s*"
+        r"((?:周|星期|礼拜)?\s*[一二三四五六日天]{2,6})(?!\s*次)",
+        text,
+    )
+    if weekday_concat:
+        weekdays = re.findall(
+            r"[一二三四五六日天]", weekday_concat.group(1)
+        )
+        if weekdays:
+            return len(set(weekdays)) / 7
     weekday_list = re.search(
         r"每(?:周|星期|礼拜)\s*"
-        # 「每周三次」是频次不是星期三：星期列表后不能紧跟「次」
         r"((?:周|星期|礼拜)?\s*[一二三四五六日天](?:[\s、，,和及]+"
         r"(?:周|星期|礼拜)?\s*[一二三四五六日天])*)"
-        r"(?!\s*次)",
+        r"(\s*次)?",
         text,
     )
     if weekday_list:
         weekdays = re.findall(r"[一二三四五六日天]", weekday_list.group(1))
-        if weekdays:
+        # 「每周一、三、五次」仍按星期列表；单个星期字+次是频次
+        # （第一百五十二轮 [15]）
+        if weekdays and (
+            len(weekdays) >= 2 or not weekday_list.group(2)
+        ):
             return len(weekdays) / 7
     weekly = re.search(
         r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)?\s*次?", text
@@ -5782,6 +5799,17 @@ class SessionStore:
             if candidate in reserved:
                 # 保留候选：返回 None 让当前备份行按被删记录补插
                 return None
+            origin_raw = _row_raw_origin(candidate)
+            if (
+                origin_raw is not None
+                and origin_raw != raw_id
+                # 候选完整尾字段精确命中本备份行时，沿用既有「尾签名
+                # 精确归属」语义（round147/148 契约）
+                and not _tail_matches(candidate)
+            ):
+                # 行级来源指向另一条备份行：这是那条记录的存活行，
+                # 任何认领路径都不能吞掉（第一百五十二轮 [3][11]）
+                return None
             if _foreign_local_new_blocked(candidate):
                 # 外来源备份导入：本地新建行不能认领备份记录
                 # （第一百四十九轮 [3][7]）
@@ -5812,18 +5840,21 @@ class SessionStore:
             state[identity] = claimed
             return candidate
 
-        def _row_raw_origin(candidate: int) -> Optional[int]:
-            """候选行由哪条备份原始主键导入创建（无记录时 None）。
+        def _load_raw_origins() -> Dict[int, int]:
+            """本地行 → 备份原始主键的来源映射（懒加载，按表缓存）。
 
-            导入时逐行记录来源（app_state 侧车键）：同秒孪生「删一
-            改一」后，只有来源恰为当前备份行的候选才能自认领；历史
-            库无记录时返回 None，沿用旧宽策略兼容
-            （第一百五十一轮 [3]）。
+            只接受与本次导入来源一致的记录：不同备份源的原始主键
+            空间相互独立，合并导入时不能互相认领；无来源的旧备份
+            不启用来源证据（沿用旧宽策略）。
             """
             cache_key = (table, "__raw_origins__")
             cache = state.get(cache_key)
             if cache is None:
                 cache = {}
+                provenance = getattr(self, "_import_provenance", None)
+                current_source = str(
+                    (provenance or {}).get("source") or ""
+                )
                 try:
                     for origin_row in self._conn.execute(
                         "SELECT key, value FROM app_state"
@@ -5834,15 +5865,42 @@ class SessionStore:
                             local_key = int(
                                 str(origin_row["key"]).rsplit(":", 1)[1]
                             )
-                            cache[local_key] = int(
-                                str(origin_row["value"])
-                            )
+                            stored_source, _, raw_text = str(
+                                origin_row["value"]
+                            ).rpartition(":")
+                            if (
+                                not current_source
+                                or stored_source != current_source
+                            ):
+                                continue
+                            cache[local_key] = int(raw_text)
                         except (TypeError, ValueError):
                             continue
                 except sqlite3.Error:
                     cache = {}
                 state[cache_key] = cache
-            return cache.get(int(candidate))
+            return cache
+
+        def _raw_origin_inverse() -> Dict[int, list]:
+            """备份原始主键 → 由它创建的本地行 id 列表。"""
+            inverse_key = (table, "__raw_origin_inverse__")
+            inverse = state.get(inverse_key)
+            if inverse is None:
+                inverse = {}
+                for local_key, raw_value in _load_raw_origins().items():
+                    inverse.setdefault(raw_value, []).append(local_key)
+                state[inverse_key] = inverse
+            return inverse
+
+        def _row_raw_origin(candidate: int) -> Optional[int]:
+            """候选行由哪条备份原始主键导入创建（无记录时 None）。
+
+            导入时逐行记录来源（app_state 侧车键）：同秒孪生「删一
+            改一」后，只有来源恰为当前备份行的候选才能自认领；历史
+            库无记录时返回 None，沿用旧宽策略兼容
+            （第一百五十一轮 [3]、第一百五十二轮 [3][11]）。
+            """
+            return _load_raw_origins().get(int(candidate))
 
         def _cross_profile_twin_candidate() -> Optional[int]:
             """本行在原档案已无存活行时，可互换认领的跨档案同秒孪生。
@@ -6734,6 +6792,13 @@ class SessionStore:
                     )
                     != _normalize_profile_name(row_profile)
                 ):
+                    continue
+                if (
+                    backup_contents
+                    and backup_contents.get(other_id)
+                    != backup_contents.get(target_raw_id)
+                ):
+                    # 同秒但内容不同不是孪生兄弟（第一百五十二轮 [8]）
                     continue
                 other_sig = tuple(
                     value
@@ -9245,6 +9310,45 @@ class SessionStore:
                 # 直接认领，必须先满足档案约束
                 step1_clause = " AND " + match_where[0]
                 step1_params = tuple(match_where[1])
+            for origin_local in _raw_origin_inverse().get(raw_id, ()):
+                # 行级来源记录是比启发式更强的归属证据：由本备份行
+                # 创建的本地存活行直接认领（含编辑/主键漂移后的
+                # 版本），避免重插编辑前副本或被删记录丢失
+                # （第一百五十二轮 [3][11][14]）
+                origin_row = self._conn.execute(
+                    f"SELECT id FROM {table} WHERE id = ? AND {where}"
+                    f" AND {content_where}{step1_clause}",
+                    (
+                        origin_local, *values, *content_values,
+                        *step1_params,
+                    ),
+                ).fetchone()
+                if origin_row is None:
+                    continue
+                origin_candidate = int(origin_row["id"])
+                if origin_candidate == raw_id:
+                    # 主键对齐时沿用既有启发式契约（round84/104/107/
+                    # 146/147 等）；行级来源只用于解决主键漂移后的
+                    # 归属，避免改变对齐场景的「宁重复勿丢」语义
+                    # （第一百五十二轮 [3][11]）
+                    continue
+                if (
+                    origin_candidate in reserved
+                    or origin_candidate in moved
+                    or origin_candidate in matched
+                    or origin_candidate not in claimed
+                ):
+                    continue
+                if (
+                    pre_existing_ids is not None
+                    and origin_candidate not in pre_existing_ids
+                ):
+                    continue
+                claimed_origin = _claim(origin_candidate)
+                if claimed_origin is not None:
+                    return claimed_origin
+                # 认领被拒（外来源/保留策略）时继续尝试其余来源候选
+                # 与后续启发式，不能提前按缺失补插
             row = self._conn.execute(
                 f"SELECT id FROM {table} WHERE id = ? AND {where}"
                 f" AND {content_where}{step1_clause}",
@@ -9396,6 +9500,14 @@ class SessionStore:
             if row is not None:
                 candidate = int(row["id"])
                 claimable = candidate not in reserved
+                if (
+                    _row_raw_origin(candidate) not in (None, raw_id)
+                    and not _tail_matches(candidate)
+                ):
+                    # 行级来源明确指向另一条备份行：这是它的存活行，
+                    # 当前行不能按主键撞号吞掉（第一百五十二轮
+                    # [3][11]）
+                    claimable = False
                 # 只接受「本次导入开始前已存在」的行：本次导入刚插入的
                 # 同秒同内容行不能被当成改挂记录吞掉；但只跳过本步，
                 # 后续内容配对仍可找到上次导入的同一条记录，保持幂等
@@ -12265,9 +12377,15 @@ class SessionStore:
     ) -> None:
         """记录导入插入行的备份原始主键（同秒孪生归属的最强证据）。
 
-        侧车键与导入同一事务写入；历史库没有记录时读取方按旧宽策略
-        兼容（第一百五十一轮 [3]）。
+        值按「备份来源:原始主键」记录：不同备份源的原始主键空间相互
+        独立，合并导入时不能混淆。无 source_id 的旧备份不记录（沿用
+        旧宽策略）；侧车键与导入同一事务写入（第一百五十一轮 [3]、
+        第一百五十二轮 [3][11]）。
         """
+        provenance = getattr(self, "_import_provenance", None)
+        source = str((provenance or {}).get("source") or "")
+        if not source:
+            return
         try:
             local_value = int(local_id)
             raw_value = int(raw_id)
@@ -12281,7 +12399,7 @@ class SessionStore:
                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (
                     f"import_raw_origin:{table}:{local_value}",
-                    str(raw_value),
+                    f"{source}:{raw_value}"[:200],
                 ),
             )
         except sqlite3.Error:
@@ -12897,7 +13015,7 @@ class SessionStore:
                         imported_metric_counts[metric_key] = seen + 1
                         if seen < existing_metric_counts[metric_key]:
                             continue
-                    self._conn.execute(
+                    cursor = self._conn.execute(
                         """
                         INSERT INTO health_metrics(
                             profile, metric, value1, value2, unit,
@@ -12921,6 +13039,9 @@ class SessionStore:
                                 or created_key or now
                             )[:40],
                         ),
+                    )
+                    self._record_import_row_origin(
+                        "health_metrics", cursor.lastrowid, raw.get("id")
                     )
                     metrics_imported += 1
 
@@ -13141,7 +13262,7 @@ class SessionStore:
                         ).fetchone()
                     if exists:
                         continue
-                    self._conn.execute(
+                    cursor = self._conn.execute(
                         """
                         INSERT INTO symptoms(
                             profile, symptom, severity, note,
@@ -13160,6 +13281,9 @@ class SessionStore:
                                 or created_key or now
                             )[:40],
                         ),
+                    )
+                    self._record_import_row_origin(
+                        "symptoms", cursor.lastrowid, raw.get("id")
                     )
                     symptoms_imported += 1
 
@@ -14335,7 +14459,7 @@ class SessionStore:
                         )
                         if existing_lab_id is not None:
                             continue
-                        self._conn.execute(
+                        cursor = self._conn.execute(
                             """
                             INSERT INTO lab_results(
                                 profile, panel, item, value, unit, ref_low,
@@ -14353,6 +14477,9 @@ class SessionStore:
                                 created_key,
                                 str(raw.get("updated_at") or now)[:40],
                             ),
+                        )
+                        self._record_import_row_origin(
+                            "lab_results", cursor.lastrowid, raw.get("id")
                         )
                         lab_results_imported += 1
                         continue
@@ -14390,7 +14517,7 @@ class SessionStore:
                     imported_lab_counts[lab_key] = seen + 1
                     if seen < existing_lab_counts[lab_key]:
                         continue
-                    self._conn.execute(
+                    cursor = self._conn.execute(
                         """
                         INSERT INTO lab_results(
                             profile, panel, item, value, unit, ref_low,
@@ -14406,6 +14533,9 @@ class SessionStore:
                             normalized["lab_name"], normalized["note"],
                             now, str(raw.get("updated_at") or now)[:40],
                         ),
+                    )
+                    self._record_import_row_origin(
+                        "lab_results", cursor.lastrowid, raw.get("id")
                     )
                     lab_results_imported += 1
 
@@ -14566,7 +14696,7 @@ class SessionStore:
                         ).fetchone()
                     if duplicate is not None:
                         continue
-                    self._conn.execute(
+                    cursor = self._conn.execute(
                         """
                         INSERT INTO allergies(
                             profile, substance, reaction, severity, kind,
@@ -14581,6 +14711,9 @@ class SessionStore:
                             created_key or now,
                             str(raw.get("updated_at") or now)[:40],
                         ),
+                    )
+                    self._record_import_row_origin(
+                        "allergies", cursor.lastrowid, raw.get("id")
                     )
                     allergies_imported += 1
 
@@ -14736,7 +14869,7 @@ class SessionStore:
                         ).fetchone()
                     if duplicate is not None:
                         continue
-                    self._conn.execute(
+                    cursor = self._conn.execute(
                         """
                         INSERT INTO care_items(
                             profile, title, interval_days, last_done_at,
@@ -14752,6 +14885,9 @@ class SessionStore:
                             created_key or now,
                             str(raw.get("updated_at") or now)[:40],
                         ),
+                    )
+                    self._record_import_row_origin(
+                        "care_items", cursor.lastrowid, raw.get("id")
                     )
                     care_items_imported += 1
 
@@ -15233,7 +15369,7 @@ class SessionStore:
                         ).fetchone()
                     if duplicate is not None:
                         continue
-                    self._conn.execute(
+                    cursor = self._conn.execute(
                         """
                         INSERT INTO conditions(
                             profile, name, icd10, diagnosed_at, status,
@@ -15249,6 +15385,9 @@ class SessionStore:
                             created_key or now,
                             str(raw.get("updated_at") or now)[:40],
                         ),
+                    )
+                    self._record_import_row_origin(
+                        "conditions", cursor.lastrowid, raw.get("id")
                     )
                     conditions_imported += 1
 
@@ -26521,6 +26660,18 @@ class SessionStore:
                 int(reminder_row["appointment_id"] or 0)
                 if reminder_row is not None else 0
             )
+            if linked_appointment:
+                # 系统恢复该预约的待办：与 add_reminder/ensure_reminder
+                # 同口径撤销墓碑，否则取消→恢复待就诊会把它当成
+                # 用户 opt-out 跳过重建（第一百五十二轮 [13]）
+                self._conn.execute(
+                    "DELETE FROM app_state WHERE key = ?",
+                    (f"reminder_deleted_{linked_appointment}",),
+                )
+                self._conn.execute(
+                    "DELETE FROM app_state WHERE key = ?",
+                    (f"reminder_deleted_plan_{linked_appointment}",),
+                )
             chain_rows = self._conn.execute(
                 """
                 WITH RECURSIVE chain(id) AS (
