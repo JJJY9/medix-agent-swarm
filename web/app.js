@@ -22395,6 +22395,14 @@ async function send(question, composerSubmit = false) {
       } catch {
         // 忽略
       }
+      try {
+        // 会话已有落库消息：fresh 标记不能再证明「创建时为空」，
+        // 否则重试的同文本问答会被旧历史误判为已落库
+        // （第一百四十八轮 [9]）
+        safeSessionRemove(freshSessionMarkKey(sessionId));
+      } catch {
+        // 忽略
+      }
       // 从备份槽恢复并重发的同一主诉：成功后同样清掉，否则下次
       // 打开会话又会被当成「上次中断的主诉」诱发重复会诊
       clearOtherSessionInflight(sessionId, question);
