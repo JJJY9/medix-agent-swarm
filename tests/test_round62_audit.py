@@ -242,13 +242,13 @@ def test_moved_appointment_restored_without_stealing_twin(store):
     doomed = next(r for r in rows if r[2] == "复诊1")
     store.update_appointment_partial(movable[0], profile="爸爸")
     store.delete_appointment(doomed[0])
-    # 同秒孪生无法区分改挂与改名同化：按归属优先补回被删的复诊1，
-    # 改挂行可能保留一条旧版本副本（宁重复勿丢记录）
-    assert store.import_data(backup).get("appointments") == 2
+    # 第一百五十四轮 [3]：行级来源确定改挂行归属，按归属补回被删的
+    # 复诊1，不再补插改挂行的编辑前旧副本
+    assert store.import_data(backup).get("appointments") == 1
     final = _appointment_rows(store)
     titles = sorted((r[1], r[2], r[3]) for r in final)
     assert ("爸爸", "复诊1", "n1") in titles
-    assert len([row for row in titles if row[1] == "复诊0"]) == 2
+    assert len([row for row in titles if row[1] == "复诊0"]) == 1
     assert store.import_data(backup).get("appointments") == 0
 
 

@@ -3479,6 +3479,11 @@ async function startNewSession() {
   // 接管后旧的打开请求已作废：在途标志必须同步清除，否则提交
   // 会被永久拒绝（第一百四十六轮 [3]）
   sessionOpenInFlight = false;
+  try {
+    safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+  } catch {
+    // 隐私模式忽略
+  }
   // 新建会话：上一条会话的在途落库标记不再适用于新会话
   clearInflightPersisted();
   // 让提交等待建会话落定：否则等待期间回车会把问题写进旧会话
@@ -5404,6 +5409,13 @@ async function openSession(id) {
   );
   const seq = ++openSessionSeq;
   sessionOpenInFlight = true;
+  // 上一次打开失败可能留下在途草稿标记：新一次打开开始时清除，
+  // 避免被无关的草稿结算消费（第一百五十四轮 [15]）
+  try {
+    safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+  } catch {
+    // 隐私模式忽略
+  }
 
   try {
     const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/messages?limit=200`);
@@ -5532,6 +5544,13 @@ async function openSession(id) {
     els.input.focus();
     return true;
   } catch (err) {
+    // 打开失败：清掉在途草稿标记，防止残留标记跳过之后无关会话
+    // 的草稿归属结算（第一百五十四轮 [15]）
+    try {
+      safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+    } catch {
+      // 隐私模式忽略
+    }
     if (seq !== openSessionSeq || busy) return false;
     closeHistory();
     const failedCurrent = id === (sessionId || '');
@@ -5725,6 +5744,11 @@ function clearCurrentSession() {
   const abandonedSession = sessionId;
   openSessionSeq += 1;
   sessionOpenInFlight = false;
+  try {
+    safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+  } catch {
+    // 隐私模式忽略
+  }
   setPendingSessionReset(false);
   consumeDeepLink();
   sessionId = null;
@@ -5747,6 +5771,11 @@ function clearDeletedSession(id, notice = '') {
   if (!id || sessionId !== id) return false;
   openSessionSeq += 1;
   sessionOpenInFlight = false;
+  try {
+    safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+  } catch {
+    // 隐私模式忽略
+  }
   clearInflightPersisted();
   setPendingSessionReset(false);
   consumeDeepLink();
@@ -23952,6 +23981,20 @@ function settleDraftForSession(targetId, sessionProfile = '') {
     // openSession 会在切换 sessionId 之前调用本函数，此时
     // sessionId 仍是旧会话，可区分「打开同一会话」与「切换到别的」
     if (target !== (sessionId || '')) {
+      if (els.input.value.trim() && !sessionId) {
+        // 本页没有当前会话：输入框文本是唯一副本，不能按旧版
+        // 残留草稿清空；目标会话带档案时按未归属草稿要求确认
+        // （第一百五十四轮 [12]）
+        if (sessionProfile && !safeSessionGet(DRAFT_PROFILE_KEY)) {
+          try {
+            safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+            draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+          } catch {
+            // 隐私模式忽略
+          }
+        }
+        return;
+      }
       if (els.input.value.trim() && sessionId) {
         // 200ms 保存防抖窗口内切换会话：输入框文本是唯一副本，
         // 按原会话暂存，返回时由 consumeDeferredDraftForSession

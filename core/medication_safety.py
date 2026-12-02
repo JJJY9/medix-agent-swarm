@@ -563,6 +563,13 @@ _MEDICATION_VERBS = (
 )
 #: 本身也是普通词语的药名，短别名需要用药语境才认定
 _AMBIGUOUS_SHORT_ALIASES = {"安定"}
+#: 否定既往用药后同句/邻句的拟用询问（没吃过布洛芬，想吃一片
+#: 可以吗）：按拟用参与相互作用（第一百五十四轮 [7]）
+_INTENT_USE_SUFFIX = re.compile(
+    r"(?:能不能|可以|可不可以|能否|可否|想吃|想用|准备吃|打算吃|"
+    r"要吃|今天吃|吃一次|吃一片|吃一颗|用一片|需要吃|该不该吃|"
+    r"是否能吃|能服用)"
+)
 _NEGATED_USE_PREFIX = re.compile(
     r"(?:没有|没吃|没喝|没在吃|没再吃|未用|未服|未|否认|并非|无需|"
     # 「要不要/用不用/需不需要/吃不吃」是 A-not-A 问句：不能把后半
@@ -2272,7 +2279,12 @@ def _alias_matches(text: str, alias: str) -> bool:
                     and not _bracket_stop_is_recent(suffix)
                 )
                 or _STOPPED_USE_PREFIX_EN.search(prefix)
-                or _negated_use_prefix_matches(prefix)
+                # 否定既往用药后紧跟拟用询问（没吃过布洛芬，想吃一片
+                # 可以吗）仍按拟用参与相互作用（第一百五十四轮 [7]）
+                or (
+                    _negated_use_prefix_matches(prefix)
+                    and not _INTENT_USE_SUFFIX.search(long_suffix)
+                )
                 or _PAST_USE_PREFIX.search(prefix)
                 or _PAST_USE_PREFIX_EN.search(prefix)
                 or _NEGATED_USE_PREFIX_EN.search(prefix)
@@ -2373,7 +2385,12 @@ def _alias_matches(text: str, alias: str) -> bool:
                 and not _bracket_stop_is_recent(suffix)
             )
             or _PAST_USE_SUFFIX.search(suffix)
-            or _negated_use_prefix_matches(prefix)
+            # 否定既往用药后紧跟拟用询问（没吃过布洛芬，想吃一片
+            # 可以吗）仍按拟用参与相互作用（第一百五十四轮 [7]）
+            or (
+                _negated_use_prefix_matches(prefix)
+                and not _INTENT_USE_SUFFIX.search(long_suffix)
+            )
             or (
                 _PAST_USE_PREFIX.search(prefix)
                 and not (

@@ -277,6 +277,10 @@ def _same_negated_symptom(symptom: str, negated: str) -> bool:
         return (
             "烧" in negated or "发热" in negated or "体温" in negated
         )
+    if symptom in ("抽", "抽搐", "惊厥"):
+        # 抽搐/惊厥同义：「惊厥没有了，今天又抽了」是复发
+        # （第一百五十四轮 [2]）
+        return "抽" in negated or "惊厥" in negated
     if symptom in ("犯", "发作", "出现"):
         return True
     return symptom in negated
@@ -321,7 +325,10 @@ def _trailing_negation_in_clause(
         r"(?:\s|开始|有一点点|有点点|有点|有些|有一点|有点儿|稍微|略微|隐隐(?:地)?|"
         r"微微|似乎|好像|感觉|觉得|还是|依然|仍然|地)*"
         r"(?:作)?(?P<sym>疼|痛|犯|发作|出现|咳嗽|咳|喘|发烧|发热|"
-        r"出血|晕|吐|拉稀|腹泻|肿|麻)",
+        r"出血|晕|吐|拉稀|腹泻|肿|麻|抽搐|"
+        # 「抽搐没有了，现在还在抽」：裸「抽」需排除抽血/抽烟
+        # （第一百五十四轮 [2]）
+        r"抽(?!血|烟|签|奖|查|身|空|时|动|屉|水))",
         follow,
     )
     if recurrence is not None:
@@ -355,7 +362,8 @@ def _trailing_negation_in_clause(
     # （第一百三十七轮 [1]）
     continuous = re.search(
         r"(?:还|还是|仍然|依然|仍在|一直|持续|继续)\s*(?:在)?\s*"
-        r"(?P<sym>疼|痛|发烧|发热|低烧|高烧|烧|咳|喘|出血|晕|吐|肿|麻)"
+        r"(?P<sym>疼|痛|发烧|发热|低烧|高烧|烧|咳|喘|出血|晕|吐|肿|麻|"
+        r"抽搐|抽(?!血|烟|签|奖|查|身|空|时|动|屉|水))"
         r"|(?:疼|痛)得(?:厉害|受不了|直冒汗|睡不着)"
         r"|越来越(?:疼|痛)",
         follow,
@@ -432,7 +440,10 @@ _DYSPNEA_VARIANT_RE = re.compile(
 _HEMORRHAGE_VARIANT_RE = re.compile(
     r"(?P<verb>吐|呕|咯|咳)(?:出|了|过|起来)?\s*"
     r"(?:[0-9一二两三四五六七八九十半]+|好几|几)?\s*"
-    r"(?:口|次|点|些)?\s*血"
+    r"(?:[大小]?口|次|点|些)?\s*"
+    # 量词与「血」之间允许 鲜/大 等修饰（吐了一口鲜血/咳出两口鲜血
+    # /吐了一大口血，第一百五十四轮 [4]）
+    r"(?:鲜|大|红|暗|量|很多|大量)?\s*血"
 )
 
 #: 胸部压榨感/闷痛的修饰变体（胸口像压了块石头）不在此处理：
@@ -632,7 +643,7 @@ def _pregnancy_evidence(text: str) -> bool:
         # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉情态词
         # （没能保住/没能够保住/没保得住）与「有」：否则「没有保住」
         # 会回溯匹配单个「没」，整段仍被剥离（第一百五十一轮 [6]）
-        r"(?:(?:没有|没)(?!\s*(?:(?:有|能|能够|可以|成功|办法|法)\s*){0,3}"
+        r"(?:(?:没有|没)(?!\s*[^，。；]{0,8}"
         r"(?:保住|保得住|孕囊|胎囊|胎心|胎芽|看到|见|查出|宫外孕))"
         r"|不是|是月经|是例假)",
         "",
@@ -756,6 +767,12 @@ _PREGNANCY_BLEEDING_RE = re.compile(
     # 裸「见血」必须带「了/啦」：一针见血/见血封喉/见血就晕不是
     # 出血描述（第一百一十五轮 [17]）
     r"|见红|见(?:到)?血(?:了|啦)"
+)
+
+#: 出血性病名中的「出血/血肿」是疾病名称，不是症状描述
+#: （脑出血是什么病，第一百五十四轮 [8]）
+_HEMORRHAGE_DIAGNOSIS_NAME_RE = re.compile(
+    r"(?:脑|颅内|脑内|蛛网膜下腔)出血|(?:硬膜下|硬膜外|硬膜)血肿|脑挫裂伤"
 )
 
 #: 口语出血表述：「阴道流了一点血」「有少量血」「内裤上有点血」
@@ -906,6 +923,10 @@ def _has_pregnancy_bleeding(text: str) -> bool:
             _pregnancy_term_positive(text, term)
             for term in PREGNANCY_TERMS
         )
+        # 停经/月经推迟/验孕阳性同样是妊娠语境：褐色/粉色分泌物
+        # 在这类早孕/宫外孕场景同样是急症（第一百五十四轮 [1]）
+        or _recent_amenorrhea_positive(text)
+        or _pregnancy_evidence(text)
     ):
         for discharge_pattern in (
             r"(?:褐色|粉色|咖啡色|暗红色|血性)(?:的)?分泌物",
@@ -1131,6 +1152,7 @@ def _generic_bleeding_positive(text: str) -> bool:
 
 def _colloquial_bleeding_positive(text: str) -> bool:
     """口语出血表述（流了一点血/有少量血/血丝等）是否阳性。"""
+    text = _HEMORRHAGE_DIAGNOSIS_NAME_RE.sub("", str(text or ""))
     for match in _COLLOQUIAL_BLEEDING_RE.finditer(text):
         span = match.group(0)
         if _bleeding_jianxue_idiom(text, match.start(), span):
@@ -1398,7 +1420,7 @@ def _is_negated(prefix: str, suffix: str = "") -> bool:
     # 仍需排查宫外孕/先兆流产（第一百轮 [1]）
     if _NEGATION_PATTERN.search(prefix):
         return True
-    enum_negated = _enum_negated(prefix)
+    enum_negated = _enum_negated(prefix, suffix)
     if enum_negated and suffix:
         if _post_modifier_positive(suffix):
             return False
@@ -1583,7 +1605,7 @@ def _post_modifier_positive(suffix: str) -> bool:
     return _POST_QUANTITY_RE.search(suffix) is not None
 
 
-def _enum_negated(prefix: str) -> bool:
+def _enum_negated(prefix: str, suffix: str = "") -> bool:
     """否定词是否以枚举形式覆盖到前缀末尾（含「和/、/及」连接）。"""
     match = _ENUM_NEGATION_PATTERN.search(prefix)
     if not match:
@@ -1624,8 +1646,11 @@ def _enum_negated(prefix: str) -> bool:
         # 天抽搐了」「无发热、宝宝今晨发烧了」同样是新分句
         # （第一百五十二轮 [4]）
         subject_stripped = re.sub(
-            r"^(?:我|本人|患者|病人|患儿|宝宝|孩子|小孩|娃|老人|"
-            r"老爷子|老太太|他|她)\s*",
+            r"^(?:(?:我(?:的)?(?:妈妈|母亲|妈|爸爸|父亲|爸|奶奶|爷爷|"
+            r"外婆|外公|爱人|老婆|老公|家属|亲人|家人))|"
+            r"(?:妈妈|母亲|爸爸|父亲|奶奶|爷爷|外婆|外公|家属|亲人)|"
+            r"(?:我|本人|患者|病人|患儿|宝宝|孩子|小孩|娃|老人|"
+            r"老爷子|老太太|他|她))\s*",
             "",
             text_item,
         )
@@ -1634,7 +1659,15 @@ def _enum_negated(prefix: str) -> bool:
         )
         if subject_stripped != text_item and not subject_stripped.strip():
             # 末尾枚举项只有主语（「无发热、宝宝」）：主语之后就是
-            # 被匹配的短语本身，属于新的分句（第一百五十三轮 [1]）
+            # 被匹配的短语本身，属于新的分句（第一百五十三轮 [1]）；
+            # 短语后紧跟明确否认（已排除/未见）时仍按否定
+            # （第一百五十四轮 [5]）
+            if suffix and re.match(
+                r"\s*(?:已|已经|均)?\s*(?:排除|除外|未见|未出现|"
+                r"没发现|不存在|不明显|阴性|缓解|好了|停了|没有了)",
+                suffix,
+            ):
+                return True
             return False
         if subject_stripped.startswith(
             # 顿号后接时间/顺序词是新分句：「无咳嗽、今天抽搐了」
@@ -1845,7 +1878,8 @@ _DEFINITION_PREFIX_RE = re.compile(
 )
 #: 特征/信息型问句：X有哪些症状（前缀是症状时保留）
 _FEATURE_QUESTION_RE = re.compile(
-    r"(?:有哪些(?:症状|表现|原因|危害)|有什么(?:症状|表现|危害))"
+    r"(?:有哪些(?:症状|表现|原因|危害|前兆|征兆|先兆)|"
+    r"有什么(?:症状|表现|危害|前兆|征兆|先兆))"
 )
 #: 「X是什么原因/怎么回事」只去掉疑问尾巴，保留症状描述
 _CAUSE_TAIL_RE = re.compile(
@@ -2130,7 +2164,7 @@ def _pregnancy_term_positive(text: str, term: str) -> bool:
         # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉情态词
         # （没能保住/没能够保住/没保得住）与「有」：否则「没有保住」
         # 会回溯匹配单个「没」，整段仍被剥离（第一百五十一轮 [6]）
-        r"(?:(?:没有|没)(?!\s*(?:(?:有|能|能够|可以|成功|办法|法)\s*){0,3}"
+        r"(?:(?:没有|没)(?!\s*[^，。；]{0,8}"
         r"(?:保住|保得住|孕囊|胎囊|胎心|胎芽|看到|见|查出|宫外孕))"
         r"|不是|是月经|是例假)",
         text,
@@ -2571,7 +2605,19 @@ def _clean_complaint_clause(
     feature = _FEATURE_QUESTION_RE.search(clause)
     if feature:
         prefix = clause[: feature.start()].strip(" ，,、")
-        if _is_red_flag_text(prefix) or (
+        # 病名 + 问句是科普（脑出血有哪些症状/有什么前兆），
+        # 不是患者主诉（第一百五十四轮 [8]）
+        diagnosis_science = bool(
+            _HEMORRHAGE_DIAGNOSIS_NAME_RE.search(prefix)
+            and not _has_patient_subject(prefix)
+            and not any(
+                marker in prefix for marker in _FAMILY_HISTORY_MARKERS
+            )
+            and _COURSE_MARKER_RE.search(prefix) is None
+        )
+        if (
+            _is_red_flag_text(prefix) and not diagnosis_science
+        ) or (
             _has_fever(prefix)
             and (
                 _fever_patient_evidence(prefix)

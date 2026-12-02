@@ -1105,11 +1105,12 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             return 24 / count
     weekday_range = re.search(
         # 工作日区间：每周一至周五/每周1-5（第一百五十一轮 [11]）；
-        # 区间后接「次」是次数区间（每周1-5次），不能当星期跨度
-        # （第一百五十二轮 [9]）
+        # 区间后接「次」是次数区间（每周1-5次），接「天/日」是每周
+        # 天数区间（每周5-6天），都不能当星期跨度（第一百五十二轮
+        # [9]、第一百五十四轮 [11]）
         r"每(?:周|星期|礼拜)\s*(?:周|星期|礼拜)?\s*"
         r"([一二三四五六日天\d])\s*(?:至|到|~|～|—|－|-)\s*"
-        r"(?:周|星期|礼拜)?\s*([一二三四五六日天\d])(?!\s*次)",
+        r"(?:周|星期|礼拜)?\s*([一二三四五六日天\d])(?!\s*(?:次|天|日))",
         text,
     )
     if weekday_range:
@@ -5889,8 +5890,10 @@ class SessionStore:
                                     continue
                             else:
                                 # 第一百五十一轮写入的纯数字侧车：
-                                # 仅当该行的导入来源包含当前备份源时
-                                # 采纳（升级兼容，第一百五十三轮 [5]）
+                                # 仅当该行的导入来源包含当前备份源，且
+                                # 当前备份同 raw id 记录的内容指纹与
+                                # 本地行一致时才采纳（升级兼容，
+                                # 第一百五十三轮 [5]、第一百五十四轮 [9]）
                                 if not current_source:
                                     continue
                                 if legacy_origin_map is None:
@@ -5902,7 +5905,42 @@ class SessionStore:
                                     or []
                                 ):
                                     continue
-                                raw_text = str(origin_row["value"])
+                                try:
+                                    raw_value = int(
+                                        str(origin_row["value"])
+                                    )
+                                except (TypeError, ValueError):
+                                    continue
+                                if backup_contents:
+                                    expected_fp = backup_contents.get(
+                                        raw_value
+                                    )
+                                    if expected_fp is None:
+                                        continue
+                                    try:
+                                        local_row = self._conn.execute(
+                                            f"SELECT"
+                                            f" {', '.join(content_columns)}"
+                                            f" FROM {table} WHERE id = ?",
+                                            (local_key,),
+                                        ).fetchone()
+                                        if local_row is None:
+                                            continue
+                                        local_fp = (
+                                            self._db_content_fingerprint(
+                                                local_row,
+                                                content_columns,
+                                            )
+                                        )
+                                        if tuple(local_fp) != tuple(
+                                            expected_fp
+                                        ):
+                                            continue
+                                    except Exception:
+                                        # 内容列含表达式或旧库字段缺失：
+                                        # 保守跳过迁移
+                                        continue
+                                raw_text = str(raw_value)
                             cache[local_key] = int(raw_text)
                         except (TypeError, ValueError):
                             continue
@@ -8577,6 +8615,12 @@ class SessionStore:
                 # 候选就是本备份行被改挂/编辑后的存活版本（同源主键 +
                 # 编辑痕迹 + 尾字段命中）：不能归因给同秒兄弟
                 # （第一百零八轮 [7]）
+                return False
+            origin_raw = _row_raw_origin(candidate)
+            if origin_raw is not None and origin_raw == raw_id:
+                # 行级来源记录证明候选就是本备份行的存活行（含改挂
+                # 到另一档案）：不能归因给同秒兄弟
+                # （第一百五十四轮 [3]）
                 return False
             wanted = _normalize_profile_name(candidate_profile)
             created_key = str(created_at_value or "")
@@ -16940,7 +16984,8 @@ class SessionStore:
                 ).fetchone()
                 if followup_reminder_id and visit_row is not None:
                     reminder_row = self._conn.execute(
-                        "SELECT profile, done, appointment_id"
+                        "SELECT profile, done, appointment_id,"
+                        " note, due_at"
                         " FROM reminders WHERE id = ?",
                         (int(followup_reminder_id),),
                     ).fetchone()
@@ -16976,6 +17021,51 @@ class SessionStore:
                         # 已被清理：不能写回就诊链接，避免悬空/跨患者
                         # 引用或无主的重复待办被就诊认领
                         followup_reminder_id = 0
+                    if (
+                        followup_reminder_id
+                        and not followup_appointment_id
+                        and reminder_owner == 0
+                        and reminder_row is not None
+                        and visit_row is not None
+                    ):
+                        # 仅提醒链接（fa=0 + 脱钩提醒）：本地就诊可能
+                        # 已被改期，旧备份的计划日与当前复诊日不一致
+                        # 时不能把旧提醒挂回（第一百五十四轮 [10]）
+                        plan_match = _AUTO_REMINDER_PLAN_RE.match(
+                            str(reminder_row["note"] or "").strip()
+                        )
+                        plan_day = (
+                            plan_match.group(1)
+                            if plan_match is not None else ""
+                        )
+                        if not plan_day:
+                            try:
+                                plan_day = (
+                                    datetime.strptime(
+                                        str(
+                                            reminder_row["due_at"] or ""
+                                        )[:10],
+                                        "%Y-%m-%d",
+                                    ) + timedelta(days=1)
+                                ).strftime("%Y-%m-%d")
+                            except (ValueError, TypeError):
+                                plan_day = ""
+                        local_day = str(
+                            visit_row["next_followup_date"] or ""
+                        )[:10]
+                        if plan_day and local_day and plan_day != local_day:
+                            # 旧计划提醒不再挂回；本次导入的脱钩副本
+                            # 延后到链接写回后按引用清理（其它就诊
+                            # 共享时保留），避免留下无主 pending 待办
+                            # （第一百五十四轮 [10]）
+                            if (
+                                followup_reminder_id
+                                in imported_reminder_ids
+                            ):
+                                deferred_orphan_reminders.append(
+                                    int(followup_reminder_id)
+                                )
+                            followup_reminder_id = 0
                 appt_row = (
                     self._conn.execute(
                         "SELECT profile, status, scheduled_at,"
@@ -17560,47 +17650,95 @@ class SessionStore:
                                 (dup_id, int(visit_id)),
                             ).fetchone()
                             if other_link is None:
+                                # 只删除本次导入插入或备份谱系提醒：
+                                # 用户在该预约上手工建的提醒不能被
+                                # 另一份备份静默删除（第一百五十四轮
+                                # [14]，与第一百五十轮 [11] 同口径）
+                                try:
+                                    visit_origin_map = (
+                                        (
+                                            getattr(
+                                                self,
+                                                "_import_provenance",
+                                                None,
+                                            ) or {}
+                                        ).get("origins") or {}
+                                    ).get("reminders") or {}
+                                    visit_lineage_ids = {
+                                        int(origin_key)
+                                        for origin_key in visit_origin_map
+                                        if str(origin_key).isdigit()
+                                        and int(origin_key) > 0
+                                    }
+                                except (TypeError, ValueError):
+                                    visit_lineage_ids = set()
+                                removable_ids = {
+                                    int(inserted_id)
+                                    for inserted_id in inserted_reminder_ids
+                                } | visit_lineage_ids
                                 doomed = [
                                     int(row["id"])
                                     for row in self._conn.execute(
-                                        "SELECT id FROM reminders"
+                                        "SELECT id, title, note"
+                                        " FROM reminders"
                                         " WHERE done = 0"
                                         " AND appointment_id = ?",
                                         (dup_id,),
                                     ).fetchall()
+                                    if int(row["id"]) in removable_ids
+                                    or "复诊" in str(row["title"] or "")
+                                    or "复查" in str(row["title"] or "")
+                                    or re.search(
+                                        r"\d{4}-\d{2}-\d{2}",
+                                        str(row["note"] or ""),
+                                    ) is not None
                                 ]
-                                self._conn.execute(
-                                    "DELETE FROM reminders"
-                                    " WHERE done = 0"
-                                    " AND appointment_id = ?",
-                                    (dup_id,),
-                                )
-                                for doomed_id in doomed:
-                                    # 被删提醒若仍被其它就诊引用（遗留
-                                    # 共享链接），同步清空引用避免悬空
-                                    # （第一百一十二轮 [12]）
-                                    self._conn.execute(
-                                        "UPDATE visit_records"
-                                        " SET followup_reminder_id = 0"
-                                        " WHERE followup_reminder_id = ?",
-                                        (doomed_id,),
+                                if doomed:
+                                    doomed_places = ",".join(
+                                        "?" for _ in doomed
                                     )
+                                    self._conn.execute(
+                                        f"DELETE FROM reminders"
+                                        f" WHERE done = 0"
+                                        f" AND id IN ({doomed_places})",
+                                        tuple(doomed),
+                                    )
+                                    for doomed_id in doomed:
+                                        # 被删提醒若仍被其它就诊引用
+                                        # （遗留共享链接），同步清空引用
+                                        # 避免悬空（第一百一十二轮 [12]）
+                                        self._conn.execute(
+                                            "UPDATE visit_records"
+                                            " SET followup_reminder_id = 0"
+                                            " WHERE followup_reminder_id = ?",
+                                            (doomed_id,),
+                                        )
                             # 仍被其它就诊链接的预约是它的复诊计划：
                             # 保留提醒与引用，只剥离本就诊的归属标记
-                            # （第一百一十三轮 [14]）
-                            self._conn.execute(
-                                "UPDATE appointments SET owner_visit_id = 0,"
-                                " note = ?, updated_at = ? WHERE id = ?",
-                                (
-                                    re.sub(
-                                        r"由就诊记录 #\d+ 自动创建",
-                                        "",
-                                        str(dup_owned["note"] or ""),
-                                    ).strip()[:300],
-                                    now,
-                                    dup_id,
-                                ),
-                            )
+                            # （第一百一十三轮 [14]）。只改写本备份带来
+                            # 的预约：本地标记扫描带入的既有预约不在
+                            # 备份中（第一百五十四轮 [14]）
+                            visit_backup_appt_ids = set(
+                                imported_appointment_ids
+                            ) | {
+                                int(mapped_id)
+                                for mapped_id in raw_appointment_id_map.values()
+                                if int(mapped_id) > 0
+                            }
+                            if dup_id in visit_backup_appt_ids:
+                                self._conn.execute(
+                                    "UPDATE appointments SET owner_visit_id = 0,"
+                                    " note = ?, updated_at = ? WHERE id = ?",
+                                    (
+                                        re.sub(
+                                            r"由就诊记录 #\d+ 自动创建",
+                                            "",
+                                            str(dup_owned["note"] or ""),
+                                        ).strip()[:300],
+                                        now,
+                                        dup_id,
+                                    ),
+                                )
                     if (
                         not followup_appointment_id
                         and restored_reminder
