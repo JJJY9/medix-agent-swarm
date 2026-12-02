@@ -2208,6 +2208,13 @@ def _clean_complaint_clause(
                     "大汗", "冷汗",
                 )
             )
+            or (
+                # 并写多症状（抽搐吐白沫）是真实病程描述；带并列连接
+                # 词的多症状是科普罗列（什么是胸痛和呼吸困难）
+                # （第一百五十一轮 [8] 与 round67 契约）
+                _definition_multi_symptom(rest)
+                and re.search(r"和|及|与|、|或者|以及", rest) is None
+            )
             or _has_head_trauma(rest)
             or (help_follows and _is_red_flag_text(rest))
             # 「什么是抽搐？已经抽了五分钟了」：后置分句的病程/严重度

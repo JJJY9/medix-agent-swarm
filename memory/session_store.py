@@ -5812,6 +5812,38 @@ class SessionStore:
             state[identity] = claimed
             return candidate
 
+        def _row_raw_origin(candidate: int) -> Optional[int]:
+            """候选行由哪条备份原始主键导入创建（无记录时 None）。
+
+            导入时逐行记录来源（app_state 侧车键）：同秒孪生「删一
+            改一」后，只有来源恰为当前备份行的候选才能自认领；历史
+            库无记录时返回 None，沿用旧宽策略兼容
+            （第一百五十一轮 [3]）。
+            """
+            cache_key = (table, "__raw_origins__")
+            cache = state.get(cache_key)
+            if cache is None:
+                cache = {}
+                try:
+                    for origin_row in self._conn.execute(
+                        "SELECT key, value FROM app_state"
+                        " WHERE key LIKE ?",
+                        (f"import_raw_origin:{table}:%",),
+                    ).fetchall():
+                        try:
+                            local_key = int(
+                                str(origin_row["key"]).rsplit(":", 1)[1]
+                            )
+                            cache[local_key] = int(
+                                str(origin_row["value"])
+                            )
+                        except (TypeError, ValueError):
+                            continue
+                except sqlite3.Error:
+                    cache = {}
+                state[cache_key] = cache
+            return cache.get(int(candidate))
+
         def _cross_profile_twin_candidate() -> Optional[int]:
             """本行在原档案已无存活行时，可互换认领的跨档案同秒孪生。
 
@@ -9245,6 +9277,10 @@ class SessionStore:
                 if (
                     claim_row == raw_id
                     and _same_backup_origin()
+                    # 行级来源记录明确指向另一条备份行时不能自认领：
+                    # 同秒孪生「删一改一」后本地号行是兄弟的存活行
+                    # （第一百五十一轮 [3]）
+                    and _row_raw_origin(claim_row) in (None, raw_id)
                     # 同秒同内容孪生尾字段不命中本行时，主键相等只是
                     # 撞号：未编辑的同号行是兄弟备份记录的存活行，
                     # 不能凭同源自认领（第一百零四轮 [4]）；导出后
@@ -9268,12 +9304,11 @@ class SessionStore:
                                     # 标题相同也不改判（第一百四十五
                                     # 轮 [7]）
                                     sibling_tail_evidence
-                                    # 本行非 note 尾签名在同秒同档案兄弟
-                                    # 中不唯一时归属无法判别，不能凭同源
-                                    # 自认领，按被删记录补回
-                                    # （第一百五十一轮 [3]）
-                                    or not _tail_signature_unique_for_row(
-                                        raw_id
+                                    or (
+                                        not _tail_signature_unique_for_row(
+                                            raw_id
+                                        )
+                                        and not _soft_matches(claim_row)
                                     )
                                 )
                                 and not _note_edit_related(
@@ -12225,6 +12260,33 @@ class SessionStore:
             result["profiles"] = new_profiles
         return result if changed else data
 
+    def _record_import_row_origin(
+        self, table: str, local_id: Any, raw_id: Any
+    ) -> None:
+        """记录导入插入行的备份原始主键（同秒孪生归属的最强证据）。
+
+        侧车键与导入同一事务写入；历史库没有记录时读取方按旧宽策略
+        兼容（第一百五十一轮 [3]）。
+        """
+        try:
+            local_value = int(local_id)
+            raw_value = int(raw_id)
+        except (TypeError, ValueError):
+            return
+        if local_value <= 0 or raw_value <= 0:
+            return
+        try:
+            self._conn.execute(
+                "INSERT INTO app_state(key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (
+                    f"import_raw_origin:{table}:{local_value}",
+                    str(raw_value),
+                ),
+            )
+        except sqlite3.Error:
+            pass
+
     def import_data(
         self, data: Any, max_sessions: int = 100000
     ) -> Dict[str, int]:
@@ -13339,6 +13401,9 @@ class SessionStore:
                             ),
                         )
                         actual_id = int(cursor.lastrowid)
+                        self._record_import_row_origin(
+                            "medications", actual_id, raw.get("id")
+                        )
                         medications_imported += 1
                     try:
                         raw_id = int(raw.get("id"))
@@ -13721,6 +13786,9 @@ class SessionStore:
                             ),
                         )
                         vaccination_id = int(cursor.lastrowid)
+                        self._record_import_row_origin(
+                            "vaccinations", vaccination_id, raw_id
+                        )
                         vaccinations_imported += 1
                     if raw_id > 0 and vaccination_id > 0:
                         raw_vaccination_id_map[raw_id] = vaccination_id
@@ -14081,6 +14149,9 @@ class SessionStore:
                             ),
                         )
                         appointment_id = int(cursor.lastrowid)
+                        self._record_import_row_origin(
+                            "appointments", appointment_id, raw_id
+                        )
                         imported_appointment_ids.add(appointment_id)
                         imported_appointment_raw_notes[appointment_id] = (
                             str(normalized["note"] or "")
@@ -15001,6 +15072,9 @@ class SessionStore:
                     raw_visit_key = _safe_db_id(raw.get("id"))
                     if raw_visit_key and new_visit_id:
                         visit_raw_local_map[raw_visit_key] = new_visit_id
+                        self._record_import_row_origin(
+                            "visit_records", new_visit_id, raw_visit_key
+                        )
                     if new_visit_id and (
                         mapped_followup_appointment_id
                         or raw_followup_reminder
@@ -16631,6 +16705,9 @@ class SessionStore:
                     if new_reminder_id:
                         imported_reminder_ids.add(new_reminder_id)
                         inserted_reminder_ids.add(new_reminder_id)
+                        self._record_import_row_origin(
+                            "reminders", new_reminder_id, reminder_id
+                        )
                     if reminder_id > 0 and new_reminder_id:
                         raw_reminder_id_map[reminder_id] = new_reminder_id
                     if new_reminder_id and repeats_from > 0:
