@@ -21064,7 +21064,9 @@ async function restoreCurrentSession(
           if (message.content !== expectedQuestion) return false;
           if (freshCutoff > 0) {
             const created = Date.parse(
-              String(message.created_at || '').replace(' ', 'T')
+              String(
+                message.timestamp || message.created_at || ''
+              ).replace(' ', 'T')
             );
             if (!Number.isFinite(created) || created < freshCutoff) {
               return false;
@@ -21340,7 +21342,9 @@ function scheduleAbortReconcile(
   let secondTimer = 0;
   setTimeout(async () => {
     if (!busy && sessionId === session) {
-      await restoreCurrentSession(question, baselineMessageId);
+      await restoreCurrentSession(
+        question, baselineMessageId, false, startedAt
+      );
       if (inflightReconciledThisRestore) {
         // 首次对账已确认落库并剥离输入框：用户在 1.2s~3.5s 之间
         // 重新输入同一问题准备重问，第二次对账不能再次剥离
@@ -21349,9 +21353,11 @@ function scheduleAbortReconcile(
       }
     }
   }, 1200);
-  secondTimer = setTimeout(() => {
+  secondTimer = setTimeout(async () => {
     if (!busy && sessionId === session) {
-      restoreCurrentSession(question, baselineMessageId);
+      await restoreCurrentSession(
+        question, baselineMessageId, false, startedAt
+      );
     }
   }, 3500);
 }
@@ -24459,7 +24465,9 @@ function restoreInflightForOpenSession(targetId, messages) {
         if (message.role !== 'user') return false;
         if (String(message.content || '').trim() !== question) return false;
         const created = Date.parse(
-          String(message.created_at || '').replace(' ', 'T')
+          String(
+            message.timestamp || message.created_at || ''
+          ).replace(' ', 'T')
         );
         if (!Number.isFinite(created) || created < inflightCutoff) {
           return false;

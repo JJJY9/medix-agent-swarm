@@ -1781,19 +1781,32 @@ _RESTART_USE_CORE = re.compile(
 
 def _restart_tail_is_other(tail: str, alias_lower: str) -> bool:
     """续用宾语是否是另一种药/非药物对象（True=他药）。"""
+    # 中文分数必须最先剥离：否则通用剂量分支先吃掉「四」，
+    # 只剩「分之一片」被当成他药（第一百五十轮 [2]）
     tail = re.sub(
-        r"^[0-9一二两三四五六七八九十半几]+\s*"
+        r"^[一二两三四五六七八九十]+分之[一二三四五六七八九十]+"
+        r"\s*(?:片|粒|丸)?\s*",
+        "",
+        tail,
+    )
+    tail = re.sub(
+        r"^[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?"
+        r"(?:\s*[/／]\s*[0-9一二三四五六七八九十]+)?\s*"
         r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
-        r"颗|枚|贴|吸)\s*",
+        r"颗|枚|贴|吸)?\s*",
         "",
         tail,
         flags=re.IGNORECASE,
     )
+    tail = re.sub(r"^(?:一|两|二|三)?片半\s*", "", tail)
+    tail = re.sub(r"^半\s*", "", tail)
     tail = re.sub(r"(?:着|呢|啊|呀|吧|了|啦)+$", "", tail).strip()
     tail = re.sub(
         r"(?:起来|下去|上来|下来|上去|上|下)$", "", tail
     ).strip()
-    if not tail:
+    if len(tail) < 2:
+        # 剥离剂量后只剩「半/了/用」等动词残留：是本药续用
+        # （第一百五十轮 [2]）
         return False
     lowered = tail.lower()
     pronoun = re.sub(r"(?:的?药[物片品剂]?)+$", "", lowered).strip()
