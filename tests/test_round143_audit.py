@@ -310,7 +310,8 @@ def test_cancelled_after_reschedule_still_skipped(tmp_path):
 # ---------------------------------------------------------------- [4]
 def test_drift_twin_backup_ids_keep_deleted_record(tmp_path):
     # 漂移库（备份主键 2/3）：删一条、改另一条后重导入必须保留
-    # 被删记录的原始内容，允许额外旧副本（第一百四十三轮 [4]）
+    # 被删记录的原始内容；第一百五十二轮 [3] 起行级来源确定
+    # 编辑行归属，不再补插编辑前旧副本
     src = _store(tmp_path, "s4src")
     try:
         src._now = lambda: T
@@ -340,13 +341,13 @@ def test_drift_twin_backup_ids_keep_deleted_record(tmp_path):
         st._now = lambda: T2
         st.update_reminder(int(row_n1), note="zzz")
         st._now = lambda: T
-        assert st.import_data(copy.deepcopy(backup))["reminders"] == 2
+        assert st.import_data(copy.deepcopy(backup))["reminders"] == 1
         notes = sorted(
             str(r["note"]) for r in st._conn.execute(
                 "SELECT note FROM reminders WHERE title='复查'"
             ).fetchall()
         )
-        assert notes == ["n1", "n2", "zzz"], notes
+        assert notes == ["n2", "zzz"], notes
         assert st.import_data(copy.deepcopy(backup))["reminders"] == 0
     finally:
         st.close()

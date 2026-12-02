@@ -20990,11 +20990,18 @@ async function restoreCurrentSession(
           // 用户在等待期间正在填写补充信息或刚换档：保留草稿与
           // 档案选择，不覆盖表单，下一轮提问新建会话
           setPendingSessionReset(true);
-        } else if (!restoredInflightDraft && !sendInFlight) {
+        } else if (!restoredInflightDraft && sendInFlight) {
+          // 提交瞬间的深链补恢复已确认目标为空会话（首屏恢复失败
+          // 后的重试）：提交期间不能清空用户可见的补充信息与档案，
+          // 但目标已被本次恢复确认为可发送的空会话：标记为已渲染，
+          // 首问留在 ?session= 指定会话里，不能被未知空会话的解绑
+          // 守卫改发新会话（第一百五十二轮 [16]）
+          renderedSessionId = expectedSession;
+          deepLinkReady = true;
+        } else if (!restoredInflightDraft) {
           // 深链指向空会话：清掉本标签页上一患者的草稿/档案，避免把
-          // 旧上下文带进这个会话，然后允许正常发送。提交瞬间的
-          // 补恢复不能清空用户可见的补充信息与档案；消费深链后
-          // 提交仍按当前上下文进行（第一百二十九轮 [9]）
+          // 旧上下文带进这个会话，然后允许正常发送
+          // （第一百二十九轮 [9]）
           applyPatientContext({});
           setActiveProfile(data.profile || '');
           // 深链会话已成功消费、上下文已清理：这是可发送的空会话，
@@ -21501,6 +21508,9 @@ async function send(question, composerSubmit = false) {
         DRAFT_OWNER_KEY,
         pendingSessionReset ? '' : (sessionId || '')
       );
+      if (sessionOpenInFlight) {
+        safeSessionSet(INFLIGHT_READ_DRAFT_KEY, '1');
+      }
     } catch {
       // 隐私模式忽略
     }
@@ -23551,6 +23561,10 @@ const DRAFT_KEY = 'medix.draft';
 let detachedComposerText = '';
 //: 草稿归属的会话：切换/深链打开另一位患者的会话时不能沿用旧草稿
 const DRAFT_OWNER_KEY = 'medix.draft.session';
+//: 历史会话读取在途时输入的主诉标记：归属仍指向旧会话，但
+//: settleDraftForSession 不能把它暂存进旧患者会话
+//: （第一百五十二轮 [10]）
+const INFLIGHT_READ_DRAFT_KEY = 'medix.draft.inflightRead';
 //: 草稿归属的档案：换档后旧患者的主诉不能按新档案提交
 const DRAFT_PROFILE_KEY = 'medix.draft.profile';
 //: 提交瞬间的草稿档案快照：submit 会先清空输入与草稿，send 里
@@ -23848,6 +23862,7 @@ function clearDraft() {
     safeSessionRemove(DRAFT_KEY);
     safeSessionRemove(DRAFT_OWNER_KEY);
     safeSessionRemove(DRAFT_PROFILE_KEY);
+    safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
   } catch {
     // 忽略
   }
@@ -23858,6 +23873,13 @@ function settleDraftForSession(targetId, sessionProfile = '') {
   // 出现在另一位患者的会话页面，更不能按回车写进该会话
   const target = targetId || '';
   const owner = safeSessionGet(DRAFT_OWNER_KEY);
+  if (safeSessionGet(INFLIGHT_READ_DRAFT_KEY) === '1') {
+    // 历史会话读取在途时输入的主诉：不属于正在打开的旧会话，
+    // 保留在输入框由用户在目标会话里确认归属，不能暂存进旧
+    // 患者会话（第一百五十二轮 [10]）
+    safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+    return;
+  }
   // 待重置期间草稿属于即将新建的会话（owner 为空），不是上一位
   // 患者残留：刷新/中止对账经过这里时不能把用户正在写的草稿清掉
   if ((owner === '' || owner === null) && pendingSessionReset) {

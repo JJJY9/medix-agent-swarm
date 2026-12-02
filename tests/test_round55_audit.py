@@ -454,9 +454,10 @@ def test_frontend_round55_guards():
     ]
     assert "if (sendInFlight) {" in open_body
     # 接管放回的文本不被 settleDraftForSession 清掉
+    # （第一百五十二轮 [10] 开头部新增在途读取草稿保留块，窗口放宽）
     settle = app_js[
         app_js.index("function settleDraftForSession"):
-        app_js.index("function settleDraftForSession") + 1200
+        app_js.index("function settleDraftForSession") + 1800
     ]
     assert "detachedComposerText && els.input.value === detachedComposerText" in settle
     # 令牌只在 401 时清除
