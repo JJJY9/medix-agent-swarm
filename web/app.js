@@ -4208,8 +4208,9 @@ async function bulkDelete() {
     if (ids.includes(sessionId) && !busy && !sendInFlight) {
       clearCurrentSession();
     }
-    dropSessionDraftSlots(ids);
-    restoreDeletedDraftTexts(deletedDrafts);
+    if (restoreDeletedDraftTexts(deletedDrafts)) {
+      dropSessionDraftSlots(ids);
+    }
 
     const missing = (data.missing || []).length;
     selectedSessions.clear();
@@ -5862,14 +5863,24 @@ function dropSessionDraftSlots(ids) {
   }
 }
 
+//: 输入框与 /api/chat 请求体的同一上限：合并草稿超过它时不能先塞进
+//: 输入框，否则发送 422 后 restoreComposer 截断会永久丢失尾部
+//: （第一百五十八轮 [15]）
+const DRAFT_INPUT_MAX = 2000;
+
 function restoreDeletedDraftTexts(drafts) {
-  if (!drafts.length) return;
+  if (!drafts.length) return true;
   const joined = drafts.map((draft) => draft.text).join('\n\n');
   const hadDraft = Boolean(els.input.value.trim());
   // 输入框已有草稿时合并而不是丢弃：两段文本都需要用户确认
-  els.input.value = hadDraft
+  let merged = hadDraft
     ? els.input.value.replace(/\s+$/, '') + '\n\n' + joined
     : joined;
+  const clamped = merged.length > DRAFT_INPUT_MAX;
+  if (clamped) {
+    merged = merged.slice(0, DRAFT_INPUT_MAX);
+  }
+  els.input.value = merged;
   autoGrow();
   let currentOwner = '';
   let storedOwner = '';
@@ -5886,6 +5897,7 @@ function restoreDeletedDraftTexts(drafts) {
       .map((draft) => String(draft.profile || ''))
       .filter(Boolean)
   ));
+  const hasUnknown = drafts.some((draft) => !draft.profile);
   let mixed = false;
   let targetProfile = currentOwner;
   if (uniqueProfiles.length > 1) {
@@ -5894,8 +5906,10 @@ function restoreDeletedDraftTexts(drafts) {
   } else if (uniqueProfiles.length === 1) {
     const single = uniqueProfiles[0];
     if (!hadDraft) {
-      targetProfile = single;
-    } else if (!currentOwner || currentOwner !== single) {
+      // 另有未指定档案的草稿并入时，不能整段按唯一档案归属
+      // （第一百五十八轮 [14]）
+      targetProfile = hasUnknown ? '' : single;
+    } else if (!currentOwner || currentOwner !== single || hasUnknown) {
       mixed = true;
     }
   } else if (hadDraft && currentOwner) {
@@ -5922,10 +5936,13 @@ function restoreDeletedDraftTexts(drafts) {
   }
   setVitals(
     'warn',
-    mixed
-      ? '已删除会诊的草稿已并入输入框，含不同档案的文本，请整体改写后再发送'
-      : '已删除会诊的未发送草稿已放回输入框'
+    clamped
+      ? '已删除会诊的草稿超过 2000 字上限，暂存草稿仍保留在本地'
+      : mixed
+        ? '已删除会诊的草稿已并入输入框，含不同档案的文本，请整体改写后再发送'
+        : '已删除会诊的未发送草稿已放回输入框'
   );
+  return !clamped;
 }
 
 async function deleteHistory(item) {
@@ -5949,8 +5966,11 @@ async function deleteHistory(item) {
     if (item.id === sessionId && !busy && !sendInFlight) {
       clearCurrentSession();
     }
-    dropSessionDraftSlots([item.id]);
-    restoreDeletedDraftTexts(deletedDrafts);
+    // 草稿超限未能全部放回时保留暂存槽，避免唯一副本随会话删除丢失
+    // （第一百五十八轮 [15]）
+    if (restoreDeletedDraftTexts(deletedDrafts)) {
+      dropSessionDraftSlots([item.id]);
+    }
     await loadHistory(els.historySearch.value.trim());
     await loadRecentFeedback();
     await loadQualityInsights();

@@ -467,7 +467,9 @@ _SEIZURE_VARIANT_RE = re.compile(
     r"|抽(?:了)?起来(?:了)?"
     r"|抽(?:了|过)(?=\s*(?:[0-9一二两三四五六七八九十半几]+|好几|几)"
     r"\s*(?:秒|分钟|分|小时|次|回|下|阵|会儿))"
-    r"(?![^，。；\n]{0,4}(?:血|烟|纸|牌))"
+    # 抽血/抽烟/抽奖/抽签/抽身/抽空/抽筋等非惊厥表述排除
+    # （第一百五十七轮 [2]、第一百五十八轮 [7][13]）
+    r"(?![^，。；\n]{0,4}(?:血|烟|纸|牌|签|奖|查|身|空|时|动|屉|水|筋))"
     r"|抽了(?=\s*(?:[，。；,.!?！？\n]|$))"
     r"|口吐白沫"
 )
@@ -807,6 +809,14 @@ _HEMORRHAGE_DIAGNOSIS_NAME_RE = re.compile(
     r"硬膜下|硬膜外|硬膜|蛛网膜下腔)[^，。；,.!?！？\n]{0,4}(?:出血|血肿)|脑挫裂伤"
 )
 
+#: 谓语式粉色/褐色描述的颜色否定（仅作用于颜色谓语）：
+#: 有没有粉色是不确定阳性，没有血但有点粉色是否定别的谓语
+#: （第一百五十八轮 [1][4]）
+_PREG_COLOR_NEGATION_RE = re.compile(
+    r"(?<![有])(?:没有|没见|未见|没看到|看不到|没发现|未发现|"
+    r"未出现|无|不是|并非|否认)\s*(?:看见|看到|见到|发现|出现|见)?\s*$"
+)
+
 #: 口语出血表述：「阴道流了一点血」「有少量血」「内裤上有点血」
 #: 「擦到血」「血丝」；排除血常规/血压/血糖等非出血词
 _COLLOQUIAL_BLEEDING_RE = re.compile(
@@ -976,9 +986,25 @@ def _has_pregnancy_bleeding(text: str) -> bool:
         ):
             for match in re.finditer(discharge_pattern, text):
                 span = match.group(0)
-                if re.search(r"(?:没有|没|未见|未|无)", span):
-                    # 「擦的时候没有粉色」是否认描述
-                    # （第一百五十七轮 [3]）
+                # 否定只作用于颜色谓语本身：「没有血，但有点粉色」是
+                # 阳性；「有没有粉色」是不确定阳性；「不是/没有粉色」
+                # 才是否认（第一百五十八轮 [1][4]）
+                color_pos = -1
+                for color_token in (
+                    "粉色", "褐色", "红色", "咖啡色", "暗红色"
+                ):
+                    pos = span.rfind(color_token)
+                    if pos > color_pos:
+                        color_pos = pos
+                if color_pos >= 0:
+                    if _PREG_COLOR_NEGATION_RE.search(
+                        span[max(0, color_pos - 8):color_pos]
+                    ):
+                        continue
+                elif re.search(
+                    r"(?:没有|没|未见|未|无)", span
+                ):
+                    # 非颜色谓语的模式沿用整体否定判定
                     continue
                 prefix = _clause_prefix(text, match.start())
                 if _non_pregnancy_bleeding_site(match.group(0), prefix):
@@ -1974,7 +2000,11 @@ _DEFINITION_MID_RE = re.compile(
 #: 口语化「提问前缀」：去掉后按剩余内容重新判断，避免「我想知道什么是
 #: 咯血」因含「我」被当成患者主诉而触发急症横幅
 _EDUCATIONAL_PREFIX_RE = re.compile(
-    r"^(?:请问(?:一下)?|我想知道|我想问下|我想问问|我想问个问题|"
+    r"^(?:请问(?:一下)?|"
+    # 裸「问一下/麻烦问一下」同样是科普提问前缀
+    # （第一百五十八轮 [6]）
+    r"(?:麻烦|顺便|再)?问一下|"
+    r"我想知道|我想问下|我想问问|我想问个问题|"
     # 「问个问题：什么是咯血」「我想问个问题」：长框架必须先匹配，
     # 否则被「我想问」截断留下「个问题」（第一百零九轮 [7]）
     r"问个问题|有个问题|我想问(?:一下)?|"
@@ -2735,8 +2765,14 @@ def _clean_complaint_clause(
             # 「咯血了一口」「抽搐了一会儿」：量词/短时程同样是
             # 真实病程而非术语解释（第一百二十轮 [1]）
             or _POST_QUANTITY_RE.search(prefix) is not None
+            # 「抽搐了一会儿」：量词/短时程必须是症状/动作词的直接
+            # 补语；「问一下胸痛」的礼貌词不是病程证据
+            # （第一百五十八轮 [6]）
             or re.search(
-                r"(?:一下|一会儿|好一会儿|一阵子)", prefix
+                r"(?:抽搐|抽|疼|痛|咳嗽|咳|嗽|吐|咯|烧|晕|喘|呼吸|"
+                r"困难|呕|泻|麻|抖|痒|肿)"
+                r"(?:了)?(?:一下|一会儿|好一会儿|一阵子)",
+                prefix,
             ) is not None
             # 发作频次（抽搐了两次/咳嗽好几回）是真实病程而非术语解释
             or re.search(
@@ -3672,6 +3708,16 @@ IMMUNOSUPPRESSION_TERMS = (
     for _canonical, _aliases in _DRUG_GROUPS.get(_group, ())
     for alias in _aliases
 )
+#: 长期激素的动词/时长口语形态：长期吃激素/一直服用激素/激素吃了半年
+#: （第一百五十八轮 [2]）
+_LONG_TERM_STEROID_RE = re.compile(
+    r"(?:长期|常年|一直|多年|好几年|持续)"
+    r"[^，。；;,.!?！？\n]{0,6}(?:吃|服用|口服|应用|用|使用|静滴|注射)?"
+    r"[^，。；;,.!?！？\n]{0,4}激素"
+    r"|激素[^，。；;,.!?！？\n]{0,3}(?:吃|用|服|口服|应用)了?"
+    r"[^，。；;,.!?！？\n]{0,3}"
+    r"(?:半年|一年|[0-9一二两三四五六七八九十]+年|几年|多年)"
+)
 ANTICOAGULANT_TERMS = (
     "华法林", "利伐沙班", "阿哌沙班", "达比加群", "艾多沙班",
     "肝素", "低分子肝素", "抗凝",
@@ -4399,12 +4445,12 @@ _RECENT_NO_EAT_PATTERN = re.compile(
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
     # 口语副词不能打断近期停药判定：不吃了才两天/刚两天/不到两天
     # （第一百五十七轮 [1]）
-    r"(?:才|刚刚?|只|仅|不到|将近|快|就)?\s*"
+    r"(?:(?:才|刚刚?|只|仅|不到|将近|快|就)\s*)*"
     r"(?:1[0-4]|[1-9]|[一二两三四五六七八九十]|十[一二三四]?|"
     r"[一二两三四五六七八九][一二两三四五六七八九]|半|几|好几)"
     r"\s*(?:天|日)(?:了)?"
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
-    r"(?:才|刚刚?|只|仅|不到|将近|快|就)?\s*"
+    r"(?:(?:才|刚刚?|只|仅|不到|将近|快|就)\s*)*"
     r"(?:(?:1|一)\s*(?:个)?\s*(?:周|星期|礼拜)\s*(?:半)?"
     r"|半\s*(?:个)?\s*(?:周|星期|礼拜)"
     r"|(?:2|两|二)\s*(?:个)?\s*(?:周|星期|礼拜)(?!半))(?:了)?"
@@ -7130,9 +7176,14 @@ def _context_flags(text: str, context: Any) -> List[Tuple[str, str]]:
     if complaint_medical:
         active_text = f"{medical_text}；{complaint_medical}"
     if (
-        any(
-            _active_term_mention(active_text, term)
-            for term in IMMUNOSUPPRESSION_TERMS
+        (
+            any(
+                _active_term_mention(active_text, term)
+                for term in IMMUNOSUPPRESSION_TERMS
+            )
+            # 长期吃/服用激素等动词形态同样按免疫抑制处理
+            # （第一百五十八轮 [2]）
+            or _LONG_TERM_STEROID_RE.search(active_text) is not None
         )
         and _has_fever(patient_text)
     ):
@@ -7278,6 +7329,14 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
         seizure_hit = False
         for variant in _SEIZURE_VARIANT_RE.finditer(text):
             prefix = _clause_prefix(text, variant.start())
+            if re.search(
+                # 身体部位抽动/抽筋（眼皮跳、腿抽筋）不是惊厥
+                # （第一百五十八轮 [7][13]）
+                r"(?:小腿|大腿|腿|脚|手指|手|胳膊|眼皮|嘴角|肌肉)"
+                r"[^，。；,.!?！？\n]{0,2}$",
+                prefix,
+            ):
+                continue
             variant_end = variant.end()
             suffix = _clause_suffix(text, variant_end)
             if not _is_negated(

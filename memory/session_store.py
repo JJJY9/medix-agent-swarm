@@ -1093,8 +1093,19 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     ):
         if re.search(rf"(?<![a-z]){key}(?![a-z])", lowered):
             return float(value)
+    span_weeks = re.search(
+        r"每(?:两|2)\s*(?:周|星期|礼拜)\s*"
+        r"([一二两三四五六七八九十\d]+)?\s*次?",
+        text,
+    )
     if re.search(r"每(?:两|2)\s*(?:周|星期|礼拜)", text):
-        return 1 / 14
+        # 「每两周三次」的应服次数按 3/14，而不是固定 1/14
+        # （第一百五十八轮 [11]）
+        count = (
+            _frequency_count(span_weeks.group(1) or "")
+            if span_weeks is not None else None
+        )
+        return (count or 1) / 14
     every_hours = re.search(
         r"每\s*(?:隔)?\s*([一二两三四五六七八九十\d]+)\s*(?:个)?\s*小时",
         text,
@@ -1117,7 +1128,16 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         start = _weekday_index(weekday_range.group(1))
         end = _weekday_index(weekday_range.group(2))
         if start and end and end >= start:
-            return (end - start + 1) / 7
+            # 「每周一至周五每天两次」：区间天数 × 每天次数
+            # （第一百五十八轮 [11]）
+            per_day = 1
+            daily_times = re.search(
+                r"每(?:日|天)\s*([一二两三四五六七八九十\d]+)\s*次",
+                text,
+            )
+            if daily_times is not None:
+                per_day = _frequency_count(daily_times.group(1)) or 1
+            return (end - start + 1) / 7 * per_day
     weekday_number_list = re.search(
         # 数字星期列表：每周1、3、5（第一百五十一轮 [11]）
         r"每(?:周|星期|礼拜)\s*"
@@ -1211,8 +1231,16 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     if every_days:
         count = _frequency_count(every_days.group(1))
         return 1 / count if count else None
+    monthly = re.search(
+        r"每(?:个)?月\s*([一二两三四五六七八九十\d]+)?\s*次", text
+    )
     if re.search(r"每(?:个)?月", text):
-        return 1 / 30
+        # 「每月两次」按 2/30（第一百五十八轮 [11]）
+        count = (
+            _frequency_count(monthly.group(1) or "")
+            if monthly is not None else None
+        )
+        return (count or 1) / 30
     per_day = re.search(
         r"([一二两三四五六七八九十\d]+)\s*次\s*/\s*(?:日|天)", text
     )
@@ -1220,12 +1248,19 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         count = _frequency_count(per_day.group(1))
         return float(count) if count else None
     daily = re.search(
+        # 「每日2-3次/每日两到三次」按区间下限计（第一百五十八轮 [10]）
         r"(?:每(?:日|天|晚|早)|一日|一天|1日|1天)"
-        r"\s*([一二两三四五六七八九十\d]+)?\s*次",
+        r"\s*([一二两三四五六七八九十\d]+)?"
+        r"\s*(?:[-~～—－至到]\s*([一二两三四五六七八九十\d]+))?"
+        r"\s*次",
         text,
     )
     if daily:
         count = _frequency_count(daily.group(1) or "")
+        if daily.group(2):
+            second = _frequency_count(daily.group(2))
+            if count and second:
+                count = min(count, second)
         return float(count) if count else None
     if re.search(r"每日|每天|每晚|每早|一日|睡前|晨起", text):
         return 1.0
@@ -5838,6 +5873,10 @@ class SessionStore:
             if (
                 origin_raw is not None
                 and origin_raw != raw_id
+                # 来源 raw id 属于当前备份的另一条行才是兄弟证据；
+                # 恢复重插后漂移的旧备份 raw id 不在此集合
+                # （第一百五十八轮 [9]）
+                and origin_raw in (backup_ids or ())
                 # 候选完整尾字段精确命中本备份行时，沿用既有「尾签名
                 # 精确归属」语义（round147/148 契约）
                 and not _tail_matches(candidate)
@@ -6772,9 +6811,14 @@ class SessionStore:
                 # 差异说明候选可能是被删兄弟行的存活版本，不能吞掉
                 # 被删记录（第一百三十一轮 [4][7][15]）
                 origin_raw = _row_raw_origin(candidate)
-                if origin_raw not in (None, raw_id):
-                    # 行级来源明确指向另一条备份行：备注编辑豁免
-                    # 不能放行（第一百五十七轮 [4]）
+                if (
+                    origin_raw not in (None, raw_id)
+                    and origin_raw in (backup_ids or ())
+                ):
+                    # 行级来源明确指向当前备份的另一条行：备注编辑
+                    # 豁免不能放行（第一百五十七轮 [4]）；旧备份的
+                    # raw id（恢复重插后漂移）不属于本备份行集合，
+                    # 不影响本行归属（第一百五十八轮 [9]）
                     return False
                 if _tail_only_note_differs(candidate, raw_id):
                     return True
@@ -7210,6 +7254,29 @@ class SessionStore:
                     score += 2.0
             return score
 
+        def _affinity_unique_best(candidate: int) -> bool:
+            """候选与本行的亲和度是否严格高于同秒同组其它备份行。
+
+            本次导入已补插副本后仍要认领存活行时，候选必须明确更像
+            本行；两行各差一列（如一行差时间、另一行差备注）时按宁
+            重复勿丢补插被删记录（第一百五十八轮 [3]）。
+            """
+            own = _affinity_score(candidate, raw_id)
+            if own < 0:
+                return False
+            created_key = str(created_at_value or "")
+            for other_id in (backup_contents or {}):
+                if other_id == raw_id:
+                    continue
+                if (
+                    backup_created
+                    and backup_created.get(other_id) != created_key
+                ):
+                    continue
+                if _affinity_score(candidate, other_id) >= own:
+                    return False
+            return True
+
         def _owns_edited_candidate(candidate: int) -> bool:
             """候选有编辑证据且归属证据严格偏向本备份行。
 
@@ -7299,14 +7366,24 @@ class SessionStore:
                     local_id in moved or local_id in matched
                 ) and claim_owner.get(local_id) != other_id:
                     continue
+                # 幸存行档案基准：优先兄弟备份行自身档案（跨成员同秒
+                # 备注前缀不能作为归属证据）；缺备份档案时回退候选行
+                if backup_profiles and backup_profiles.get(other_id):
+                    expected_profile = _normalize_profile_name(
+                        backup_profiles.get(other_id) or ""
+                    )
+                elif candidate_row is not None:
+                    expected_profile = _normalize_profile_name(
+                        candidate_row["profile"] or ""
+                    )
+                else:
+                    expected_profile = ""
                 if (
-                    candidate_row is not None
+                    expected_profile
                     and _normalize_profile_name(
                         row["profile"] or ""
                     )
-                    != _normalize_profile_name(
-                        candidate_row["profile"] or ""
-                    )
+                    != expected_profile
                 ):
                     continue
                 if (
@@ -9586,7 +9663,14 @@ class SessionStore:
                     # 行级来源记录明确指向另一条备份行时不能自认领：
                     # 同秒孪生「删一改一」后本地号行是兄弟的存活行
                     # （第一百五十一轮 [3]）
-                    and _row_raw_origin(claim_row) in (None, raw_id)
+                    and (
+                        _row_raw_origin(claim_row) in (None, raw_id)
+                        # 恢复重插后行级来源记的是旧备份的 raw id：
+                        # 不在当前备份主键集合里时按同一记录处理
+                        # （第一百五十八轮 [9]）
+                        or _row_raw_origin(claim_row)
+                        not in (backup_ids or ())
+                    )
                     # 同秒同内容孪生尾字段不命中本行时，主键相等只是
                     # 撞号：未编辑的同号行是兄弟备份记录的存活行，
                     # 不能凭同源自认领（第一百零四轮 [4]）；导出后
@@ -9715,11 +9799,13 @@ class SessionStore:
                 claimable = candidate not in reserved
                 if (
                     _row_raw_origin(candidate) not in (None, raw_id)
+                    and _row_raw_origin(candidate) in (backup_ids or ())
                     and not _tail_matches(candidate)
                 ):
-                    # 行级来源明确指向另一条备份行：这是它的存活行，
-                    # 当前行不能按主键撞号吞掉（第一百五十二轮
-                    # [3][11]）
+                    # 行级来源明确指向当前备份的另一条行：这是它的
+                    # 存活行，当前行不能按主键撞号吞掉（第一百五十二轮
+                    # [3][11]）；恢复重插后漂移的旧 raw id 不在此
+                    # 集合（第一百五十八轮 [9]）
                     claimable = False
                 # 只接受「本次导入开始前已存在」的行：本次导入刚插入的
                 # 同秒同内容行不能被当成改挂记录吞掉；但只跳过本步，
@@ -11484,16 +11570,28 @@ class SessionStore:
                             # 组内有缺行但候选只改了时间/数值：它是本行
                             # 被改期后的存活版本
                             or (
-                                local_group_size < backup_group_size
+                                # 本次导入已按歧义补插的副本同样算组内
+                                # 已有行：组已补齐时不能再认领存活行
+                                # （第一百五十八轮 [3]）
+                                local_group_size + _group_inserted_total()
+                                < backup_group_size
                                 and _candidate_diff_claimable(sole)
                                 and not _candidate_diff_claimable_for_sibling(
                                     sole
                                 )
                             )
                             # 组已满：重复导入时唯一被编辑的候选就是
-                            # 本行的存活版本，不能补插旧版本
+                            # 本行的存活版本，不能补插旧版本。本次导入
+                            # 已按歧义补插过副本时，只有候选明确更像本
+                            # 行才认领，否则按被删记录补插
+                            # （第一百五十八轮 [3]）
                             or (
-                                local_group_size >= backup_group_size
+                                (
+                                    _group_inserted_total() == 0
+                                    or _affinity_unique_best(sole)
+                                )
+                                and local_group_size + _group_inserted_total()
+                                >= backup_group_size
                                 and _candidate_edited(sole)
                                 and _candidate_diff_claimable(sole)
                                 and not _candidate_diff_claimable_for_sibling(
@@ -11509,7 +11607,8 @@ class SessionStore:
                         return _claim(sole)
                     if (
                         len(candidates) > 1
-                        and local_group_size >= backup_group_size
+                        and local_group_size + _group_inserted_total()
+                        >= backup_group_size
                         and raw_id > 0
                     ):
                         # 组内没有缺行、多条存活行都被编辑过：按内容与
