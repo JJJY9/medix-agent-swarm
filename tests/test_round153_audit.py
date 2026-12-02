@@ -409,10 +409,11 @@ def test_web_inflight_restored_deeplink_ready():
 
 # ---------------------------------------------------------------- [16]
 def test_web_null_owner_draft_deferred_on_switch():
-    # 防抖窗口内切换会话：无归属草稿按原会话暂存（第一百五十三轮 [16]）
+    # 防抖窗口内切换会话：无归属草稿按原会话暂存（第一百五十三轮 [16]；
+    # 第一百五十四轮 [12] 在分支前部新增无会话保留块，窗口放宽）
     source = _app_js()
     settle = source[source.index("function settleDraftForSession"):]
     null_branch = settle[settle.index("if (owner === null) {"):]
-    block = null_branch[:900]
+    block = null_branch[:1600]
     assert "medix.deferredDraft.' + sessionId" in block, block
     assert "JSON.stringify({" in block

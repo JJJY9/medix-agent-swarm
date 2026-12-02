@@ -209,7 +209,8 @@ def test_cross_profile_twin_move_delete_restores(store):
     assert store.import_data(backup).get("appointments") == 2
     store.update_appointment_partial(1, profile="爸爸", note="n1改")
     store.delete_appointment(2)
-    assert store.import_data(backup).get("appointments") == 2
+    # 第一百五十四轮 [3]：行级来源确定改挂行归属，只补回被删记录
+    assert store.import_data(backup).get("appointments") == 1
     rows = [
         dict(row) for row in store._conn.execute(
             "SELECT profile, note FROM appointments ORDER BY id"

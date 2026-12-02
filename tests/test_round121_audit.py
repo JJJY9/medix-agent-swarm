@@ -397,7 +397,14 @@ def test_stale_detached_reminder_tombstone_date(tmp_path):
         }
         store.import_data(forged)
         vid = int(store.list_visit_records("妈妈")[0]["id"])
-        rem = int(store.list_reminders(False, "妈妈")[0]["id"])
+        # 第一百五十四轮 [10] 起导入会丢弃旧计划的脱钩提醒：
+        # 用本地 API 构造陈旧提醒，继续验证墓碑日期语义
+        stale = store.add_reminder(
+            "复诊：高血压", "2026-11-30", note="复诊 2026-11-30",
+            profile="妈妈", appointment_id=0,
+        )
+        store.set_visit_followup_links(vid, 0, int(stale["id"]))
+        rem = int(stale["id"])
         store.delete_reminder(rem)
         api_server._schedule_followup_sync(store, vid)
         pending = store.list_reminders(False, "妈妈")

@@ -205,12 +205,12 @@ def test_moved_appointment_with_drift_restores_deleted_twin(store):
     tj = next(r for r in rows if r["title"] == "体检")
     store.update_appointment_partial(fu["id"], profile="爸爸")
     store.delete_appointment(tj["id"])
-    # 被删的体检必须按原内容补回；改挂的复诊在旧档案可能留一条
-    # 旧版本副本（同秒孪生无法区分归属，宁重复勿丢记录）
-    assert store.import_data(backup).get("appointments") == 2
+    # 被删的体检必须按原内容补回；第一百五十四轮 [3] 起改挂的复诊
+    # 由行级来源认领，不再补插旧档案副本
+    assert store.import_data(backup).get("appointments") == 1
     titles = [(r[1], r[2]) for r in _appointment_rows(store)]
     assert ("爸爸", "体检") in titles, titles
-    assert len([r for r in titles if r[1] == "复诊"]) == 2, titles
+    assert len([r for r in titles if r[1] == "复诊"]) == 1, titles
     assert store.import_data(backup).get("appointments") == 0
 
 
