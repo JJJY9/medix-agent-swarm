@@ -78,6 +78,14 @@ RED_FLAG_PHRASES = (
     ("吐血", "呕血"),
     ("咯血", "咯血"),
     ("咳血", "咯血"),
+    # 颅内出血诊断表述本身就是急症（第一百五十三轮 [2]）
+    ("脑出血", "颅内出血"),
+    ("脑溢血", "颅内出血"),
+    ("颅内出血", "颅内出血"),
+    ("脑内出血", "颅内出血"),
+    ("硬膜下血肿", "颅内出血"),
+    ("蛛网膜下腔出血", "颅内出血"),
+    ("脑挫裂伤", "颅内出血"),
     ("黑便", "消化道出血征象"),
     ("血便", "消化道出血征象"),
     ("便血", "消化道出血征象"),
@@ -418,6 +426,15 @@ _DYSPNEA_VARIANT_RE = re.compile(
     r"有些|有点点)?\s*(?:困难|费力|吃力|费劲|急促|不畅)"
 )
 
+#: 呕血/咯血的口语量词变体：吐了一口血/咳出一口血/咯了两口血。
+#: 精确子串（呕血/吐血/咯血/咳血）无法覆盖中间插入的量词
+#: （第一百五十三轮 [3]）
+_HEMORRHAGE_VARIANT_RE = re.compile(
+    r"(?P<verb>吐|呕|咯|咳)(?:出|了|过|起来)?\s*"
+    r"(?:[0-9一二两三四五六七八九十半]+|好几|几)?\s*"
+    r"(?:口|次|点|些)?\s*血"
+)
+
 #: 胸部压榨感/闷痛的修饰变体（胸口像压了块石头）不在此处理：
 #: 只兜底「部位+修饰+疼/痛」，避免与其它规则混淆
 #: 出现这些词时，同一句里的「出血」按孕产期出血处理
@@ -615,7 +632,7 @@ def _pregnancy_evidence(text: str) -> bool:
         # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉情态词
         # （没能保住/没能够保住/没保得住）与「有」：否则「没有保住」
         # 会回溯匹配单个「没」，整段仍被剥离（第一百五十一轮 [6]）
-        r"(?:(?:没有|没)(?!\s*(?:(?:有|能|能够|可以|成功|法)\s*){0,3}"
+        r"(?:(?:没有|没)(?!\s*(?:(?:有|能|能够|可以|成功|办法|法)\s*){0,3}"
         r"(?:保住|保得住|孕囊|胎囊|胎心|胎芽|看到|见|查出|宫外孕))"
         r"|不是|是月经|是例假)",
         "",
@@ -1382,8 +1399,14 @@ def _is_negated(prefix: str, suffix: str = "") -> bool:
     if _NEGATION_PATTERN.search(prefix):
         return True
     enum_negated = _enum_negated(prefix)
-    if enum_negated and suffix and _post_modifier_positive(suffix):
-        return False
+    if enum_negated and suffix:
+        if _post_modifier_positive(suffix):
+            return False
+        if re.match(r"\s*(?:了|过|啦|起来了|起来)", suffix):
+            # 短语自身带完成体（「无发热、宝宝抽搐了」「无咳嗽、
+            # 说话不清了」）：被否定的枚举项之后是新的阳性事件
+            # （第一百五十三轮 [1][9]）
+            return False
     return enum_negated
 
 #: 分句标点：否定判断只在同一分句内进行，避免上一句的「不」误伤下一句
@@ -1601,7 +1624,7 @@ def _enum_negated(prefix: str) -> bool:
         # 天抽搐了」「无发热、宝宝今晨发烧了」同样是新分句
         # （第一百五十二轮 [4]）
         subject_stripped = re.sub(
-            r"^(?:我|本人|患者|病人|宝宝|孩子|小孩|娃|老人|"
+            r"^(?:我|本人|患者|病人|患儿|宝宝|孩子|小孩|娃|老人|"
             r"老爷子|老太太|他|她)\s*",
             "",
             text_item,
@@ -1609,11 +1632,16 @@ def _enum_negated(prefix: str) -> bool:
         subject_stripped = re.sub(
             r"^(?:从|自)\s*", "", subject_stripped
         )
+        if subject_stripped != text_item and not subject_stripped.strip():
+            # 末尾枚举项只有主语（「无发热、宝宝」）：主语之后就是
+            # 被匹配的短语本身，属于新的分句（第一百五十三轮 [1]）
+            return False
         if subject_stripped.startswith(
             # 顿号后接时间/顺序词是新分句：「无咳嗽、今天抽搐了」
             # 不是在否认抽搐（第一百五十一轮 [1]；词表补全见
-            # 第一百五十二轮 [1]）
-            ("今天", "今日", "今早", "今晨", "昨夜", "昨晚", "昨天",
+            # 第一百五十二轮 [1]、第一百五十三轮 [7]）
+            ("今天", "今日", "今早", "今晨", "今夜", "今晚", "昨夜",
+             "昨晚", "晚间", "昨天", "昨儿", "今儿",
              "前天", "刚才", "刚刚", "现在", "目前", "最近",
              "这两天", "这几天", "前两天", "前几天", "上周", "这周",
              "上个月", "这段时间", "这阵子", "然后", "接着", "后来",
@@ -2102,7 +2130,7 @@ def _pregnancy_term_positive(text: str, term: str) -> bool:
         # 是真实的妊娠结局（第一百五十轮 [1]）。前瞻还要吃掉情态词
         # （没能保住/没能够保住/没保得住）与「有」：否则「没有保住」
         # 会回溯匹配单个「没」，整段仍被剥离（第一百五十一轮 [6]）
-        r"(?:(?:没有|没)(?!\s*(?:(?:有|能|能够|可以|成功|法)\s*){0,3}"
+        r"(?:(?:没有|没)(?!\s*(?:(?:有|能|能够|可以|成功|办法|法)\s*){0,3}"
         r"(?:保住|保得住|孕囊|胎囊|胎心|胎芽|看到|见|查出|宫外孕))"
         r"|不是|是月经|是例假)",
         text,
@@ -3549,6 +3577,12 @@ ANTICOAGULANT_TERMS = (
     "拜瑞妥", "泰毕全", "艾乐妥", "里先安",
 )
 #: 纯跌倒本身不等于头部外伤；只有确实撞到/碰到头才按头部外伤处理
+#: 诊断表述的头部外伤证据（脑震荡/脑挫伤/颅脑损伤）：只在患者
+#: 本人的抗凝+头外伤规则中使用，避免「什么是脑震荡」这类科普
+#: 问句被当成主诉（第一百五十三轮 [2]）
+_HEAD_TRAUMA_DIAGNOSIS_TERMS = (
+    "脑震荡", "脑挫伤", "颅脑损伤",
+)
 HEAD_TRAUMA_TERMS = (
     "头部外伤", "头部受伤", "头部撞击", "头部被撞", "头部着地",
     "头部撞到", "撞到头部", "撞到头", "碰到头部", "碰到头",
@@ -5269,6 +5303,13 @@ def _strip_restart_dose_prefix(obj: str) -> str:
         obj,
     )
     obj = re.sub(
+        # 次数剂量先剥：「一次半片」先去掉「一次」再按剂量剥离
+        # （第一百五十三轮 [8]）
+        r"^[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?\s*次\s*",
+        "",
+        obj,
+    )
+    obj = re.sub(
         r"^[0-9一二两三四五六七八九十半几]+(?:\.[0-9]+)?"
         r"(?:\s*[/／]\s*[0-9一二三四五六七八九十]+)?\s*"
         r"(?:片|粒|丸|袋|包|支|瓶|滴|毫升|ml|mg|毫克|克|g|单位|iu|"
@@ -6860,7 +6901,9 @@ def _patient_head_trauma_mention(
             suffix = _clause_suffix(clause, swell.end())
             if not _head_trauma_negated(prefix, suffix):
                 return True
-        for term in HEAD_TRAUMA_TERMS:
+        for term in (
+            HEAD_TRAUMA_TERMS + _HEAD_TRAUMA_DIAGNOSIS_TERMS
+        ):
             start = clause.find(term)
             while start != -1:
                 if not (
@@ -7029,6 +7072,24 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
             ):
                 matches.append("呼吸困难")
                 break
+
+    # 呕血/咯血的量词变体：「吐了一口血」「咳出一口血」
+    # （第一百五十三轮 [3]）
+    for variant in _HEMORRHAGE_VARIANT_RE.finditer(text):
+        label = (
+            "呕血" if variant.group("verb") in ("吐", "呕") else "咯血"
+        )
+        if label in matches:
+            continue
+        prefix = _clause_prefix(text, variant.start())
+        variant_end = variant.end()
+        suffix = _clause_suffix(text, variant_end)
+        if not _is_negated(
+            prefix, suffix
+        ) and not _trailing_negation_in_clause(
+            text, variant_end, prefix
+        ):
+            matches.append(label)
 
     # 孕期状态可能只写在档案病史里（本次主诉只描述出血）：
     # 复用 _active_medical_text 的分句过滤把患者本人的现症/妊娠

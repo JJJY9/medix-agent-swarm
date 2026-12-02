@@ -5244,8 +5244,12 @@ function closeHistory(restoreFocus = false) {
 
 function renderStoredMessages(messages, activeSessionId = sessionId, profile = '', options = {}) {
   // 打开历史会话/深链前先处理输入框草稿归属：另一位患者的草稿不能
-  // 留在这次会话页面上
-  settleDraftForSession(activeSessionId, profile);
+  // 留在这次会话页面上。openSession 已在切换前结算过草稿时跳过，
+  // 否则在途读取期间输入的主诉会被第二次结算暂存进旧患者会话
+  // （第一百五十三轮 [12]）
+  if (!options.skipDraftSettle) {
+    settleDraftForSession(activeSessionId, profile);
+  }
   renderedSessionId = activeSessionId || '';
   els.thread.replaceChildren(els.empty);
   els.empty.hidden = messages.length > 0;
@@ -5506,11 +5510,15 @@ async function openSession(id) {
     renderStoredMessages(
       data.messages || [], id, data.profile || '',
       preserveComposer
-        ? { restoreContext: false, skipContext: true, skipProfile: true }
+        ? {
+          restoreContext: false, skipContext: true, skipProfile: true,
+          skipDraftSettle: true,
+        }
         : {
           // 重开当前会话按普通恢复处理：不用旧快照覆盖用户未发送的
           // 补充信息编辑；切换到其它会话或深链恢复才按历史快照回填
           restoreContext: deepLinkOpen || !sameSession,
+          skipDraftSettle: true,
         }
     );
     const inflightRestored = restoreInflightForOpenSession(id, data.messages || []);
@@ -21011,7 +21019,11 @@ async function restoreCurrentSession(
         } else {
           // 刚恢复出在途主诉：保留同一患者的补充信息、档案与下拉
           // 显示，清空表单会让重发的主诉缺少年龄/既往史/过敏史，
-          // 且下拉与实际发送档案不一致（第一百二十八轮 [5]）
+          // 且下拉与实际发送档案不一致（第一百二十八轮 [5]）。
+          // 目标已确认为可发送的空会话：标记已渲染，首问留在
+          // ?session= 指定会话（第一百五十三轮 [15]）
+          renderedSessionId = expectedSession;
+          deepLinkReady = true;
           applyPatientContext(readPatientContext());
           if (els.profileSelect && !els.profileSelect.value) {
             els.profileSelect.value = (
@@ -23940,6 +23952,25 @@ function settleDraftForSession(targetId, sessionProfile = '') {
     // openSession 会在切换 sessionId 之前调用本函数，此时
     // sessionId 仍是旧会话，可区分「打开同一会话」与「切换到别的」
     if (target !== (sessionId || '')) {
+      if (els.input.value.trim() && sessionId) {
+        // 200ms 保存防抖窗口内切换会话：输入框文本是唯一副本，
+        // 按原会话暂存，返回时由 consumeDeferredDraftForSession
+        // 注入（第一百五十三轮 [16]）
+        try {
+          const deferredProfile = (
+            draftProfileMemory ?? safeSessionGet(DRAFT_PROFILE_KEY)
+          );
+          safeSessionSet(
+            'medix.deferredDraft.' + sessionId,
+            JSON.stringify({
+              text: els.input.value,
+              profile: deferredProfile ?? null,
+            })
+          );
+        } catch {
+          // 隐私模式忽略
+        }
+      }
       els.input.value = '';
       autoGrow();
       clearDraft();
