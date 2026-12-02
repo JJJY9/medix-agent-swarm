@@ -5711,6 +5711,10 @@ class SessionStore:
             if candidate in reserved:
                 # 保留候选：返回 None 让当前备份行按被删记录补插
                 return None
+            if _foreign_local_new_blocked(candidate):
+                # 外来源备份导入：本地新建行不能认领备份记录
+                # （第一百四十九轮 [3][7]）
+                return None
             if raw_id > 0:
                 claim_owner[candidate] = raw_id
             if mark_moved:
@@ -6871,6 +6875,7 @@ class SessionStore:
                 if int(row["id"]) not in moved
                 and int(row["id"]) not in matched
                 and not _candidate_from_other_backup(int(row["id"]))
+                and not _foreign_local_new_blocked(int(row["id"]))
                 and _owns_edited_candidate(int(row["id"]))
                 and not _note_owned_by_other(int(row["id"]))
             ]
@@ -7801,6 +7806,13 @@ class SessionStore:
             if _import_from_own_source():
                 return False
             if not getattr(self, "_import_provenance", None):
+                return False
+            if (
+                pre_existing_ids is not None
+                and candidate not in pre_existing_ids
+            ):
+                # 本次导入刚插入的行不属于「本地新建」：它们会在导入
+                # 结束时获得来源记录
                 return False
             if _candidate_has_import_origin(candidate):
                 return False
@@ -8802,6 +8814,10 @@ class SessionStore:
                     # 候选由另一份备份创建（合并库）：不能顶替本备份
                     # 被删的记录（第一百零九轮 [3]）
                     continue
+                if _foreign_local_new_blocked(candidate):
+                    # 外来源导入时本地新建行不能顶替被删记录
+                    # （第一百四十九轮 [3][7]）
+                    continue
                 if soft_where is not None and _soft_matches(candidate):
                     continue
                 if _content_owned_by_other(candidate):
@@ -9380,6 +9396,7 @@ class SessionStore:
                         # 合并备份：另一来源创建的行不能被自认领吞掉
                         # （第一百一十四轮 [3]）
                         and not _candidate_from_other_backup(candidate)
+                        and not _foreign_local_new_blocked(candidate)
                         and not _candidate_owned_by_profile_sibling(
                             candidate, candidate_profile
                         )
@@ -13674,8 +13691,43 @@ class SessionStore:
                     created_key = str(
                         raw.get("created_at") or ""
                     ).strip()[:40]
+                    ghost_appointment_id = 0
                     if created_key:
-                        appointment_id = self._import_identity_match(
+                        ghost_target_match = re.search(
+                            r"由就诊记录 #(\d+) 自动创建",
+                            str(normalized["note"] or ""),
+                        )
+                        if ghost_target_match is not None:
+                            # 系统合并重复自动预约时会把多余那条的
+                            # 归属标记剥空：重导同一备份时按「已合并
+                            # 标记+原标记目标」认出这条本地行，避免
+                            # 补插无主重复预约（第一百四十九轮 [13]）
+                            ghost_row = self._conn.execute(
+                                "SELECT a.id FROM appointments a"
+                                " JOIN app_state s ON s.key ="
+                                " 'appointment_marker_stripped_' || a.id"
+                                " WHERE a.profile = ? AND a.title = ?"
+                                " AND a.status = ? AND a.scheduled_at = ?"
+                                " AND COALESCE(a.note, '') = ''"
+                                " AND a.created_at = ?"
+                                " AND s.value = ? LIMIT 1",
+                                (
+                                    normalized["profile"],
+                                    normalized["title"],
+                                    normalized["status"],
+                                    normalized["scheduled_at"],
+                                    created_key,
+                                    str(int(ghost_target_match.group(1))),
+                                ),
+                            ).fetchone()
+                            if ghost_row is not None:
+                                ghost_appointment_id = int(
+                                    ghost_row["id"]
+                                )
+                        if ghost_appointment_id:
+                            appointment_id = ghost_appointment_id
+                        else:
+                            appointment_id = self._import_identity_match(
                             "appointments",
                             ("profile", "created_at"),
                             (
@@ -15410,6 +15462,9 @@ class SessionStore:
                         )
             reminders_imported = 0
             imported_reminder_ids: set = set()
+            #: 本次导入真正插入的提醒 id（复用的既有提醒不算）
+            #: （第一百四十九轮 [10]）
+            inserted_reminder_ids: set = set()
             reminder_links: List[Tuple[int, int]] = []
             raw_reminder_id_map: Dict[int, int] = {}
             existing_reminder_counts: Dict[tuple, int] = {}
@@ -16431,6 +16486,7 @@ class SessionStore:
                     new_reminder_id = int(cursor.lastrowid or 0)
                     if new_reminder_id:
                         imported_reminder_ids.add(new_reminder_id)
+                        inserted_reminder_ids.add(new_reminder_id)
                     if reminder_id > 0 and new_reminder_id:
                         raw_reminder_id_map[reminder_id] = new_reminder_id
                     if new_reminder_id and repeats_from > 0:
@@ -17581,11 +17637,27 @@ class SessionStore:
             for appt_id in raw_appointment_id_map.values()
             if int(appt_id) > 0
         }
+        provenance = getattr(self, "_import_provenance", None) or {}
+        origin_map = (
+            (provenance.get("origins") or {}).get("reminders") or {}
+        )
+        lineage_reminder_ids = set()
+        for origin_key in origin_map:
+            try:
+                origin_id = int(origin_key)
+            except (TypeError, ValueError):
+                continue
+            if origin_id > 0:
+                lineage_reminder_ids.add(origin_id)
+        # 只删除本次插入或备份谱系（曾由备份导入）的提醒：纯本地
+        # 新建的提醒不能被备份删掉（第一百一十六轮 [13]、第一百四十九
+        # 轮 [10]），而合并两份备份时前一份带来的重复待办仍应清理
+        # （第一百二十二轮 [18]）
         imported_reminder_ids = {
-            int(reminder_row_id)
-            for reminder_row_id in raw_reminder_id_map.values()
-            if int(reminder_row_id) > 0
-        }
+            int(reminder_id)
+            for reminder_id in inserted_reminder_ids
+            if int(reminder_id) > 0
+        } | lineage_reminder_ids
         local_backup_visit_ids = {
             int(local_vid)
             for local_vid in visit_raw_local_map.values()
@@ -17821,6 +17893,26 @@ class SessionStore:
                                         " WHERE followup_reminder_id = ?",
                                         (doomed_id,),
                                     )
+                        dup_raw_note = appointment_raw_notes.get(dup_id)
+                        stripped_marker = re.search(
+                            r"由就诊记录 #(\d+) 自动创建",
+                            str(
+                                dup_raw_note
+                                if dup_raw_note is not None
+                                else marker_row["note"] or ""
+                            ),
+                        )
+                        try:
+                            self.set_app_state(
+                                f"appointment_marker_stripped_{dup_id}",
+                                (
+                                    str(int(stripped_marker.group(1)))
+                                    if stripped_marker is not None
+                                    else "1"
+                                ),
+                            )
+                        except sqlite3.Error:
+                            pass
                         self._conn.execute(
                             "UPDATE appointments SET owner_visit_id = 0,"
                             " note = ?, updated_at = ? WHERE id = ?",
@@ -20474,6 +20566,15 @@ class SessionStore:
                                         and tomb_plan_match is not None
                                         and tomb_plan_match.group(1)
                                         != tomb_plan_day
+                                        # 只有脱钩提醒的计划日确实等于
+                                        # 本次恢复的计划日时，墓碑才是
+                                        # 「旧计划的」；否则墓碑针对的
+                                        # 就是当前计划，照常生效
+                                        # （第一百四十九轮 [8]）
+                                        and str(
+                                            normalized["scheduled_at"] or ""
+                                        )[:10]
+                                        == tomb_plan_match.group(1)
                                     )
                                 if (
                                     tomb_row is not None

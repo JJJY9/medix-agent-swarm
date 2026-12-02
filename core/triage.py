@@ -606,6 +606,15 @@ _NON_PREGNANCY_STRIP_CONTEXT_RE = re.compile(
 
 def _pregnancy_evidence(text: str) -> bool:
     """是否含妊娠证据：裸试纸需排除新冠/血糖等非妊娠检测语境。"""
+    text = re.sub(
+        # 「以为怀上了，结果没有」是假设-否定，不是妊娠证据
+        # （第一百四十九轮 [11]）
+        r"(?:以为|怀疑|觉得|好像)(?:自己)?\s*(?:可能)?\s*"
+        r"(?:怀上|怀孕)[^。；]{0,8}(?:结果|后来|其实)"
+        r"(?:没有|没|不是|是月经|是例假)",
+        "",
+        str(text or ""),
+    )
     if _PREGNANCY_EVIDENCE_RE.search(text):
         return True
     for match in _BARE_STRIP_EVIDENCE_RE.finditer(text):
@@ -644,7 +653,7 @@ _PREGNANCY_EVIDENCE_RE = re.compile(
     r"|怀上了|怀着孕"
     # 「之前没发现/没测出怀孕」是刚发现妊娠，不是否认
     # （第一百四十八轮 [2]）
-    r"|(?:之前|以前|去年|前年|早先)[^，。；]{0,4}?"
+    r"|(?:之前|以前)[^，。；]{0,4}?"
     r"(?:没发现|没测出|没查出|不知道|不晓得)[^，。；]{0,2}?"
     r"(?:怀孕|妊娠|怀上))",
     re.IGNORECASE,
@@ -877,6 +886,10 @@ def _has_pregnancy_bleeding(text: str) -> bool:
     ):
         for discharge_pattern in (
             r"(?:褐色|粉色|咖啡色|暗红色|血性)(?:的)?分泌物",
+            # 倒装语序：分泌物是咖啡色的/呈褐色/有点粉色
+            # （第一百四十九轮 [2]）
+            r"分泌物\s*(?:是|呈|为|有点|有些|偏)\s*"
+            r"(?:褐色|粉色|咖啡色|暗红色|血性)(?:的)?",
             r"(?:褐色|粉色)血丝",
             r"分泌物带血",
         ):
@@ -1217,6 +1230,15 @@ _PAST_OBSTETRIC_YEARS = re.compile(
     r"(?:分娩|生产|剖宫产|剖腹产|生孩子)"
     # 「曾经怀孕/去年怀孕过/既往怀孕史：2次」是既往史，不是当前
     # 妊娠（第一百四十七轮 [5]）
+    # 「去年怀着孕的时候」同样是既往怀孕状态
+    # （第一百四十九轮 [12]）
+    r"|(?:去年|前年|早先|曾经|以前|之前)[^，。；]{0,4}?"
+    r"怀着孕"
+    # 「去年/前年没发现或不知道怀孕」是跨年既往发现语，
+    # 不属于刚发现妊娠（第一百四十九轮 [12]）
+    r"|(?:去年|前年|早先|多年前|前几年)[^，。；]{0,4}?"
+    r"(?:没发现|没测出|没查出|不知道|不晓得)[^，。；]{0,2}?"
+    r"(?:怀孕|妊娠|怀上)"
     r"|(?:曾经|以前|之前|去年|前年|既往|早些年|多年前)"
     # 认知/否定成分（之前不知道怀孕了/没发现怀孕）是刚发现妊娠，
     # 不是既往史（第一百四十八轮 [2]）
@@ -2033,18 +2055,23 @@ _URGENT_HELP_RE = re.compile(
 def _pregnancy_term_positive(text: str, term: str) -> bool:
     """妊娠词是否以当前（非既往）语义出现；预产期也可能是往年。"""
     text = str(text or "")
-    if term in ("怀孕", "孕期"):
+    if re.search(
+        r"(?:以为|怀疑|觉得|好像)(?:自己)?\s*(?:可能)?\s*"
+        r"(?:怀上|怀孕)[^。；]{0,8}(?:结果|后来|其实)"
+        r"(?:没有|没|不是|是月经|是例假)",
+        text,
+    ):
+        # 「以为怀上了，结果没有」是假设-否定（第一百四十九轮 [11]）
+        return False
+    if term in ("怀孕", "孕期", "怀上", "怀着孕"):
         scrubbed_text = re.sub(
             r"(?:不打算|没打算|没有打算|不准备|暂不|打算|准备|计划|"
-            r"想要?|想|希望)\s*(?:要|再要)?\s*(?:怀孕|怀孩子|"
-            r"要孩子|要宝宝|生孩子)",
+            r"想要?|想|希望)\s*(?:要|再要|能|可以)?\s*(?:怀孕|"
+            r"怀上(?:孩子|宝宝)?|怀孩子|要孩子|要宝宝|生孩子)",
             "",
             text,
         )
-        if (
-            "怀孕" not in scrubbed_text
-            and "孕期" not in scrubbed_text
-        ):
+        if term not in scrubbed_text:
             # 只剩孕前计划表述：不是当前妊娠；同一句另有明确
             # 当前妊娠（却怀孕了/已经怀孕了）时仍按阳性
             # （第一百三十七轮 [8]、第一百三十八轮 [4]）
@@ -2456,6 +2483,7 @@ def _clean_complaint_clause(
                 _has_fever(clause)
                 and _EDUCATION_QUOTE_LEAD_RE.search(clause) is None
                 and _FEVER_TOPIC_RE.search(clause) is None
+                and _fever_patient_evidence(clause)
             )
         ):
             return clause
@@ -2472,7 +2500,17 @@ def _clean_complaint_clause(
         return ""
     cause = _CAUSE_TAIL_RE.search(clause)
     if cause:
-        return clause[: cause.start()].strip(" ，,、").rstrip("是").strip()
+        cause_prefix = (
+            clause[: cause.start()].strip(" ，,、").rstrip("是").strip()
+        )
+        if (
+            _has_fever(cause_prefix)
+            and not _is_red_flag_text(cause_prefix)
+            and not _fever_patient_evidence(cause_prefix)
+        ):
+            # 「发热是什么原因」是纯科普（第一百四十九轮 [6]）
+            return ""
+        return cause_prefix
     definition = _DEFINITION_SUFFIX_RE.match(clause)
     if definition:
         prefix = definition.group(1).strip(" ，,、")
@@ -2601,6 +2639,7 @@ def _clean_complaint_clause(
                 _has_fever(prefix)
                 and _EDUCATION_QUOTE_LEAD_RE.search(prefix) is None
                 and _FEVER_TOPIC_RE.search(prefix) is None
+                and _fever_patient_evidence(prefix)
             )
             or any(term in prefix for term in PREGNANCY_TERMS)
         ):
@@ -3519,8 +3558,11 @@ _HEAD_TRAUMA_RE = re.compile(
     # 长施事的被动语序：后脑勺被楼上掉下来的花盆砸到
     # （第一百四十七轮 [4]）；击打类动词要求撞击后缀
     # （第一百四十八轮 [6]）
+    r"|被[^，。；,.!?！？\n]{0,24}?(?:撞|磕|碰|砸)"
+    # 击打类动词要求结果补语，避免名词化误报；补语含
+    # 得/出/起/中/倒/翻/晕（第一百四十八轮 [6]、第一百四十九轮 [4]）
     r"|被[^，。；,.!?！？\n]{0,24}?"
-    r"(?:撞|磕|碰|砸|打|敲|拍|击|夹)(?:了|着|到|伤|破))"
+    r"(?:打|敲|拍|击|夹)(?:了|着|到|伤|破|得|出|起|中|倒|翻|晕))"
     r"|头皮(?:上)?(?:磕破|碰破|撞破|磕|撞|碰|破|流血|出血|裂|擦破)"
     r"|(?:撞|磕|碰|砸|打|摔)(?:在|到)(?:了)?"
     r"(?:我|他|她|患者|宝宝|孩子|本人)?(?:的)?"
@@ -4140,9 +4182,12 @@ _LONG_STOP_PATTERN = re.compile(
     r"(?:taking\s+|using\s+)?"
     r"[^,.;!?\n]{0,24}?"
     r"(?:(?:[0-9]+|a|one|two|three|four|five|several|many|few)"
-    r"\s+(?:years?|months?))\s*"
+    r"\s+(?:years?|months?)"
+    r"|last\s+(?:year|month)"
+    r"|(?:years?|months?)\s+ago)\s*"
     r"(?:ago|for)?"
-    r"|(?:not\s+(?:on|taking)|no\s+longer\s+(?:taking|on))"
+    r"|(?:not\s+(?:on|taking|take|using)"
+    r"|no\s+longer\s+(?:taking|take|on|using|use))"
 )
 #: 英文远期停药分句（warfarin was stopped 2 years ago）与重启线索
 _ENGLISH_STOP_RE = re.compile(
@@ -4206,12 +4251,14 @@ _ENGLISH_STOP_PASSIVE_RE = re.compile(
 _EN_ACTIVE_NEGATION_RE = re.compile(
     r"(?:do(?:es)? not|don't|doesn't|didn't|am not|is not|are not|not)"
     r"\s+(?:currently\s+)?(?:taking|take|using|use)\s*$"
-    r"|no longer\s+(?:taking|on)\s*$"
+    # no longer take/use 与 taking/on 同口径（第一百四十九轮 [5]）
+    r"|no longer\s+(?:taking|take|on|using|use)\s*$"
     r"|not\s+on\s*$",
     re.I,
 )
 _ENGLISH_NO_LONGER_RE = re.compile(
-    r"\b(?:no\s+longer\s+(?:taking|on)|not\s+(?:on|taking))\b",
+    r"\b(?:no\s+longer\s+(?:taking|take|on|using|use)"
+    r"|not\s+(?:on|taking|take|using))\b",
     re.IGNORECASE,
 )
 
@@ -4256,7 +4303,8 @@ _ENGLISH_RESTART_RE = re.compile(
 #: 英文停药必须有明确时长才算远期停药（not on/not taking 裸分支不算）
 _ENGLISH_STOP_DURATION_RE = re.compile(
     r"\b(?:[0-9]+|a|one|two|three|several)\s+(?:years?|months?)\b"
-    r"|\bago\b",
+    r"|\blast\s+(?:year|month)\b"
+    r"|\b(?:years?|months?)\s+ago\b",
     re.IGNORECASE,
 )
 #: 「除本药外没吃别的」：不是停用本药。裸 daily/every day 可能
@@ -4980,8 +5028,17 @@ _RESTART_TEXT_RE = re.compile(
     r"|(?:现在|目前|最近|近来|近期|当前|这段时间|这阵子|这几天|"
     r"这些天)(?:都|也|还|在)?(?:每天|每日|天天|长期|一直|持续|"
     r"规律|常年)(?:都|也|还|在|坚持|按医嘱|遵医嘱|按时)?"
+    # 时段词：现在每天早上吃一片（第一百四十九轮 [1]）
+    r"(?:早上|早晨|上午|中午|下午|晚上|晚间|睡前|饭前|饭后)?"
+    r"(?:都|也|还|在)?"
     r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面)"
     r"|服用|口服|用)"
+    # 纯剂量续用：现在每天一片/一天两片（第一百四十九轮 [1]）
+    r"|(?:现在|目前|当前|如今)(?:都|也|还|在)?"
+    r"(?:每天|每日|天天|一天|一日|每晚|每早)"
+    r"[^，。；,.!?！？\n]{0,4}?(?:吃|服用|口服|用)?\s*"
+    r"(?:[0-9一二两三四五六七八九十半]+(?:\.[0-9]+)?\s*"
+    r"(?:mg|毫克|g|克|片|粒|单位|iu|ug)|一片半?|半片|一片)"
     r"|(?:上个月|上月|去年|今年|后来|出院后|术后|那之后|之后|"
     r"现在|目前|最近|今天|今日|昨天|前天|今早|昨天早上|上周|"
     r"这周|本周|"
@@ -5300,6 +5357,9 @@ _CURRENT_MEDICATION_CUE = re.compile(
 _CONTINUATION_AFTER_PAST = re.compile(
     r"(?:每天|每日|天天|一直|持续|规律|长期|常年)"
     r"(?:都|也|还|在|坚持|按医嘱|遵医嘱|按时)?"
+    # 时段词（第一百四十九轮 [1]）
+    r"(?:早上|早晨|上午|中午|下午|晚上|晚间|睡前|饭前|饭后)?"
+    r"(?:都|也|还|在)?"
     r"(?:吃|服用|口服|服|用)"
     r"(?!饭|菜|水果|东西|零食|早餐|午餐|晚餐|汤|粥|面)"
     # 「以前吃2mg，现在吃5mg/一片/改吃5mg/调到5mg」：剂量变更
@@ -5311,7 +5371,9 @@ _CONTINUATION_AFTER_PAST = re.compile(
     r"(?:(?:改吃|改成|改为|改服|换吃|换成|换为|换服|调到|调成|加到|增加到|"
     r"减到)\s*)?"
     r"(?:(?:每天|每日|一天|一日|每晚|每早)(?:一次|1次)?\s*"
-    r"(?:[，,；;]\s*每次)?\s*)?(?:(?:吃|服用|口服|用)\s*)?"
+    r"(?:[，,；;]\s*每次)?\s*)?"
+    r"(?:早上|早晨|上午|中午|下午|晚上|晚间|睡前)?\s*"
+    r"(?:(?:吃|服用|口服|用)\s*)?"
     r"(?:[0-9一二两三四五六七八九十半]+(?:\.[0-9]+)?"
     r"\s*(?:mg|毫克|g|克|片|粒|单位|iu|ug)|一片半?|半片|一片)"
 )
@@ -5533,10 +5595,42 @@ def _burn_sense_near(text: str, start: int, end: int) -> bool:
         return True
     before = text[max(0, start - 4):start]
     return re.search(
-        r"(?:胃里|胃|嗓子|喉咙|喉|胸口|嘴里|舌|手臂|皮肤|伤口|"
-        r"菜|饭)$",
+        r"(?:胃里|胃|食道|食管|上腹部|肚子|心口|咽部|剑突下|嗓子|"
+        r"喉咙|喉|胸口|嘴里|舌|手臂|皮肤|伤口|菜|饭)$",
         before,
     ) is not None
+
+
+def _fever_patient_evidence(text: str) -> bool:
+    """发热词是否有患者语境/客观读数支撑（纯科普问句不算）。
+
+    「发烧是什么病」「发烧是一种症状吗」在没有主体、读数或病程
+    线索时按科普丢弃（第一百四十九轮 [6]）。
+    """
+    value = str(text or "")
+    if _has_patient_subject(value):
+        return True
+    if TEMPERATURE_PATTERN.search(value) is not None:
+        return True
+    if any(marker in value for marker in _PATIENT_SUBJECT_MARKERS):
+        return True
+    if re.search(
+        r"(?:婴儿|宝宝|孩子|小孩|新生儿|老人|患者)", value
+    ) is not None:
+        return True
+    if re.search(
+        # 治疗/病程线索：化疗后发烧/术后发热（第一百三十七轮 [2]、
+        # 第一百四十九轮 [6]）
+        r"(?:化疗|放疗|移植|手术|术后|出院|退烧|发热|发烧)"
+        r"(?:后|之后|期间|中|第[0-9一二两三四五六七八九十]+天)",
+        value,
+    ) is not None:
+        return True
+    if _COURSE_MARKER_RE.search(value) is not None:
+        return True
+    if any(marker in value for marker in _COURSE_MARKERS):
+        return True
+    return False
 
 
 def _has_fever(text: str) -> bool:
@@ -5958,6 +6052,8 @@ def _active_medical_text(
                 and not (
                     _RESTART_TEXT_RE.search(clause)
                     or _RESTART_TEXT_RE.search(restart_window)
+                    or _CONTINUATION_AFTER_PAST.search(clause)
+                    or _CONTINUATION_AFTER_PAST.search(restart_window)
                 )
             ):
                 # 「华法林还没吃完」说明仍在用药，不是停药；但同段
@@ -5969,6 +6065,8 @@ def _active_medical_text(
             if (
                 _RESTART_TEXT_RE.search(clause)
                 or _RESTART_TEXT_RE.search(restart_window)
+                or _CONTINUATION_AFTER_PAST.search(clause)
+                or _CONTINUATION_AFTER_PAST.search(restart_window)
                 or _CHEMO_RECENT_END_RE.search(clause)
                 or _CHEMO_RECENT_END_LEAD_RE.search(clause)
             ):

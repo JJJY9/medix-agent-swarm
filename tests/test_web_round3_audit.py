@@ -37,12 +37,16 @@ def test_retry_reconciles_before_resending(client):
         r"const restored = await restoreCurrentSession\(", app_js
     )
     assert "retry.baselineMessageId" in app_js
+    # 第一百四十九轮起重试对象携带尝试时刻（startedAt）
     assert re.search(
         r"renderError\(\s*err\.message \|\| String\(err\),\s*"
-        r"\{ question, askTurn, baselineMessageId(?:, profile: sendProfile)? \}",
+        r"\{\s*question, askTurn, baselineMessageId,\s*"
+        r"profile: sendProfile, startedAt: attemptStartedAt,\s*\}",
         app_js,
     )
-    assert app_js.count("scheduleAbortReconcile(sessionId, question, baselineMessageId);") >= 2
+    assert app_js.count(
+        "sessionId, question, baselineMessageId, attemptStartedAt"
+    ) >= 2
 
 
 def test_purge_blocks_during_consultation_and_clears_deleted_session(client):

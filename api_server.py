@@ -8284,14 +8284,11 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
             except Exception:
                 deleted_marker = ""
         tomb_plan_stale = False
-        if (
-            reminder is None
-            and deleted_marker
-            and orphan_reminder is not None
-        ):
-            # 墓碑计划日与脱钩提醒计划日不一致（改期前旧计划提醒被
-            # 用户删除）：不能把旧计划的 opt-out 套到当前计划上
-            # （第一百四十七轮 [8]）
+        if reminder is None and deleted_marker:
+            # 墓碑计划日与本次安排的计划日不一致（改期前旧计划的
+            # opt-out）：不能套到当前计划上（第一百四十七轮 [8]）。
+            # 比较对象必须是当前计划日，而不是脱钩提醒的旧计划日
+            # （第一百四十九轮 [8]）
             try:
                 tomb_plan_day = str(
                     store.get_app_state(
@@ -8301,14 +8298,15 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
                 )[:10]
             except Exception:
                 tomb_plan_day = ""
-            orphan_plan = re.match(
-                r"^(?:(?:复诊|就诊)\s*)?(\d{4}-\d{2}-\d{2})",
-                str(orphan_reminder.get("note") or "").strip(),
-            )
+            current_plan_day = str(
+                followup_date
+                or appointment.get("scheduled_at")
+                or ""
+            )[:10]
             tomb_plan_stale = bool(
                 tomb_plan_day
-                and orphan_plan is not None
-                and orphan_plan.group(1) != tomb_plan_day
+                and current_plan_day
+                and tomb_plan_day != current_plan_day
             )
         if (
             reminder is None
@@ -9092,7 +9090,11 @@ def _latest_vaccination_ids(vaccinations: List[Dict[str, Any]]) -> set:
     只应看最新一剂。
     """
     latest: Dict[tuple, tuple] = {}
+    today_key = datetime.now().strftime("%Y-%m-%d")
     for item in vaccinations:
+        if str(item.get("vaccinated_at") or "")[:10] > today_key:
+            # 未来接种不能成为最新一剂（第一百四十九轮 [14]）
+            continue
         name = str(item.get("vaccine_name") or "")
         if not name:
             continue
@@ -15327,8 +15329,14 @@ async def family_overview(days: int = 7):
             }
 
     vaccinations_by_profile: Dict[str, Dict[str, Any]] = {}
-    latest_vaccination_ids = _latest_vaccination_ids(vaccinations)
-    for item in vaccinations:
+    # 未来日期的接种尚未发生（24h 容差允许的明天）：不能作为
+    # 「最近接种」清掉前一剂真实逾期（第一百四十九轮 [14]）
+    past_vaccinations = [
+        item for item in vaccinations
+        if str(item.get("vaccinated_at") or "")[:10] <= today
+    ]
+    latest_vaccination_ids = _latest_vaccination_ids(past_vaccinations)
+    for item in past_vaccinations:
         profile = item.get("profile") or ""
         entry = vaccinations_by_profile.setdefault(profile, {
             "count": 0, "latest": None, "next_due": "",
