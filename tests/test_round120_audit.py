@@ -437,7 +437,8 @@ def test_web_launch_session_switch_check():
 def test_web_open_session_restores_owned_draft():
     source = _app_js()
     start = source.index("async function openSession(")
-    block = source[start:start + 3200]
+    # 第一百五十七轮 [15] 函数首部新增在途标记目标判定，窗口放宽
+    block = source[start:start + 4200]
     assert "incomingDraftText" in block
 
 
