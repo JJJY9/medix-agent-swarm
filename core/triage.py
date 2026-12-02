@@ -434,19 +434,23 @@ _DYSPNEA_VARIANT_RE = re.compile(
     r"有些|有点点)?\s*(?:困难|费力|吃力|费劲|急促|不畅)"
 )
 
-#: 颅内出血诊断名的容错匹配：脑干/脑室/基底节/硬膜外/量词插入
-#: （第一百五十五轮 [1]）
+#: 颅内出血诊断名的容错匹配：脑干/脑室/基底节/硬膜外/量词插入。
+#: 裸「脑」排除头皮部位词（脑袋/脑门/后脑勺），否则抗凝+头外伤主诉
+#: 会被误当颅内病名（第一百五十六轮 [2]）
 _HEMORRHAGE_DIAGNOSIS_VARIANT_RE = re.compile(
-    r"(?:脑部?|脑内|颅内|脑干|脑室|小脑|基底节|丘脑|硬膜下|硬膜外|硬膜|"
-    r"蛛网膜下腔)[^，。；,.!?！？\n]{0,4}(?:出血|血肿)"
+    r"(?:脑(?!袋|门|勺|壳|皮)|脑内|颅内|脑干|脑室|小脑|基底节|丘脑|"
+    r"硬膜下|硬膜外|硬膜|蛛网膜下腔)[^，。；,.!?！？\n]{0,4}(?:出血|血肿)"
 )
 
 #: 呕血/咯血的口语量词变体：吐了一口血/咳出一口血/咯了两口血。
 #: 精确子串（呕血/吐血/咯血/咳血）无法覆盖中间插入的量词
 #: （第一百五十三轮 [3]）
 _HEMORRHAGE_VARIANT_RE = re.compile(
-    r"(?P<verb>吐|呕|咯|咳)(?:出|了|过|起来)?\s*"
-    r"(?:[0-9一二两三四五六七八九十半]+|好几|几)?\s*"
+    r"(?P<verb>吐|呕|咯|咳)(?:(?:出|了|过)+|起来)?\s*"
+    # 好/不少/一点点等口语量词同样是出血描述
+    # （吐了好多血/咳出一点点血，第一百五十六轮 [3]）
+    r"(?:[0-9一二两三四五六七八九十半]+|好几|好些|好多|很多|不少|"
+    r"大量|一点点|一些|点)?\s*"
     r"(?:[大小]?口|次|点|些)?\s*"
     # 量词与「血」之间允许 鲜/大 等修饰（吐了一口鲜血/咳出两口鲜血
     # /吐了一大口血，第一百五十四轮 [4]）
@@ -777,11 +781,13 @@ _PREGNANCY_BLEEDING_RE = re.compile(
 )
 
 #: 出血性病名中的「出血/血肿」是疾病名称，不是症状描述；部位词
-#: 后允许少量插入（脑干出血/硬膜外血肿/硬膜下少量血肿）
-#: （脑出血是什么病，第一百五十四轮 [8]、第一百五十五轮 [1]）
+#: 后允许少量插入（脑干出血/硬膜外血肿/硬膜下少量血肿）。裸「脑」
+#: 排除头皮部位词（脑袋/脑门/后脑勺出血是头外伤证据）
+#: （脑出血是什么病，第一百五十四轮 [8]、第一百五十五轮 [1]、
+#: 第一百五十六轮 [2]）
 _HEMORRHAGE_DIAGNOSIS_NAME_RE = re.compile(
-    r"(?:脑部?|脑内|颅内|脑干|脑室|小脑|基底节|丘脑|硬膜下|硬膜外|硬膜|"
-    r"蛛网膜下腔)[^，。；,.!?！？\n]{0,4}(?:出血|血肿)|脑挫裂伤"
+    r"(?:脑(?!袋|门|勺|壳|皮)|脑内|颅内|脑干|脑室|小脑|基底节|丘脑|"
+    r"硬膜下|硬膜外|硬膜|蛛网膜下腔)[^，。；,.!?！？\n]{0,4}(?:出血|血肿)|脑挫裂伤"
 )
 
 #: 口语出血表述：「阴道流了一点血」「有少量血」「内裤上有点血」
@@ -4012,11 +4018,27 @@ def _hemorrhage_diagnosis_science(text: str) -> bool:
     source = str(text or "")
     if not _HEMORRHAGE_DIAGNOSIS_NAME_RE.search(source):
         return False
+    if _has_head_trauma(source):
+        # 头皮外伤描述（脑袋/脑门/后脑勺出血）是患者语境，
+        # 不是颅内病名科普（第一百五十六轮 [2]）
+        return False
     if _has_patient_subject(source):
         return False
     if any(marker in source for marker in _FAMILY_HISTORY_MARKERS):
         return False
     if _COURSE_MARKER_RE.search(source) is not None:
+        return False
+    if any(marker in source for marker in _COURSE_MARKERS):
+        # 词级病程线索（刚刚/一直/反复…）同样是患者语境
+        # （第一百五十六轮 [1]）
+        return False
+    if any(cue in source for cue in _DEFINITION_ACUTE_CUES):
+        # 急性修饰（突发/剧烈/大量…）不是病名科普
+        # （第一百五十六轮 [1]）
+        return False
+    if re.search(r"(?:术后|手术后|以后|之后)", source) is not None:
+        # 术后/病程先后表述同样是患者语境
+        # （第一百五十六轮 [1]）
         return False
     if re.search(r"(?:了|啦)\s*$", source) is not None:
         return False
@@ -7181,10 +7203,13 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
     if "颅内出血" not in matches:
         for variant in _HEMORRHAGE_DIAGNOSIS_VARIANT_RE.finditer(text):
             if re.search(
-                r"(?:没有|未见|无|排除|除外|不是|否认)",
+                # 裸「没/未」与「没再/没见/未发现/尚未」都是阴性表述：
+                # 否定词会被匹配区吞掉，必须在区内过滤
+                # （第一百五十六轮 [4]）
+                r"(?:没|未|无|排除|除外|不是|否认)",
                 variant.group(0),
             ):
-                # 「脑内没有出血」是否认，不是诊断
+                # 「脑内没有出血」「脑内未发现出血」是否认，不是诊断
                 continue
             prefix = _clause_prefix(text, variant.start())
             variant_end = variant.end()

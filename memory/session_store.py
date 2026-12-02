@@ -5727,6 +5727,15 @@ class SessionStore:
                 )
                 if tail_where is not None else None
             )
+            #: 本行软字段（标题等）指纹：同秒兄弟只有软字段不同，
+            #: 无 id 行不能锚到软字段不同的正主键行（第一百五十六轮
+            #: [7]）
+            expected_soft = None
+            if soft_where is not None and backup_softs:
+                expected_soft = tuple(
+                    self._tail_value_key(value)
+                    for value in soft_where[1]
+                )
             #: 本行内容按内容指纹口径归一化：同秒同尾孪生（内容不同、
             #: 尾字段相同）不能都锚到同一个合成行（第九十九轮 [8]）
             wanted_content = None
@@ -5742,6 +5751,12 @@ class SessionStore:
             synth_match = None
             synth_fallback = None
             for synth_id in (backup_tails or backup_profiles):
+                if synth_id > 0:
+                    # 只允许锚定合成负键：正主键行的元数据属于那条
+                    # 记录本身，无 id 行借它会把同秒兄弟的 raw 主键
+                    # 当成自己的，重导时抢占兄弟的存活行
+                    # （第一百五十六轮 [7]）
+                    continue
                 if str(backup_created.get(synth_id) or "") != created_key:
                     continue
                 if _normalize_profile_name(
@@ -5774,6 +5789,15 @@ class SessionStore:
                     ):
                         # 同内容孪生靠备注区分合成行：不能把另一条
                         # 孪生的备注行锚到本行（第一百三十四轮 [14]）
+                        continue
+                if expected_soft is not None:
+                    synth_soft = backup_softs.get(synth_id)
+                    if (
+                        synth_soft is not None
+                        and synth_soft != expected_soft
+                    ):
+                        # 软字段（标题）不同的同秒行是另一条记录
+                        # （第一百五十六轮 [7]）
                         continue
                 if synth_fallback is None:
                     synth_fallback = synth_id
@@ -8016,6 +8040,31 @@ class SessionStore:
                 return False
             return row is not None
 
+        def _candidate_same_profile(candidate: int) -> bool:
+            """候选行是否与当前备份行同档案。
+
+            另一成员的同名同秒记录不是本行的存活版本：恢复备份时
+            不能拿它顶替被删记录（第一百五十六轮 [6]）。
+            """
+            if not row_profile:
+                return True
+            try:
+                row = self._conn.execute(
+                    f"SELECT profile FROM {table} WHERE id = ?",
+                    (candidate,),
+                ).fetchone()
+            except sqlite3.Error:
+                return True
+            if row is None:
+                return True
+            try:
+                value = row["profile"]
+            except (KeyError, IndexError):
+                return True
+            return _normalize_profile_name(
+                str(value or "")
+            ) == _normalize_profile_name(row_profile)
+
         def _candidate_content_matches_backup(candidate: int) -> bool:
             """候选内容列是否仍与当前备份行一致（编辑只发生在软字段）。"""
             if not backup_contents or not content_columns:
@@ -8284,6 +8333,13 @@ class SessionStore:
                 return False
             if not _soft_matches(candidate):
                 return True
+            # 跨档案的同名记录不是本行的继承版本：另一成员的同秒
+            # 终态/同内容记录不能顶替本行的被删记录；改挂场景须有
+            # 本备份谱系证据（第一百五十六轮 [6]）
+            same_lineage = (
+                _candidate_same_profile(candidate)
+                or _candidate_origin_includes_source(candidate)
+            )
             # 软字段命中的继承记录：内容与尾字段全同（无尾字段的表
             # 按内容）、或本地编辑证据确实可归属本行（可编辑列差异
             # 或本地终态）才放行；普通文本编辑的同秒孪生仍按外来
@@ -8293,6 +8349,7 @@ class SessionStore:
                 (
                     _candidate_content_matches_backup(candidate)
                     and (tail_where is None or _tail_matches(candidate))
+                    and same_lineage
                 )
                 or (
                     (
@@ -8309,6 +8366,7 @@ class SessionStore:
                             # 终态本身即可作为归属证据
                             # （第一百二十二轮 [10]）
                             and _tail_matches_except_terminal(candidate)
+                            and same_lineage
                         )
                         or (
                             _candidate_edited(candidate)
@@ -21926,8 +21984,8 @@ class SessionStore:
     def delete_appointment(self, appointment_id: int) -> bool:
         with self._write_and_checkpoint():
             appt_row = self._conn.execute(
-                "SELECT profile, title, scheduled_at, note, owner_visit_id"
-                " FROM appointments WHERE id = ?",
+                "SELECT profile, title, scheduled_at, note, owner_visit_id,"
+                " status FROM appointments WHERE id = ?",
                 (int(appointment_id),),
             ).fetchone()
             cursor = self._conn.execute(
@@ -22060,15 +22118,22 @@ class SessionStore:
                         appt_day = str(
                             appt_row["scheduled_at"] or ""
                         )[:10]
+                        appt_status = str(
+                            appt_row["status"] or ""
+                        )
                         # 就诊已链接另一条待就诊预约（fa 非 0 且不是本
                         # 预约）时，其复诊提醒属于那条计划：删除无关
                         # 旧预约不能把它一起清理（第一百零五轮 [10]）；
-                        # fa=0 时还要求预约日期与就诊当前复诊日期一致
-                        # （第一百零六轮 [9]）
+                        # fa=0 时还要求本预约仍是待就诊状态且日期与
+                        # 就诊当前复诊日期一致——删除已取消/已完成的
+                        # 历史预约不是复诊计划变更，不能删掉就诊仍在
+                        # 使用的提醒（第一百零六轮 [9]、第一百五十六轮
+                        # [8]）
                         if owner_reminder and (
                             owner_linked == int(appointment_id)
                             or (
                                 owner_linked == 0
+                                and appt_status == "upcoming"
                                 and owner_due
                                 and appt_day
                                 and owner_due == appt_day

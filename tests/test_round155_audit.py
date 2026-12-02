@@ -386,11 +386,19 @@ def test_web_inflight_marker_bound_to_open_target():
 
 # ---------------------------------------------------------------- [16]
 def test_web_delete_session_recovers_deferred_draft():
-    # 删除会话时取回其暂存草稿（第一百五十五轮 [16]）
+    # 删除会话时取回其暂存草稿（第一百五十五轮 [16]）；
+    # 第一百五十六轮 [9][13] 起收集/移除/放回抽成共用助手
     source = _app_js()
+    helpers = source[
+        source.index("function collectSessionDraftTexts"):
+        source.index("async function deleteHistory")
+    ]
+    assert "'medix.deferredDraft.' + id" in helpers
+    assert "function restoreDeletedDraftTexts" in helpers
+    assert "UNASSIGNED_DRAFT_PROFILE" in helpers
     start = source.index("async function deleteHistory(item)")
     end = source.index("async function renameHistory", start)
     block = source[start:end]
-    assert "medix.deferredDraft.' + item.id" in block
-    assert "deletedDeferredDraft" in block
-    assert "UNASSIGNED_DRAFT_PROFILE" in block
+    assert "collectSessionDraftTexts([item.id])" in block
+    assert "dropSessionDraftSlots([item.id])" in block
+    assert "restoreDeletedDraftTexts(deletedDrafts)" in block
