@@ -1474,7 +1474,8 @@ def _mentions_other_drug_alias(
 #: （血糖高）不是拟用宾语（第一百五十五轮 [6]、第一百五十七轮
 #: [5][13]）
 _INTENT_OBJECT_VERB_RE = re.compile(
-    r"^\s*(?:吃|喝|服|用|点|来)?\s*"
+    r"^\s*(?:少|多|再|先|稍|稍微|适量|少量)?\s*"
+    r"(?:吃|喝|服|用|点|来)?\s*"
     r"(?:点|些|一点|一些|一片|一颗|一口|一杯|一瓶|一碗)?\s*"
 )
 _INTENT_OTHER_TARGET_RE = re.compile(
@@ -1488,6 +1489,30 @@ _INTENT_FOOD_BEFORE_RE = re.compile(
     r"奶茶|饮料|饭(?!后|前|店|量)|菜(?!刀|市场)|水果|零食|"
     r"牛奶|豆浆|肉(?!眼)|海鲜|辣条|冷饮|冰淇淋|蛋糕|糖(?!尿))\s*$"
 )
+#: 宾语作话题前置于情态词的语序：火锅能吃吗/咖啡可以喝吗
+#: （第一百五十八轮 [12]）
+_INTENT_TOPIC_FOOD_RE = re.compile(
+    r"(?:火锅|烧烤|酒(?!店|精)|啤酒|白酒|红酒|咖啡|茶(?!叶)|"
+    r"奶茶|饮料|饭(?!后|前|店|量)|菜(?!刀|市场)|水果|零食|"
+    r"牛奶|豆浆|肉(?!眼)|海鲜|辣条|冷饮|冰淇淋|蛋糕|糖(?!尿))\s*$"
+)
+
+
+def _intent_topic_target(text: str, alias_lower: str) -> bool:
+    """意图词前的话题是否是食物/其它药名（火锅能吃吗/泰诺能吃吗）。"""
+    lowered = normalize_brand_drug_names(str(text or "")).strip().lower()
+    if not lowered:
+        return False
+    alias_lower = str(alias_lower or "").lower()
+    for group_items in DRUG_GROUPS.values():
+        for _canonical, aliases in group_items:
+            for alias in aliases:
+                alias_text = str(alias).lower()
+                if len(alias_text) < 2 or alias_text in alias_lower:
+                    continue
+                if lowered.endswith(alias_text):
+                    return True
+    return _INTENT_TOPIC_FOOD_RE.search(lowered) is not None
 
 
 def _intent_targets_other(text: str, alias_lower: str) -> bool:
@@ -1517,7 +1542,9 @@ def _intent_targets_other(text: str, alias_lower: str) -> bool:
     before_seg = re.split(
         r"[；;，,。.！!？?\n]", source[:match.start()]
     )[-1]
-    return _INTENT_FOOD_BEFORE_RE.search(before_seg) is not None
+    if _INTENT_FOOD_BEFORE_RE.search(before_seg) is not None:
+        return True
+    return _intent_topic_target(before_seg, alias_lower)
 
 
 def _dose_continuation_names_other(text: str, alias_lower: str) -> bool:
@@ -1604,12 +1631,12 @@ _RECENT_NO_EAT_CONTEXT = re.compile(
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
     # 口语副词不能打断近期停药判定：不吃了才两天/刚两天/不到两天
     # （第一百五十七轮 [1]）
-    r"(?:才|刚刚?|只|仅|不到|将近|快|就)?\s*"
+    r"(?:(?:才|刚刚?|只|仅|不到|将近|快|就)\s*)*"
     r"(?:1[0-4]|[1-9]|[一二两三四五六七八九十]|十[一二三四]?|"
     r"[一二两三四五六七八九][一二两三四五六七八九]|半|几|好几)"
     r"\s*(?:天|日)(?:了)?"
     r"|(?:不吃|不吃了|不再吃|不再服用)(?:了)?\s*"
-    r"(?:才|刚刚?|只|仅|不到|将近|快|就)?\s*"
+    r"(?:(?:才|刚刚?|只|仅|不到|将近|快|就)\s*)*"
     r"(?:(?:1|一)\s*(?:个)?\s*(?:周|星期|礼拜)\s*(?:半)?"
     r"|半\s*(?:个)?\s*(?:周|星期|礼拜)"
     r"|(?:2|两|二)\s*(?:个)?\s*(?:周|星期|礼拜)(?!半))(?:了)?"
