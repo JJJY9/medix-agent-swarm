@@ -1133,6 +1133,16 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         days.discard(0)
         if days:
             return len(days) / 7
+    weekday_days = re.search(
+        # 「每周五天」是每周 N 天；「天」是星期字，不能让它落进
+        # 连写星期被误算成 2 天（第一百五十三轮 [6]）
+        r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*天",
+        text,
+    )
+    if weekday_days:
+        count = _frequency_count(weekday_days.group(1))
+        if count and 1 <= count <= 7:
+            return count / 7
     weekday_concat = re.search(
         # 连写星期：每周一三五（第一百五十二轮 [15]）
         r"每(?:周|星期|礼拜)\s*"
@@ -5853,8 +5863,11 @@ class SessionStore:
                 cache = {}
                 provenance = getattr(self, "_import_provenance", None)
                 current_source = str(
-                    (provenance or {}).get("source") or ""
+                    getattr(self, "_origin_scope", "")
+                    or (provenance or {}).get("source")
+                    or ""
                 )
+                legacy_origin_map: Optional[Dict[str, list]] = None
                 try:
                     for origin_row in self._conn.execute(
                         "SELECT key, value FROM app_state"
@@ -5865,14 +5878,31 @@ class SessionStore:
                             local_key = int(
                                 str(origin_row["key"]).rsplit(":", 1)[1]
                             )
-                            stored_source, _, raw_text = str(
+                            stored_source, sep, raw_text = str(
                                 origin_row["value"]
                             ).rpartition(":")
-                            if (
-                                not current_source
-                                or stored_source != current_source
-                            ):
-                                continue
+                            if sep:
+                                if (
+                                    not current_source
+                                    or stored_source != current_source
+                                ):
+                                    continue
+                            else:
+                                # 第一百五十一轮写入的纯数字侧车：
+                                # 仅当该行的导入来源包含当前备份源时
+                                # 采纳（升级兼容，第一百五十三轮 [5]）
+                                if not current_source:
+                                    continue
+                                if legacy_origin_map is None:
+                                    legacy_origin_map = (
+                                        self._get_import_origin_map(table)
+                                    )
+                                if current_source not in (
+                                    legacy_origin_map.get(str(local_key))
+                                    or []
+                                ):
+                                    continue
+                                raw_text = str(origin_row["value"])
                             cache[local_key] = int(raw_text)
                         except (TypeError, ValueError):
                             continue
@@ -12378,12 +12408,16 @@ class SessionStore:
         """记录导入插入行的备份原始主键（同秒孪生归属的最强证据）。
 
         值按「备份来源:原始主键」记录：不同备份源的原始主键空间相互
-        独立，合并导入时不能混淆。无 source_id 的旧备份不记录（沿用
-        旧宽策略）；侧车键与导入同一事务写入（第一百五十一轮 [3]、
-        第一百五十二轮 [3][11]）。
+        独立，合并导入时不能混淆；无 source_id 的旧备份用内容校验和
+        派生稳定合成来源（第一百五十三轮 [5]）。侧车键与导入同一
+        事务写入（第一百五十一轮 [3]、第一百五十二轮 [3][11]）。
         """
         provenance = getattr(self, "_import_provenance", None)
-        source = str((provenance or {}).get("source") or "")
+        source = str(
+            getattr(self, "_origin_scope", "")
+            or (provenance or {}).get("source")
+            or ""
+        )
         if not source:
             return
         try:
@@ -12487,6 +12521,16 @@ class SessionStore:
             {"source": backup_source, "origins": import_origins}
             if backup_source else None
         )
+        #: 行级来源的作用域：带 source_id 的备份按来源隔离；无
+        #: source_id 的旧备份用内容校验和派生稳定合成来源，使同一
+        #: 旧备份重导可命中、不同旧文件互相隔离（第一百五十三轮 [5]）
+        if backup_source:
+            self._origin_scope = backup_source
+        else:
+            try:
+                self._origin_scope = "legacy:" + _backup_checksum(data)
+            except Exception:
+                self._origin_scope = ""
 
         raw_sessions = data.get("sessions")
         raw_profiles = data.get("profiles")
@@ -15732,6 +15776,13 @@ class SessionStore:
                                 local_owner in inserted_visit_ids
                                 and backup_status in ("upcoming", "completed")
                             )
+                            # 已取消的历史预约：即使预约日期与就诊当前
+                            # 复诊日不一致（取消后又改期这一正常流程），
+                            # 也保留归属与标记，供「恢复待就诊」的重复
+                            # 预约/日期校验使用（第一百五十三轮 [10]）
+                            and not (
+                                backup_status == "cancelled" and local_owner
+                            )
                             and owner_visit_day != str(
                                 appointment_row["scheduled_at"] or ""
                             )[:10]
@@ -18361,6 +18412,7 @@ class SessionStore:
                     origin_map[str(row_id)] = [backup_source]
                 self._set_import_origin_map(import_table, origin_map)
         self._import_provenance = None
+        self._origin_scope = ""
 
         return {
             "imported": imported,
@@ -24841,7 +24893,9 @@ class SessionStore:
                 # 排除（第七十三轮审查）
                 normalized["stopped_at"] = ""
                 normalized["stop_reason"] = ""
-                normalized["resumed_at"] = now
+                # 与默认打卡时间同精度（分钟）：重新启用当分钟内
+                # 记录的剂量不能被当作旧疗程丢弃（第一百五十三轮 [11]）
+                normalized["resumed_at"] = str(now)[:16]
                 # 停用区间不应计入应服次数：只要发生 停用→启用
                 # （包括列表按钮只发送 active 的场景），当前疗程就
                 # 从今天重新起算（旧记录保留在 medication_history）
