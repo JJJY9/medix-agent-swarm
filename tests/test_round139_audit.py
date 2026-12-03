@@ -396,10 +396,11 @@ def test_web_flush_draft_marks_unassigned():
 
 
 def test_web_send_early_submit_marks_unassigned():
-    # 200ms 内提交也按未归属处理（第一百三十九轮 [11]）
+    # 200ms 内提交也按未归属处理（第一百三十九轮 [11]）；
+    # send() 随轮次增长，窗口放宽到 7000 仍限于同一函数
     source = _app_js()
     start = source.index("async function send(")
-    block = source[start:start + 6000]
+    block = source[start:start + 7000]
     assert "adoptedSessionUnrenderedDraft()" in block
     assert "draftProfile = UNASSIGNED_DRAFT_PROFILE;" in block
 

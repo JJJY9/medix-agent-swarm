@@ -413,15 +413,19 @@ def test_drop_followup_clears_dangling_reminder_links(store):
     assert store._conn.execute(
         "SELECT id FROM appointments WHERE id = ?", (appointment,)
     ).fetchone() is None
-    assert store._conn.execute(
-        "SELECT id FROM reminders WHERE id = ?", (reminder,)
-    ).fetchone() is None
+    # 其它就诊仍引用该提醒：只脱钩不删除（第一百七十轮 [9]）
+    reminder_row = store._conn.execute(
+        "SELECT id, appointment_id FROM reminders WHERE id = ?",
+        (reminder,),
+    ).fetchone()
+    assert reminder_row is not None
+    assert int(reminder_row["appointment_id"]) == 0
     vb_row = store._conn.execute(
         "SELECT followup_reminder_id FROM visit_records WHERE id = ?",
         (vb,),
     ).fetchone()
-    # 提醒已删：其它就诊指向它的复诊链接不能悬空
-    assert int(vb_row["followup_reminder_id"]) == 0
+    # 共享提醒保留：其它就诊的复诊链接不被清空
+    assert int(vb_row["followup_reminder_id"]) == reminder
 
 
 # ---------------------------------------------------------------- 认证

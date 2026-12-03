@@ -275,6 +275,13 @@ def _same_negated_symptom(symptom: str, negated: str) -> bool:
     negated = str(negated or "")
     if symptom in ("疼", "痛"):
         return "疼" in negated or "痛" in negated
+    if symptom in ("压迫感", "压榨感", "紧缩感", "胸闷"):
+        # 胸部压迫感/压榨感与胸痛是同一症状族
+        # （第一百七十轮 [3]）
+        return (
+            "胸" in negated or "痛" in negated or "疼" in negated
+            or symptom in negated
+        )
     if symptom == "喘":
         return "喘" in negated or "呼吸" in negated
     if symptom in ("烧", "发烧", "发热", "低烧", "高烧"):
@@ -328,8 +335,9 @@ def _trailing_negation_in_clause(
         # 「又有点疼/又隐隐作痛/又稍微有点喘」（第一百三十六轮 [1]）
         r"(?:\s|开始|有一点点|有点点|有点|有些|有一点|有点儿|稍微|略微|隐隐(?:地)?|"
         r"微微|似乎|好像|感觉|觉得|还是|依然|仍然|地)*"
-        r"(?:作)?(?P<sym>疼|痛|犯|发作|出现|咳嗽|咳|喘|发烧|发热|"
-        r"出血|晕|吐|拉稀|腹泻|肿|麻|抽搐|"
+        r"(?:作)?(?P<sym>疼|痛|压迫感|压榨感|紧缩感|胸闷|犯|发作|出现|"
+        r"咳嗽|咳|喘|发烧|发热|"
+        r"出血|晕|吐|拉稀|腹泻|肿|麻|抽搐|头疼|头痛|"
         # 「抽搐没有了，现在还在抽」：裸「抽」需排除抽血/抽烟
         # （第一百五十四轮 [2]）
         r"抽(?!血|烟|签|奖|查|身|空|时|动|屉|水))",
@@ -361,6 +369,25 @@ def _trailing_negation_in_clause(
                 return False
         elif _same_negated_symptom(symptom, negated_clause):
             return False
+    if recurrence is None:
+        # 省略谓语的复发：「胸痛没有了，现在又有了/又开始了」
+        # 同样是本症状复发（第一百七十轮 [3]）；紧邻处点名了
+        # 别的症状（咳嗽又开始了）时不撤销本短语否定
+        generic = re.search(
+            r"(?:又|再次|重新)(?:开始|出现|犯|来|有)(?:了)?"
+            r"(?=\s*(?:[，。；;！？!?]|$))",
+            follow,
+        )
+        if generic is not None:
+            before_generic = follow[
+                max(0, generic.start() - 8):generic.start()
+            ]
+            if re.search(
+                r"(?:咳嗽|咳|喘|发烧|发热|头晕|头疼|头痛|恶心|呕吐|"
+                r"腹泻|拉稀|皮疹|瘙痒|心慌|心悸|气短)",
+                before_generic,
+            ) is None:
+                return False
     # 后续分句的持续症状同样撤销后置否定：「胸痛没有了」是过去时，
     # 「现在还是疼/还在烧/疼得厉害」是当前症状
     # （第一百三十七轮 [1]）
@@ -530,11 +557,16 @@ _SEIZURE_VARIANT_RE = re.compile(
 #: 间隔单独成组，供匹配区内否定过滤（嘴角没歪/半边身子没有麻木）
 #: （第一百六十八轮 [4][10]）
 _STROKE_VARIANT_RE = re.compile(
-    r"(?P<mouth>(?:口角|嘴角|嘴巴|嘴)"
+    r"(?P<mouth>(?:口角|嘴角|嘴巴|嘴|脸)"
     r"(?P<mouth_gap>[^，。；,.!?！？\n]{0,5}?)(?:歪|偏斜|斜))"
-    r"|(?P<limb>(?:半边身子|半身|一侧身子|半边身体|半个身子|半边手脚)"
+    r"|(?P<limb>(?:半边身子|半身|一侧身子|半边身体|半个身子|半边手脚|"
+    r"一侧肢体|单侧肢体|一侧手脚|单侧手脚)"
     r"(?P<limb_gap>[^，。；,.!?！？\n]{0,5}?)"
-    r"(?:动不了|不能动|动弹不得|没知觉|麻木|发麻))"
+    # 口语描述词：无力/没力气/使不上劲/不听使唤（第一百七十轮 [1]）；
+    # 「没有力气/不听使唤」自带否定字但这里是谓语而非间隔，不会被
+    # _stroke_gap_negated 误判
+    r"(?:动不了|不能动|动弹不得|没知觉|麻木|发麻|无力|没力气|"
+    r"没有力气|乏力|没劲|发软|使不上劲|抬不起来|不好使|不听使唤))"
     r"|(?P<speech>(?:说话|言语|口齿)"
     r"(?P<speech_gap>[^，。；,.!?！？\n]{0,5}?)"
     r"(?:不清楚|不清|含糊|不利索|大舌头))"
@@ -544,7 +576,10 @@ _STROKE_VARIANT_RE = re.compile(
 #: 的一部分（第一百六十九轮 [5]）
 _STROKE_GAP_INFIX_RE = re.compile(
     r"(?:忍不住|不禁|不由得|不自主|不由自主|不自觉|不停(?:地)?|"
-    r"不断|不听使唤|无缘无故|无故|毫无征兆)"
+    r"不断|不听使唤|无缘无故|无故|毫无征兆|"
+    # 控制不住/不受控制/无法控制/止不住 同样是真实描述
+    # （第一百七十轮 [5]）
+    r"控制不住|不受控制|无法控制|止不住)"
 )
 _STROKE_GAP_NEG_RE = re.compile(r"(?:没|未|无|不)")
 
@@ -1282,6 +1317,15 @@ def _non_pregnancy_bleeding_site(
         source = re.sub(
             r"(?:没有?|未|不是|排除)\s*怀孕", "", str(context or "")
         )
+        # 家属分句里的怀孕/妊娠（我妈怀孕/老婆怀孕）不是患者本人的
+        # 产科语境（第一百七十轮 [12]）
+        source = "；".join(
+            clause
+            for clause in re.split(r"[，。；;,.!?！？\n]", source)
+            if not any(
+                marker in clause for marker in _FAMILY_HISTORY_MARKERS
+            )
+        )
         obstetric = bool(
             re.search(
                 r"孕\s*[0-9一二三四五六七八九十]+\s*[周月]", source
@@ -1290,6 +1334,9 @@ def _non_pregnancy_bleeding_site(
                 word in source
                 for word in ("怀孕", "妊娠", "早孕", "孕妈", "准妈妈")
             )
+            # 近期停经/月经推迟同样是妊娠语境：小便后见红按孕产期
+            # 出血处理（第一百七十轮 [11]）
+            or _recent_amenorrhea_positive(source)
         )
     if obstetric:
         # 会阴/伤口出血（产后常在便溺时发现）仍按孕产期出血处理
@@ -1304,11 +1351,20 @@ def _non_pregnancy_bleeding_site(
         for word in _NON_PREG_BLEEDING_WORDS:
             if word in ("术后", "伤口"):
                 continue
+            # 小便/尿：纯时机词（后/完/时）不是泌尿部位——
+            # 「小便后见红/出血」是孕产期出血（第一百七十轮 [2]）；
+            # 便/痰/呕等其它部位词维持原邻接窗口
+            strict_timing = word in (
+                "小便", "尿液", "尿里", "尿中", "排尿",
+            )
             for match in re.finditer(re.escape(word), combined):
                 after = combined[match.end(): match.end() + 4]
-                if re.match(
-                    r"[^，。；]{0,2}(?:出血|流血|见红|血)", after
-                ):
+                gap = (
+                    r"(?:(?![后完时])[^，。；]){0,2}"
+                    if strict_timing
+                    else r"[^，。；]{0,2}"
+                )
+                if re.match(gap + r"(?:出血|流血|见红|血)", after):
                     return True
         return False
     return any(
@@ -4490,7 +4546,7 @@ _DOSE_MISSED_PATTERN = re.compile(
     r"大前天|大前晚|(?<!大)前天|(?<!大)前晚|刚才|这次|这一顿|这顿|"
     # 「周一起就没吃」：星期语序与英文 since Monday 同口径
     # （第一百六十九轮 [4]）
-    r"(?:周|星期|礼拜)[一二三四五六日天](?:起|开始)?|"
+    r"(?<![每])(?:周|星期|礼拜)[一二三四五六日天](?:起|开始)?|"
     r"[0-9一二两三四五六七八九十]+(?:天|日)来?|几天|数天|两三天|"
     r"[0-9一二两三四五六七八九十]+周来?|几周)"
     r"[^，。；,.!?！？\n]{0,8}"
@@ -4938,7 +4994,7 @@ _RECENT_STOP_PATTERN = re.compile(
 _RECENT_NO_EAT_PATTERN = re.compile(
     r"(?:今天|昨天|前天|刚才|刚刚|今早|昨晚|凌晨|前几天|"
     # 「周一起就不吃了」同样按近期停药（第一百六十九轮 [4]）
-    r"(?:周|星期|礼拜)[一二三四五六日天](?:起|开始)?|"
+    r"(?<![每])(?:周|星期|礼拜)[一二三四五六日天](?:起|开始)?|"
     r"最近|近来|近期|"
     # 前置时长同样只认 ≤14 天/≤2 周（第一百六十四轮 [7]）
     r"(?:1[0-4]|[1-9]|[一二三四五六七八九]|十[一二三四]?)\s*天前|"
@@ -6783,6 +6839,9 @@ def _active_medical_text(
         "月经",
         raw,
     )
+    # 前置语序「没来大姨妈/没来姨妈」同样含家属称谓「妈」，
+    # 先归一为月经再做家属分句过滤（第一百七十轮 [11]）
+    raw = re.sub(r"没(?:有)?来(?:大姨妈|姨妈)", "没来月经", raw)
     # 小数剂量（2.5mg）里的句点不是分句边界：切断后剂量续用
     # 识别不到单位，会把当前用药误判为既往（第八十九轮）
     clauses = re.split(r"[，。；;,!?！？\n]|(?<!\d)\.|\.(?!\d)", raw)
@@ -8107,7 +8166,13 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
             # [3][8]）
             or (
                 _has_pregnancy_bleeding(pregnancy_text)
-                and _COMPLAINT_DISCHARGE_RE.search(text) is not None
+                and (
+                    _COMPLAINT_DISCHARGE_RE.search(text) is not None
+                    # 「见红」本身就是产科出血词：停经写病史时
+                    # 「小便后见红」同样是孕产期出血
+                    # （第一百七十轮 [11]）
+                    or "见红" in text
+                )
             )
         )
         and "孕产期出血" not in matches

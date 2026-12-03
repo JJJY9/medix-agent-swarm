@@ -11234,6 +11234,9 @@ class SessionStore:
                         candidate == raw_id
                         and not _same_backup_origin()
                         and not _tail_matches(candidate)
+                        # 行级来源侧车证明该行就是本备份行创建的：
+                        # 编号巧合但同源，仍可认领（第一百七十轮 [13]）
+                        and _row_raw_origin(candidate) != raw_id
                     ):
                         # 漂移库中本地编号恰等于备份主键只是巧合：
                         # 不能延后认领为“本行版本”（第八十七轮）
@@ -11298,6 +11301,10 @@ class SessionStore:
                             )
                             and _tail_signature_unique_for_row(raw_id)
                         )
+                        # 行级来源侧车证明该行就是本备份行创建的
+                        # （含合成负键行）：本地改备注/完成/停药后
+                        # 仍是同一行的存活版本（第一百七十轮 [15]）
+                        or _row_raw_origin(deferred_candidate) == raw_id
                     )
                 )
                 or (
@@ -16857,6 +16864,11 @@ class SessionStore:
                         "SELECT COALESCE(MAX(id), 0) FROM reminders"
                     ).fetchone()[0]
                 )
+                # 本轮导入中已被其它备份行认领的提醒 id：合成键行的
+                # synth 复用不能把它们当作「上次补插的副本」，否则
+                # 正主键行认领存活副本后第二条备份行永不补插
+                # （第一百七十轮 [8]）
+                reminder_claimed_ids: set = set()
                 reminder_group_sizes = self._identity_group_sizes(
                     reminder_valid_rows,
                     IMPORT_LIST_LIMITS["reminders"],
@@ -17497,6 +17509,9 @@ class SessionStore:
                             note_value=note,
                         )
                         if existing_reminder_id is not None:
+                            reminder_claimed_ids.add(
+                                int(existing_reminder_id)
+                            )
                             if reminder_id > 0:
                                 raw_reminder_id_map.setdefault(
                                     reminder_id, existing_reminder_id
@@ -17841,20 +17856,23 @@ class SessionStore:
                             for other_id in reminder_backup_meta["tails"]
                         )
                         if twin_backup_row:
-                            synth_hit = self._conn.execute(
-                                "SELECT 1 FROM app_state s"
+                            synth_hits = self._conn.execute(
+                                "SELECT r.id FROM app_state s"
                                 " JOIN reminders r"
                                 " ON s.key = 'import_raw_origin:reminders:'"
                                 " || r.id"
                                 " WHERE s.value LIKE ?"
-                                " AND r.id <= ? LIMIT 1",
+                                " AND r.id <= ? LIMIT 4",
                                 (
                                     "%:"
                                     + str(_synthetic_backup_id(raw)),
                                     reminder_pre_max_id,
                                 ),
-                            ).fetchone()
-                            if synth_hit is not None:
+                            ).fetchall()
+                            if any(
+                                int(row["id"]) not in reminder_claimed_ids
+                                for row in synth_hits
+                            ):
                                 continue
                     cursor = self._conn.execute(
                         """
@@ -18993,7 +19011,6 @@ class SessionStore:
                 visit_day = str(
                     half_row["next_followup_date"] or ""
                 )[:10]
-                due_day = str(half_row["due_at"] or "")[:10]
                 appt_row = self._conn.execute(
                     "SELECT id, status, scheduled_at FROM appointments"
                     " WHERE profile = ?"
@@ -19010,10 +19027,11 @@ class SessionStore:
                 if appt_row is None:
                     continue
                 appt_day = str(appt_row["scheduled_at"] or "")[:10]
-                if not appt_day or (
-                    appt_day != visit_day and appt_day != due_day
-                ):
-                    # 复诊计划已改期：保留提醒
+                if not appt_day or appt_day != visit_day:
+                    # 复诊计划已改期：保留提醒。不能拿提醒 due 日
+                    # 兜底匹配——生产复诊提醒 due=计划日-1，会与
+                    # 前一天已完成的历史预约同日而误删
+                    # （第一百七十轮 [14]）
                     continue
                 self._conn.execute(
                     "DELETE FROM reminders WHERE id = ? AND done = 0"
@@ -24173,29 +24191,48 @@ class SessionStore:
                     )
                 except sqlite3.Error:
                     pass
-                doomed_reminders = [
-                    int(pending["id"])
-                    for pending in self._conn.execute(
-                        "SELECT id FROM reminders"
-                        " WHERE done = 0 AND appointment_id = ?",
-                        (appointment,),
-                    ).fetchall()
-                ]
+                pending_rows = self._conn.execute(
+                    "SELECT id FROM reminders"
+                    " WHERE done = 0 AND appointment_id = ?",
+                    (appointment,),
+                ).fetchall()
+                doomed_reminders = []
+                for pending in pending_rows:
+                    pending_id = int(pending["id"] or 0)
+                    if not pending_id:
+                        continue
+                    shared_ref = self._conn.execute(
+                        "SELECT 1 FROM visit_records"
+                        " WHERE followup_reminder_id = ?"
+                        " AND followup_appointment_id != ?"
+                        " LIMIT 1",
+                        (pending_id, appointment),
+                    ).fetchone()
+                    if shared_ref is not None:
+                        # 其它就诊仍把它当作复诊待办：只脱钩，不能
+                        # 随本就诊级联删除（第一百七十轮 [9]）
+                        self._conn.execute(
+                            "UPDATE reminders SET appointment_id = 0,"
+                            " updated_at = ? WHERE id = ?",
+                            (self._now(), pending_id),
+                        )
+                    else:
+                        doomed_reminders.append(pending_id)
                 self._conn.execute(
                     "DELETE FROM appointments WHERE id = ?",
                     (appointment,),
                 )
-                self._conn.execute(
-                    "DELETE FROM reminders"
-                    " WHERE done = 0 AND appointment_id = ?",
-                    (appointment,),
-                )
                 if doomed_reminders:
-                    # 其它就诊遗留指向这些提醒的复诊链接同样解除，
-                    # 否则提醒已删而链接仍指向它，复诊会被永久抑制
                     placeholders = ",".join(
                         "?" for _ in doomed_reminders
                     )
+                    self._conn.execute(
+                        "DELETE FROM reminders"
+                        f" WHERE id IN ({placeholders}) AND done = 0",
+                        tuple(doomed_reminders),
+                    )
+                    # 其它就诊遗留指向这些提醒的复诊链接同样解除，
+                    # 否则提醒已删而链接仍指向它，复诊会被永久抑制
                     self._conn.execute(
                         "UPDATE visit_records"
                         " SET followup_reminder_id = 0"

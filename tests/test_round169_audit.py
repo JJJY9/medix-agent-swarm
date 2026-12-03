@@ -328,13 +328,16 @@ def test_web_overflow_removal_respects_owner():
     source = (
         ROOT / "web" / "app.js"
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert "function draftOverflowOwnedBySession(ownerValue)" in source
     assert "function draftOverflowOwnedByCurrentSession()" in source
     assert (
-        "if (draftOverflowOwnedByCurrentSession()) {\n"
+        "if (draftOverflowOwnedBySession(ownerSnapshot)) {\n"
         "          safeSessionRemove(DRAFT_OVERFLOW_KEY);"
     ) in source
+    # 会话作用域守卫见第一百七十轮 [10]
     assert source.count(
-        "draftOverflowAbandoned && draftOverflowOwnedByCurrentSession()"
+        "draftOverflowAbandonedHere() "
+        "&& draftOverflowOwnedByCurrentSession()"
     ) == 3
 
 
