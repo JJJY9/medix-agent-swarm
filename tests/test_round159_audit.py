@@ -243,22 +243,24 @@ def test_frequency_compound_and_en_dash(text, expected):
 
 # ---------------------------------------------------------------- [10][11]
 def test_web_overflow_slot_recoverable():
-    # 合并超限的尾部写入可恢复的本地溢出槽并在加载时注入
-    # （第一百五十九轮 [10]）
+    # 合并超限的尾部写入可恢复的溢出槽并在加载时分段注入
+    # （第一百五十九轮 [10]；第一百六十轮 [12][13][17] 改为
+    # sessionStorage、追加写入与分段恢复）
     source = _app_js()
     assert "const DRAFT_OVERFLOW_KEY = 'medix.draftOverflow';" in source
     restore = source[
         source.index("function restoreDeletedDraftTexts"):
         source.index("async function deleteHistory")
     ]
-    assert "safeStorageSet(" in restore
-    assert "DRAFT_OVERFLOW_KEY, merged.slice(DRAFT_INPUT_MAX)" in restore
+    assert "previousOverflow" in restore
+    assert "DRAFT_OVERFLOW_KEY" in restore
     load = source[
         source.index("function loadDraft()"):
-        source.index("function loadDraft()") + 1400
+        source.index("function loadDraft()") + 1600
     ]
-    assert "safeStorageGet(DRAFT_OVERFLOW_KEY)" in load
-    assert "safeStorageRemove(DRAFT_OVERFLOW_KEY)" in load
+    assert "safeSessionGet(DRAFT_OVERFLOW_KEY)" in load
+    assert "overflow.slice(DRAFT_INPUT_MAX)" in load
+    assert "overflowRest" in load
 
 
 def test_web_cross_owner_draft_persisted_before_clear():

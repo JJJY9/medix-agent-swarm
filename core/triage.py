@@ -53,6 +53,7 @@ RED_FLAG_PHRASES = (
     ("意识丧失", "意识丧失"),
     ("不省人事", "意识丧失"),
     ("晕厥", "晕厥"),
+    ("昏厥", "晕厥"),
     ("昏倒", "晕厥"),
     ("晕倒", "晕厥"),
     ("晕过去", "晕厥"),
@@ -361,11 +362,17 @@ def _trailing_negation_in_clause(
     # 「现在还是疼/还在烧/疼得厉害」是当前症状
     # （第一百三十七轮 [1]）
     continuous = re.search(
-        r"(?:还|还是|仍然|依然|仍在|一直|持续|继续)\s*(?:在)?\s*"
+        r"(?:还|还是|仍然|依然|仍在|一直|持续|继续|现在|但是|但)\s*"
+        r"(?:在)?\s*(?:有点|有些|隐隐|轻微|轻微地?)?\s*"
         r"(?P<sym>疼|痛|发烧|发热|低烧|高烧|烧|咳|喘|出血|晕|吐|肿|麻|"
         r"抽搐|抽(?!血|烟|签|奖|查|身|空|时|动|屉|水))"
         r"|(?:疼|痛)得(?:厉害|受不了|直冒汗|睡不着)"
-        r"|越来越(?:疼|痛)",
+        r"|越来越(?:疼|痛)"
+        # 劳力/深呼吸/按压场景补语：「一活动就疼」「走路就疼」
+        # （第一百六十轮 [2]）
+        r"|(?:一活动|一走路|一走动|走路|走动|活动|深呼吸|按压|劳累|"
+        r"运动|上楼|爬楼)(?:时|的时候|后就?|就|后)?"
+        r"[^，。；,.!?！？\n]{0,3}(?:疼|痛)",
         follow,
     )
     if continuous is not None:
@@ -985,7 +992,7 @@ def _has_pregnancy_bleeding(text: str) -> bool:
             # （第一百五十七轮 [3]）
             r"(?:擦|纸|内裤|护垫|卫生巾)[^。；;！!？?\n]{0,8}"
             r"(?:有点|有些|有|见|是|呈|出现|看到)"
-            r"[^。；;！!？?\n]{0,2}(?:粉色|褐色|红色|咖啡色|暗红色)",
+            r"[^。；;！!？?\n]{0,4}(?:粉色|褐色|红色|咖啡色|暗红色)",
         ):
             for match in re.finditer(discharge_pattern, text):
                 span = match.group(0)
@@ -1022,7 +1029,7 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                         for later in re.finditer(
                             r"(?<![不没未])(?:有点|有些|有|见|是|呈|"
                             r"出现|看到)"
-                            r"[^。；;！!？?\n]{0,2}"
+                            r"[^。；;！!？?\n]{0,4}"
                             r"(?:粉色|褐色|红色|咖啡色|暗红色)",
                             text[tail_start:clause_stop],
                         ):
@@ -2825,7 +2832,8 @@ def _clean_complaint_clause(
             # 补语；「问一下胸痛」的礼貌词不是病程证据
             # （第一百五十八轮 [6]）
             or re.search(
-                r"(?:抽搐|抽|晕倒|晕厥|昏过去|昏迷|意识丧失|意识不清|"
+                r"(?:抽搐|抽|晕倒|晕厥|晕过去|昏倒|昏厥|昏过去|昏迷|"
+                r"意识丧失|意识不清|"
                 r"咯血|咳血|呕血|吐血|疼|痛|咳嗽|咳|嗽|吐|咯|烧|晕|"
                 r"喘|呼吸|困难|呕|泻|麻|抖|痒|肿)"
                 r"(?:了)?(?:一下|一会儿|好一会儿|一阵子)",
@@ -3512,6 +3520,15 @@ def patient_complaint_text(text: str) -> str:
                             for word in _EDUCATION_BLOCKERS_STRONG
                         )
                         and _NEGATED_CONTEXT_LEAD.match(clause) is None
+                        # 生活叙述（我最近在准备考试/在减肥）即使带
+                        # 「我」也不建立患者语境（第一百六十轮 [7]）
+                        and not (
+                            subject_seen
+                            and any(
+                                word in clause
+                                for word in _COURSE_CONTEXT_BLOCKERS
+                            )
+                        )
                     )
                 ):
                     context_seen = True
@@ -3910,7 +3927,7 @@ _HEAD_TRAUMA_RE = re.compile(
     r"还在|一直在|一直|不停地|不停|仍然|仍|也|都|真的|确实|是|"
     r"一下|又|还|在|"
     r"疑似|不确定|不知道)\s*){0,3}"
-    r"(?:外伤|受伤|受(?:了点|了些|了)?(?:外)?伤|撞伤|砸伤|磕伤|摔伤|摔破|撞|磕|碰|砸|摔|"
+    r"(?:外伤|受伤|受(?:(?:了|着)?(?:一点|一丁点|一些|点|些)?)?(?:轻|小|外)?伤|撞伤|砸伤|磕伤|摔伤|摔破|撞|磕|碰|砸|摔|"
     r"伤|着地|破|"
     # 部位词直接跟伤口/出血动词同样是头部外伤：后脑勺流血了/
     # 头顶出血/后脑勺缝了三针（第一百零八轮 [1]）；持续出血与
@@ -4253,7 +4270,17 @@ _DOSE_MISSED_OBJECT_FIRST_RE = re.compile(
     r"(?:没吃|未吃|没有吃|没服用|未服用|没有服用|没服|未服|没有服|"
     r"没口服|漏服用?|忘(?:记)?服用?)"
     r"([^，。；,.!?！？\n]{0,12}?)"
+    # 时长也可能落在下一分句（华法林没有吃，已经三天了；
+    # 活动文本用「；」连接分句）（第一百六十轮 [3]）
+    r"(?:[，,；;]\s*(?:已经|已|有|都|差不多|大概|大约)?\s*)?"
     r"[0-9一二两三四五六七八九十]+(?:天|日|周)"
+)
+#: 漏服时长落在下一分句（华法林没有吃，已经三天了）：
+#: 纯时长分句（第一百六十轮 [3]）
+_DOSE_GAP_CLAUSE_RE = re.compile(
+    r"^(?:已经|已|有|都|差不多|大概|大约)?\s*"
+    r"(?:[0-9一二两三四五六七八九十半几]+|好几)\s*多?\s*"
+    r"(?:天|日|周)(?:了|多)?\s*$"
 )
 
 
@@ -6457,6 +6484,20 @@ def _active_medical_text(
             _DOSE_MISSED_PATTERN.search(clause)
             or _DOSE_MISSED_OBJECT_FIRST_RE.search(clause)
         )
+        if (
+            not dose_missed
+            and re.search(
+                r"(?:没吃|没有吃|未吃|没服用|未服用|没有服用|没服|未服|"
+                r"没有服)",
+                clause,
+            )
+        ):
+            # 漏服时长落在下一分句（华法林没有吃，已经三天了）：
+            # 仍处于用药/抗凝状态（第一百六十轮 [3]）
+            for follow_clause in clauses[index + 1:index + 3]:
+                if _DOSE_GAP_CLAUSE_RE.match(follow_clause.strip()):
+                    dose_missed = True
+                    break
         if dose_missed and _LONG_STOP_PATTERN.search(clause):
             # 同分句同时有远期停药与漏服：只有漏服对象是高风险药
             # 才保留，并且只保留漏服片段，不能把同句远期停药的
@@ -7421,10 +7462,14 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
         for variant in _SEIZURE_VARIANT_RE.finditer(text):
             prefix = _clause_prefix(text, variant.start())
             systemic = re.search(
-                # 双侧/全身性肢体抽动不是局部抽筋：双手/手脚/两只手/
-                # 四肢抽了几下要按惊厥处理
-                # （第一百五十九轮 [2][6]）
-                r"(?:双手|双脚|两手|两只手|两只脚|手脚|四肢|全身|浑身)"
+                # 双侧/全身性肢体抽动不是局部抽筋：双手/手脚/两腿/
+                # 两只胳膊等都要按惊厥处理
+                # （第一百五十九轮 [2][6]、第一百六十轮 [5]）
+                r"(?:双[手脚腿臂]|两[手脚腿臂]|两手|两腿|双臂|两臂|"
+                r"两侧肢体|双上肢|双下肢|"
+                r"两只[手脚腿]|两只(?:胳膊|手臂)|"
+                r"两条(?:腿|胳膊|手臂)|两个(?:胳膊|手臂)|"
+                r"手脚|四肢|全身|浑身)"
                 r"[^，。；,.!?！？\n]{0,2}$",
                 prefix,
             )
@@ -7507,6 +7552,9 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
         and (
             _has_pregnancy_bleeding(text)
             or _generic_bleeding_positive(text)
+            # 妊娠语境只写在档案病史时，颜色分泌物判定要用合并文本
+            # （第一百六十轮 [1]）
+            or _has_pregnancy_bleeding(pregnancy_text)
         )
         and "孕产期出血" not in matches
     ):

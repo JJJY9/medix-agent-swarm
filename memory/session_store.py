@@ -1034,9 +1034,11 @@ def _frequency_count(token: str) -> Optional[int]:
 
 
 def _daily_times(text: str) -> float:
-    """频次文本中「每天/每日N次」的每日次数（区间取下限），缺省 1。"""
+    """频次文本中「每天/每日/一天/一日N次」的每日次数（区间取下限），
+    缺省 1（第一百六十轮 [11]）。"""
     match = re.search(
-        r"每(?:日|天)\s*([一二两三四五六七八九十\d]+)?"
+        r"(?:每(?:日|天)|一日|一天)\s*"
+        r"([一二两三四五六七八九十\d]+)?"
         r"\s*(?:[-~～—–−－至到]\s*([一二两三四五六七八九十\d]+))?"
         r"\s*次",
         str(text or ""),
@@ -1166,7 +1168,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         }
         days.discard(0)
         if days:
-            return len(days) / 7
+            # 「每周1、3、5每天2次」：数字星期列表乘每天次数
+            # （第一百六十轮 [10]）
+            return len(days) / 7 * _daily_times(text)
     weekday_days = re.search(
         # 「每周五天」是每周 N 天；「天」是星期字，不能让它落进
         # 连写星期被误算成 2 天（第一百五十三轮 [6]）
@@ -1176,7 +1180,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     if weekday_days:
         count = _frequency_count(weekday_days.group(1))
         if count and 1 <= count <= 7:
-            return count / 7
+            # 「每周5天每天2次」：每周天数乘每天次数
+            # （第一百六十轮 [10]）
+            return count / 7 * _daily_times(text)
     weekday_concat = re.search(
         # 连写星期：每周一三五（第一百五十二轮 [15]）
         r"每(?:周|星期|礼拜)\s*"
@@ -1193,21 +1199,24 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             return len(set(weekdays)) / 7 * _daily_times(text)
     weekday_list = re.search(
         r"每(?:周|星期|礼拜)\s*"
-        r"((?:周|星期|礼拜)?\s*[一二三四五六日天](?:[\s、，,和及]+"
-        r"(?:周|星期|礼拜)?\s*[一二三四五六日天])*)"
+        r"((?:周|星期|礼拜)?\s*[一二三四五六日天](?!\s*[天日])"
+        r"(?:[\s、，,和及]+(?:周|星期|礼拜)?\s*[一二三四五六日天]"
+        r"(?!\s*[天日]))*)"
         r"(\s*次)?",
         text,
     )
     if weekday_list:
         weekdays = re.findall(r"[一二三四五六日天]", weekday_list.group(1))
         # 「每周一、三、五次」仍按星期列表；单个星期字+次是频次
-        # （第一百五十二轮 [15]）
+        # （第一百五十二轮 [15]）。
+        # 用 set 去重并排除「一天/一日」被吞成星期字
+        # （第一百六十轮 [11]）
         if weekdays and (
-            len(weekdays) >= 2 or not weekday_list.group(2)
+            len(set(weekdays)) >= 2 or not weekday_list.group(2)
         ):
             # 「每周一、三、五每天两次」：星期列表 × 每天次数
             # （第一百五十九轮 [9]）
-            return len(weekdays) / 7 * _daily_times(text)
+            return len(set(weekdays)) / 7 * _daily_times(text)
     weekly = re.search(
         r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)?\s*次?", text
     )
@@ -9863,6 +9872,17 @@ class SessionStore:
             if row is not None:
                 candidate = int(row["id"])
                 claimable = candidate not in reserved
+                candidate_origin = _row_raw_origin(candidate)
+                if (
+                    candidate_origin is not None
+                    and candidate_origin != raw_id
+                    and candidate_origin in (backup_ids or ())
+                    and candidate_origin not in seen_raw_ids
+                ):
+                    # 候选由本备份另一条尚未处理的记录创建：这是那条
+                    # 记录的存活行，本行不能按主键+内容直认领；尾字段
+                    # 相同（同秒孪生）也不能豁免（第一百六十轮 [4]）
+                    claimable = False
                 if (
                     _row_raw_origin(candidate) not in (None, raw_id)
                     and _row_raw_origin(candidate) in (backup_ids or ())
@@ -10456,6 +10476,13 @@ class SessionStore:
                                 for moved_row in moved_rows:
                                     moved_id = int(moved_row["id"])
                                     if moved_id in moved or moved_id in matched:
+                                        continue
+                                    if _candidate_from_other_backup(
+                                        moved_id
+                                    ):
+                                        # 另一份备份创建的行不能被当前
+                                        # 备份认领为改挂版本
+                                        # （第一百六十轮 [9]）
                                         continue
                                     # 同源库里本地主键与备份一一
                                     # 对应：禁止认领主键命中另一条备份
@@ -11391,6 +11418,12 @@ class SessionStore:
                             and not _candidate_soft_owned_by_other(
                                 candidate, cross_profile=True,
                                 require_content=True,
+                            )
+                            # 尾字段明显偏向兄弟备份行时不能提前
+                            # 认领：被删记录的备注/提前天数会丢失
+                            # （第一百六十轮 [8]）
+                            and not _tail_prefers_sibling_any_content(
+                                candidate
                             )
                         ]
                         if len(edited_soft) == 1:

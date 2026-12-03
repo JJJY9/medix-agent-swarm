@@ -444,7 +444,8 @@ def test_web_deferred_draft_profile_sync():
     profile_body = source[profile_start:profile_start + 400]
     assert "updateDeferredDraftProfiles(oldName, newName);" in profile_body
     consume_start = source.index("function consumeDeferredDraftForSession(")
-    consume_body = source[consume_start:consume_start + 1200]
+    # 第一百六十轮 [14] 函数首部新增内存副本清理，窗口放宽
+    consume_body = source[consume_start:consume_start + 1800]
     assert "safeSessionSet(DRAFT_PROFILE_KEY, payload.profile);" in consume_body
 
 

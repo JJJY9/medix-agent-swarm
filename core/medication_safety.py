@@ -640,6 +640,9 @@ _DOSE_MISSED_OBJECT_FIRST = re.compile(
     r"(?:没吃|未吃|没有吃|没服用|未服用|没有服用|没服|未服|没有服|"
     r"没口服|漏服用?|忘(?:记)?服用?)"
     r"([^，。；,.!?！？\n]{0,12}?)"
+    # 时长也可能落在下一分句（华法林没有吃，已经三天了）
+    # （第一百六十轮 [3]）
+    r"(?:[，,]\s*(?:已经|已|有|都|差不多|大概|大约)?\s*)?"
     r"[0-9一二两三四五六七八九十]+(?:天|日|周)"
 )
 
@@ -2280,13 +2283,17 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or (
                     _DOSE_MISSED_PREFIX.search(prefix + suffix)
                     and _missed_dose_names_term(
-                        text[left:right], alias_lower
+                        text[left:right + 20], alias_lower
                     )
                 )
                 # 「没吃 warfarin 三天了」：时长在药名之后同样是漏服
                 # （第九十四轮 [7]）；漏服宾语必须是本药
                 # （第九十五轮 [16]）
-                or _missed_dose_names_term(text[left:right], alias_lower)
+                # 漏服时长可能落在下一分句（华法林没有吃，已经三天了）
+            # （第一百六十轮 [3]）
+            or _missed_dose_names_term(
+                text[left:right + 20], alias_lower
+            )
                 or _FUTURE_STOP_PREFIX.search(prefix)
                 or _FUTURE_STOP_CONTEXT.search(prefix + suffix)
                 or _NEGATED_STOP_PREFIX_EN.search(prefix)
@@ -2413,13 +2420,17 @@ def _alias_matches(text: str, alias: str) -> bool:
             or (
                 _DOSE_MISSED_PREFIX.search(prefix + suffix)
                 and _missed_dose_names_term(
-                    text[left:right], alias_lower
+                    text[left:right + 20], alias_lower
                 )
             )
             # 「没吃华法林三天了」：时长在药名之后同样是漏服
             # （第九十四轮 [7]）；漏服宾语必须是本药
             # （第九十五轮 [16]）
-            or _missed_dose_names_term(text[left:right], alias_lower)
+            # 漏服时长可能落在下一分句（华法林没有吃，已经三天了）
+            # （第一百六十轮 [3]）
+            or _missed_dose_names_term(
+                text[left:right + 20], alias_lower
+            )
             or _FUTURE_STOP_PREFIX.search(prefix)
             or _FUTURE_STOP_CONTEXT.search(prefix + suffix)
             or _NEGATED_STOP_PREFIX.search(prefix)
