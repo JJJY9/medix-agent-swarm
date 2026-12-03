@@ -369,25 +369,35 @@ def test_reschedule_shifts_multiple_reminders_by_offset(tmp_path):
     store = _store(tmp_path)
     try:
         store.save_profile("妈妈", {})
+        # 相对今天取未来日期：复诊改期把过去日期的提醒钳制/回退到
+        # 原值，固定日期会在日历翻页后失效
+        today = datetime.now().date()
+        appt_day = today + timedelta(days=10)
+        new_day = today + timedelta(days=14)
         appointment = store.add_appointment(
-            "妈妈", "复诊：高血压", scheduled_at="2026-12-05T09:00",
+            "妈妈", "复诊：高血压",
+            scheduled_at=f"{appt_day}T09:00",
         )
         store.add_reminder(
-            "复诊：高血压", "2026-11-29", profile="妈妈",
-            appointment_id=appointment["id"],
+            "复诊：高血压", str(appt_day - timedelta(days=6)),
+            profile="妈妈", appointment_id=appointment["id"],
         )
         store.add_reminder(
-            "复诊：高血压", "2026-12-02", profile="妈妈",
-            appointment_id=appointment["id"],
+            "复诊：高血压", str(appt_day - timedelta(days=3)),
+            profile="妈妈", appointment_id=appointment["id"],
         )
         store.update_appointment_partial(
-            appointment["id"], scheduled_at="2026-12-09T09:00"
+            appointment["id"], scheduled_at=f"{new_day}T09:00"
         )
         dues = sorted(
             str(r["due_at"])[:10]
             for r in store.list_reminders(False, "妈妈")
         )
-        assert dues == ["2026-12-03", "2026-12-06"], dues
+        expected = sorted([
+            str(new_day - timedelta(days=6)),
+            str(new_day - timedelta(days=3)),
+        ])
+        assert dues == expected, dues
     finally:
         store.close()
 
