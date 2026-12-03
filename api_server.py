@@ -1527,9 +1527,11 @@ def _normalize_risk_text(content: str) -> str:
     守卫（第一百二十一轮 [11]、第一百二十二轮 [12]）。
     """
     text = unicodedata.normalize("NFKC", str(content or ""))
-    # 零宽空格/字节序标记不是可见字符：去掉后再做空白归一
-    # （第一百六十六轮 [8]）
-    text = text.replace("\u200b", "").replace("\ufeff", "")
+    # 零宽/不可见字符同样不能隔开等级词与对象名词：完整不可见
+    # 字符集一次性剥离（第一百六十六轮 [8]、第一百六十七轮 [13]）
+    text = re.sub(
+        "[\u200b-\u200f\u2060\ufeff\u00ad\u180e]", "", text
+    )
     text = re.sub(
         r"(?<=[\u4e00-\u9fff])\s+(?=[A-Za-z])"
         r"|(?<=[A-Za-z])\s+(?=[\u4e00-\u9fff])",
@@ -7035,6 +7037,17 @@ async def create_appointment_reminder(appointment_id: SafeIntPath):
                 item.get("location") or "",
             ]
             note = " ".join(part for part in detail_parts if part)[:300]
+            adopted = store.adopt_detached_followup_reminder(
+                int(appointment_id),
+                item.get("profile") or "",
+                title,
+                due_at,
+                note,
+            )
+            if adopted is not None:
+                # 就诊仍挂着脱钩复诊提醒：接管它而不是再建一条
+                # （第一百六十七轮 [11]）
+                return "ok", adopted, False
             reminder, created = store.ensure_reminder(
                 title,
                 due_at,

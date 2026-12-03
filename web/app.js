@@ -5850,6 +5850,26 @@ function collectSessionDraftTexts(ids) {
       // 隐私模式或损坏数据忽略
     }
   }
+  // 被删会话的溢出草稿槽：owner 属于被删集合时一并放回输入框，
+  // 否则其 owner 永远匹配不到任何会话、2000 字以外的尾部再无入口
+  // （第一百六十七轮 [12]）
+  try {
+    const overflow = readDraftOverflow();
+    if (
+      overflow
+      && overflow.text
+      && overflow.owner
+      && ids.indexOf(overflow.owner) !== -1
+    ) {
+      drafts.push({
+        text: overflow.text,
+        profile: overflow.profile || '',
+      });
+      safeSessionRemove(DRAFT_OVERFLOW_KEY);
+    }
+  } catch {
+    // 隐私模式忽略
+  }
   return drafts;
 }
 
@@ -23482,6 +23502,12 @@ async function fetchUsedProfileNames() {
     if (profilesRes.ok) {
       const data = await profilesRes.json();
       setProfiles(data.profiles || []);
+      // 真实档案名集合同步：旧名被新档案复用的别名失效保护同样
+      // 覆盖历史/指标/提醒抽屉的档案刷新路径（第一百六十七轮 [9]）
+      realProfileNames.clear();
+      for (const profileName of Object.keys(readProfiles())) {
+        realProfileNames.add(String(profileName));
+      }
     }
     if (namesRes.ok) {
       const data = await namesRes.json();

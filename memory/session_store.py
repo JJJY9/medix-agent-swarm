@@ -11294,7 +11294,31 @@ class SessionStore:
                 # 无 id 行在组计数被改挂行抬高时也要核对尾字段，
                 # 否则被删记录会被尾字段不符的候选顶替
                 # （第九十六轮 [3]）
-                return _claim(deferred_candidate)
+                deferred_claimed = _claim(deferred_candidate)
+                if deferred_claimed is not None:
+                    return deferred_claimed
+                if raw_id <= 0:
+                    # 无尾字段表（health_metrics/lab_results）里来源
+                    # 守卫会拒绝尾字段无从比对的候选：优先认领来源恰
+                    # 为本行合成键的已补插副本，避免每次导入再插一条
+                    # （第一百六十七轮 [7]）
+                    for origin_local in _raw_origin_inverse().get(
+                        raw_id, ()
+                    ):
+                        origin_idx = int(origin_local)
+                        if (
+                            origin_idx in claimed
+                            and origin_idx not in moved
+                            and origin_idx not in matched
+                            and origin_idx not in reserved
+                            and not _candidate_from_other_backup(
+                                origin_idx
+                            )
+                        ):
+                            origin_claimed = _claim(origin_idx)
+                            if origin_claimed is not None:
+                                return origin_claimed
+                return None
         candidates = {
             c for c in claimed
             if c not in moved and c not in matched and c not in reserved
@@ -14143,6 +14167,24 @@ class SessionStore:
                 ]
                 if len(by_profile) == 1:
                     return by_profile[0]
+                profiles_seen = {
+                    _normalize_profile_name(
+                        str(item.get("profile") or "")
+                    )
+                    for item in candidates
+                }
+                if (
+                    len(profiles_seen) == 1
+                    and (
+                        not wanted_profile
+                        or next(iter(profiles_seen)) == wanted_profile
+                    )
+                ):
+                    # 同档案重复主键（合并两次导出）的候选无法再按
+                    # 药名/剂量区分（历史行不带这些字段）：按原始主键
+                    # 的确定顺序挂到首个候选，避免整批历史被判歧义
+                    # （第一百六十七轮 [8]）
+                    return candidates[0]
                 # 无法唯一归属时交由调用方按日志自带档案/药名重新查找，
                 # 绝不把同 id 打卡合并到一条用药并改写档案
                 return None
@@ -27270,6 +27312,79 @@ class SessionStore:
                 ),
             )
             return cursor.rowcount
+
+    def adopt_detached_followup_reminder(
+        self,
+        appointment_id: int,
+        profile: str = "",
+        title: Optional[str] = None,
+        due_at: Optional[str] = None,
+        note: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """接管就诊仍挂着的脱钩复诊提醒（导入恢复的半挂接状态）。
+
+        visit.followup_appointment_id=0 且 visit.followup_reminder_id
+        指向未完成、未附着预约的提醒时，「提醒」按钮不能再建第二条
+        （第一百六十七轮 [11]）。
+        """
+        try:
+            appt = self._conn.execute(
+                "SELECT owner_visit_id, profile FROM appointments"
+                " WHERE id = ?",
+                (int(appointment_id),),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if appt is None:
+            return None
+        owner_visit_id = int(appt["owner_visit_id"] or 0)
+        profile = profile or str(appt["profile"] or "")
+        if not owner_visit_id:
+            return None
+        try:
+            row = self._conn.execute(
+                "SELECT r.id FROM visit_records v"
+                " JOIN reminders r ON r.id = v.followup_reminder_id"
+                " WHERE v.id = ? AND v.followup_appointment_id = 0"
+                " AND r.done = 0 AND r.appointment_id = 0"
+                " AND r.profile = ?"
+                # 被多条就诊共享的复诊提醒不是本预约专属，不能接管
+                # （第一百六十七轮 [11]）
+                " AND NOT EXISTS ("
+                "  SELECT 1 FROM visit_records w"
+                "  WHERE w.followup_reminder_id = r.id AND w.id != v.id"
+                " )"
+                " ORDER BY r.id LIMIT 1",
+                (owner_visit_id, profile),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None:
+            return None
+        reminder_id = int(row["id"])
+        updates = ["appointment_id = ?", "updated_at = ?"]
+        params: List[Any] = [int(appointment_id), self._now()]
+        if title is not None:
+            updates.append("title = ?")
+            params.append(
+                " ".join(str(title).split())[:MAX_REMINDER_TITLE_LENGTH]
+            )
+        if due_at is not None:
+            updates.append("due_at = ?")
+            params.append(_normalize_reminder_due(due_at))
+        if note is not None:
+            updates.append("note = ?")
+            params.append(" ".join(str(note).split())[:300])
+        params.append(reminder_id)
+        try:
+            self._conn.execute(
+                f"UPDATE reminders SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            self._conn.commit()
+        except sqlite3.Error:
+            return None
+        return self.get_reminder(reminder_id)
 
     def ensure_reminder(
         self,

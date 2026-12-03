@@ -521,6 +521,17 @@ _SEIZURE_VARIANT_RE = re.compile(
     r"|口吐白沫"
 )
 
+#: 卒中口语变体：嘴角歪/嘴巴有点歪/半边身子动不了/说话有点不清楚；
+#: 精确短语表只有连续子串，插入修饰即失配（第一百六十七轮 [1]）
+_STROKE_VARIANT_RE = re.compile(
+    r"(?P<mouth>(?:口角|嘴角|嘴巴|嘴)[^，。；,.!?！？\n]{0,3}?"
+    r"(?:歪|偏斜|斜))"
+    r"|(?P<limb>(?:半边身子|半身|一侧身子|半边身体|半个身子|半边手脚)"
+    r"[^，。；,.!?！？\n]{0,4}?(?:动不了|不能动|动弹不得|没知觉|麻木|发麻))"
+    r"|(?P<speech>(?:说话|言语|口齿)[^，。；,.!?！？\n]{0,3}?"
+    r"(?:不清楚|不清|含糊|不利索|大舌头))"
+)
+
 #: 胸部压榨感/闷痛的修饰变体（胸口像压了块石头）不在此处理：
 #: 只兜底「部位+修饰+疼/痛」，避免与其它规则混淆
 #: 出现这些词时，同一句里的「出血」按孕产期出血处理
@@ -892,10 +903,11 @@ _COMPLAINT_DISCHARGE_RE = re.compile(
     r"发红|偏红|微红|有点粉|有点红|发粉|带点红|带了点红|红了|"
     r"红(?!糖|枣|豆|薯|烧|肿|斑|疹|酒|包))(?:的)?"
     r"(?=$|[，。；;、！!？?\s]|分泌物|白带|血丝)"
-    r"|(?:擦|纸|内裤|护垫|卫生巾)[^。；;！!？?\n]{0,8}"
+    r"|(?:擦|纸|内裤|护垫|卫生巾)" + _DISCHARGE_WINDOW +
     r"(?:粉色|粉红色|褐色|咖啡色|暗红色|鲜红色|淡粉色|淡红色|红色|"
     r"发红|有点红|有点粉|带点红|红了|红(?!糖|枣|豆|薯|烧|肿|斑|疹|"
-    r"酒|包))"
+    r"酒|包|旗|茶|牛|霉|花|景))"
+    r"(?:的)?(?=$|[，。；;、！!？?\s]|分泌物|白带|血丝|了)"
 )
 
 #: 口语出血表述：「阴道流了一点血」「有少量血」「内裤上有点血」
@@ -1064,18 +1076,24 @@ def _has_pregnancy_bleeding(text: str) -> bool:
             r"(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|淡粉色|"
             r"淡红色|红色|发红|偏红|微红|有点粉|有点红|发粉|"
             # 裸「红」口语谓语（内裤上有点红/白带带点红/白带红了）；
-            # 红糖/红枣/红豆等饮食词排除（第一百六十五轮 [8]）
+            # 饮食/药名/生活词排除，且颜色词后须为分句边界——
+            # 「白带多，能喝红茶吗」不是出血
+            # （第一百六十五轮 [8]、第一百六十七轮 [6]）
             r"带点红|带了点红|红了|"
-            r"红(?!糖|枣|豆|薯|烧|肿|斑|疹|酒|包|旗|枣水))(?:的)?",
+            r"红(?!糖|枣|豆|薯|烧|肿|斑|疹|酒|包|旗|茶|牛|霉|花|景))"
+            r"(?:的)?(?=$|[，。；;、！!？?\s]|分泌物|白带|血丝|了)",
             r"(?:褐色|粉色|粉红色|鲜红色|红色)血丝",
             r"(?:分泌物|白带)带血",
             # 谓语式描述：擦的时候有点粉色/内裤上有点褐色/内裤上有点红
-            # （第一百五十七轮 [3]、第一百六十五轮 [8]）
-            r"(?:擦|纸|内裤|护垫|卫生巾)[^。；;！!？?\n]{0,8}"
+            # （第一百五十七轮 [3]、第一百六十五轮 [8]）；窗口遇
+            # 皮肤/外阴等部位即止且第二段不跨逗号：内裤上有点痒，
+            # 皮肤发红不是分泌物颜色（第一百六十七轮 [10]）
+            r"(?:擦|纸|内裤|护垫|卫生巾)" + _DISCHARGE_WINDOW +
             r"(?:有点|有些|有|见|是|呈|出现|看到|带点|带了点)"
-            r"[^。；;！!？?\n]{0,4}(?:粉色|褐色|红色|咖啡色|暗红色|"
+            r"[^，。；;！!？?\n]{0,4}(?:粉色|褐色|红色|咖啡色|暗红色|"
             r"粉红色|鲜红色|淡粉色|淡红色|发红|有点红|红了|"
-            r"红(?!糖|枣|豆|薯|烧|肿|斑|疹|酒|包))",
+            r"红(?!糖|枣|豆|薯|烧|肿|斑|疹|酒|包|旗|茶|牛|霉|花|景))"
+            r"(?:的)?(?=$|[，。；;、！!？?\s]|分泌物|白带|血丝|了)",
         ):
             for match in re.finditer(discharge_pattern, text):
                 span = match.group(0)
@@ -4939,8 +4957,8 @@ _LONG_STOP_PATTERN = re.compile(
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)"
     r"(?<!将要)(?<!就要)(?<!差不多)"
     r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
-    r"十[五六七八九]\s*天|"
-    r"[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
+    r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)十[五六七八九]\s*天|"
+    r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
     r"[一二三四五六七八九]百(?:零?[一二三四五六七八九十]+)?\s*天|"
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)"
     r"(?<!将要)(?<!就要)(?<!差不多)"
@@ -4959,8 +4977,8 @@ _LONG_STOP_PATTERN = re.compile(
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)"
     r"(?<!将要)(?<!就要)(?<!差不多)"
     r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
-    r"十[五六七八九]\s*天|"
-    r"[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
+    r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)十[五六七八九]\s*天|"
+    r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
     r"[一二三四五六七八九]百(?:零?[一二三四五六七八九十]+)?\s*天|"
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)"
     r"(?<!将要)(?<!就要)(?<!差不多)"
@@ -4978,8 +4996,15 @@ _LONG_STOP_PATTERN = re.compile(
     r"(?:(?:[0-9]+|a|one|two|three|four|five|several|many|few)"
     r"\s+(?:years?|months?)"
     r"|last\s+(?:year|month)"
-    r"|(?:years?|months?)\s+ago)\s*"
-    r"(?:ago|for)?"
+    r"|(?:years?|months?)\s+ago"
+    # 天/周量级同样按阈值区分远期与近期（15 天以上/2.5 周以上/
+    # 3 周以上）（第一百六十七轮 [5]）
+    r"|(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*days?"
+    r"|(?:3|three|[4-9]|1[0-9]|[2-9][0-9]|[1-9][0-9]{2,})"
+    r"\s*weeks?(?:\s+and\s+a\s+half)?"
+    r"|(?:2|two)\s*(?:and\s*a\s*half|\.5)\s*weeks?"
+    r"|fifteen\s+days?)"
+    r"\s*(?:ago|for)?"
     r"|(?:not\s+(?:on|taking|take|using)"
     r"|no\s+longer\s+(?:taking|take|on|using|use))"
 )
@@ -5080,9 +5105,10 @@ _EN_RECENT_STOP_WINDOW = re.compile(
     r"|(?:a|one|two)\s+weeks?"
     r"|today|tonight|this\s+(?:morning|afternoon|evening)"
     r"|yesterday|last\s+night"
-    # last week/weekend 算近期；last month/year 交给远期停药
-    # （第一百六十六轮 [6][14]）
-    r"|since\s+(?:yesterday|last\s+(?:week|weekend|night)|"
+    # last week/weekend/星期几 算近期；last month/year 交给
+    # 远期停药（第一百六十六轮 [6][14]、第一百六十七轮 [4]）
+    r"|since\s+(?:yesterday|last\s+(?:week|weekend|night|"
+    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|"
     r"monday|tuesday|wednesday|"
     r"thursday|friday|saturday|sunday)))",
     re.IGNORECASE,
@@ -5130,7 +5156,12 @@ _ENGLISH_RESTART_RE = re.compile(
 _ENGLISH_STOP_DURATION_RE = re.compile(
     r"\b(?:[0-9]+|a|one|two|three|several)\s+(?:years?|months?)\b"
     r"|\blast\s+(?:year|month)\b"
-    r"|\b(?:years?|months?)\s+ago\b",
+    r"|\b(?:years?|months?)\s+ago\b"
+    # 天/周阈值：15 天以上、两周半以上、3 周以上为远期停药
+    # （第一百六十七轮 [5]）
+    r"|\b(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*days?\b"
+    r"|\b(?:3|three|[4-9])\s+weeks?\b"
+    r"|\b(?:2|two)\s+(?:and\s+a\s*half|\.5)\s*weeks?\b",
     re.IGNORECASE,
 )
 #: 「除本药外没吃别的」：不是停用本药。裸 daily/every day 可能
@@ -7917,6 +7948,27 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
                 seizure_hit = True
         if seizure_hit:
             matches.append("抽搐")
+
+    # 卒中口语变体：「我爸突然嘴角歪了」「说话有点不清楚」
+    # 「半边身子动不了」按卒中红旗处理（第一百六十七轮 [1]）
+    stroke_labels = {
+        "mouth": "口角歪斜",
+        "limb": "单侧肢体无力",
+        "speech": "言语不清",
+    }
+    for variant in _STROKE_VARIANT_RE.finditer(text):
+        label = stroke_labels.get(variant.lastgroup or "")
+        if label is None or label in matches:
+            continue
+        prefix = _clause_prefix(text, variant.start())
+        variant_end = variant.end()
+        suffix = _clause_suffix(text, variant_end)
+        if not _is_negated(
+            prefix, suffix
+        ) and not _trailing_negation_in_clause(
+            text, variant_end, prefix
+        ):
+            matches.append(label)
 
     # 孕期状态可能只写在档案病史里（本次主诉只描述出血）：
     # 复用 _active_medical_text 的分句过滤把患者本人的现症/妊娠
