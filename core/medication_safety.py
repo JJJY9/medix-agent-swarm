@@ -1769,10 +1769,13 @@ _DOSE_MISSED_PREFIX_EN = re.compile(
     r"[^,.;!?\n]{0,24}(?:today|yesterday|last\s+night|this\s+morning)",
     re.IGNORECASE,
 )
-#: 英文明确未用药：「I do not take warfarin」
+#: 英文明确未用药：「I do not take warfarin」；have/has/had not been
+#: taking 与 haven't taken 同样是明确停用（第一百六十四轮 [8]）
 _NEGATED_USE_PREFIX_EN = re.compile(
     r"(?:do not|don't|didn't|does not|not)\s+(?:take|taking|use|using)"
-    r"\s*$|no longer\s+(?:taking|take|on|using|use)\s*$",
+    r"\s*$|no longer\s+(?:taking|take|on|using|use)\s*$"
+    r"|(?:have|has|had)(?:\s+not|\s*n't)\s+"
+    r"(?:been\s+(?:taking|using)|taken|used)\s*$",
     re.IGNORECASE,
 )
 #: 持续用药：「过去半年每天吃」「既往长期服用」不是既往用药
@@ -1787,7 +1790,10 @@ _CONTINUOUS_USE_PREFIX = re.compile(
 )
 _STOPPED_USE_SUFFIX_EN = re.compile(
     r"^\s*(?:has been |had been |was |is |been )?"
-    r"(?:stopped(?!\s*working)|discontinued|no longer taking)",
+    r"(?:stopped(?!\s*working)|discontinued|no longer taking)"
+    # 药名前置的 been off 语序：warfarin has been off for two years
+    # （第一百六十四轮 [8]）
+    r"|^\s*(?:has|had)\s+been\s+off\b",
     re.IGNORECASE,
 )
 #: 药名之后跨分句出现的续用/重启表述：「停了半年，最近又吃上了」；

@@ -868,17 +868,26 @@ _PREG_COLOR_NEGATION_RE = re.compile(
     r"(?:看见|看到|见到|发现|出现|见|到)?\s*$"
 )
 
+#: 分泌物与颜色词之间允许的插入窗口：遇到其它身体部位名词即止，
+#: 避免把「外阴有点红/皮肤发红」当成分泌物颜色
+#: （第一百六十四轮 [2][12]）
+_DISCHARGE_WINDOW = (
+    r"(?:(?!外阴|阴道口|皮肤|尿道口|眼睛|嗓子|肛门|口角|嘴唇|脸颊|"
+    r"脸上|嘴角)[^。；;！!？?\n]){0,12}"
+)
+
 #: 本次主诉自身的出血结构（颜色与分泌物/白带/擦纸内裤同现）：
 #: 病史妊娠时只有主诉真的描述颜色分泌物才合并病史证据，
 #: 「白带常规/分泌物有点多/红色疹子」不算（第一百六十二轮 [3][8]）。
 #: 颜色与分泌物之间允许「多了一些，有点/增多，呈淡」等插入修饰，
 #: 谓语式「发红/有点粉/微红」与擦纸内裤同样算数；颜色词后不能
-#: 紧跟无关名词（红糖水/红色火龙果），避免把饮食词当出血
-#: （第一百六十三轮 [9]）
+#: 紧跟无关名词（红糖水/红色火龙果），插入窗口遇到其它身体部位
+#: （外阴/阴道口/皮肤…）即止（第一百六十三轮 [9]、第一百六十四轮
+#: [2][12]）
 _COMPLAINT_DISCHARGE_RE = re.compile(
     r"(?:粉色|粉红色|褐色|咖啡色|暗红色|鲜红色|淡粉色|淡红色|红色)"
     r"[^。；;！!？?\n]{0,4}(?:分泌物|白带|血丝)"
-    r"|(?:分泌物|白带)[^。；;！!？?\n]{0,12}"
+    r"|(?:分泌物|白带)" + _DISCHARGE_WINDOW +
     r"(?:粉色|粉红色|褐色|咖啡色|暗红色|鲜红色|淡粉色|淡红色|红色|"
     r"发红|偏红|微红|有点粉|有点红|发粉)(?:的)?"
     r"(?=$|[，。；;、！!？?\s]|分泌物|白带|血丝)"
@@ -1040,12 +1049,17 @@ def _has_pregnancy_bleeding(text: str) -> bool:
         or _pregnancy_evidence(text)
     ):
         for discharge_pattern in (
-            r"(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|红色)"
-            r"(?:的)?(?:分泌物|白带)",
-            # 倒装语序：分泌物是咖啡色的/呈褐色/有点粉色
-            # （第一百四十九轮 [2]、第一百六十一轮 [1] 补白带）
-            r"(?:分泌物|白带)\s*(?:是|呈|为|有点|有些|偏)\s*"
-            r"(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|红色)(?:的)?",
+            r"(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|淡粉色|"
+            r"淡红色|红色)(?:的)?(?:分泌物|白带)",
+            # 倒装语序：分泌物是咖啡色的/呈褐色/有点粉色/发红/有点粉
+            # （第一百四十九轮 [2]、第一百六十一轮 [1] 补白带、
+            # 第一百六十四轮 [2] 谓语式发红与插入修饰）；插入窗口
+            # 遇到其它身体部位（外阴/皮肤…）即止，外阴有点红不是
+            # 分泌物颜色（第一百六十四轮 [12]）
+            r"(?:分泌物|白带)" + _DISCHARGE_WINDOW +
+            r"(?:是|呈|为|有点|有些|偏|发)?\s*"
+            r"(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|淡粉色|"
+            r"淡红色|红色|发红|偏红|微红|有点粉|有点红|发粉)(?:的)?",
             r"(?:褐色|粉色|粉红色|鲜红色|红色)血丝",
             r"(?:分泌物|白带)带血",
             # 谓语式描述：擦的时候有点粉色/内裤上有点褐色
@@ -1064,7 +1078,10 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                 color_end = -1
                 for color_token in (
                     "粉色", "褐色", "红色", "咖啡色", "暗红色",
-                    "粉红色", "鲜红色",
+                    "粉红色", "鲜红色", "淡粉色", "淡红色",
+                    # 谓语式颜色同样参与否定窗口（白带没有发红）
+                    # （第一百六十四轮 [2]）
+                    "发红", "偏红", "微红", "有点粉", "有点红", "发粉",
                 ):
                     pos = span.rfind(color_token)
                     if pos < 0:
@@ -2543,6 +2560,13 @@ def _clean_complaint_clause(
             # 线索说明这是在描述真实主诉（与后缀定义分支同口径，
             # 第一百零五轮 [1]）
             or (course_follows and _is_red_flag_text(rest))
+            # 省略主语的原因问句：「能解释一下胸口疼是怎么回事吗」
+            # 剥离前缀后是真实症状的原因提问，按 _CAUSE_TAIL_RE
+            # 分支保留症状描述（第一百六十四轮 [1]）
+            or (
+                _is_red_flag_text(rest)
+                and _CAUSE_TAIL_RE.search(rest) is not None
+            )
         ):
             return _clean_complaint_clause(
                 rest, patient_context_seen, help_follows,
@@ -4414,17 +4438,40 @@ def _continued_after_long_stop(clause: str) -> str:
 
 
 #: 续用之后再次停药：「吃了三个月就停了」「三个月后就停了」
-#: （第一百六十三轮 [11]）
+#: （第一百六十三轮 [11]）；连接词补 后/以后，第二分支不再整窗
+#: 锚定（按分句检索），纯停药分句（后来就停了）同样命中
+#: （第一百六十四轮 [13]）
 _NEW_DRUG_STOPPED_AFTER_RE = re.compile(
     r"(?:吃|服用|吃药|服|用|使用)(?:了|过)?"
     r"[^，。；;,.!?！？\n]{0,10}?"
-    r"(?:就|便|也|都|后来|之后|然后|随即)\s*"
+    r"(?:就|便|也|都|后来|之后|然后|随即|以后|后)\s*"
     r"(?:停(?:了|药|用|服|掉)|不吃了?|没再吃|不再吃|没吃了)"
-    r"|^(?:已经|已)?\s*(?:吃了?|服用了?|用了?)?"
+    r"|(?:已经|已)?\s*(?:吃了?|服用了?|用了?)?"
     r"[0-9一二两三四五六七八九十半几]+\s*(?:个)?(?:月|年|周|天)"
-    r"[^，。；;,.!?！？\n]{0,4}?(?:就|也|便|都)\s*"
+    r"[^，。；;,.!?！？\n]{0,4}?"
+    r"(?:就|也|便|都|后来|之后|然后|以后|后)\s*"
     r"(?:停(?:了|药|用|服|掉)|不吃了?|没再吃)"
+    r"|(?:后来|之后|然后)\s*(?:就|也|便|都)?\s*"
+    r"(?:停(?:了|药|用|服|掉)|不吃了?)"
 )
+
+
+def _stop_after_use_names_other_drug(
+    part: str, match: "re.Match[str]", fragment: str
+) -> bool:
+    """「吃了三个月就停了X」的停药宾语是否点名了别的药。
+
+    被停宾语是续用片段药名之外的已知药物时，停的不是片段里的药，
+    片段不能因此被判为已停（第一百六十四轮 [6]）。
+    """
+    tail = str(part or "")[match.end(): match.end() + 12]
+    fragment_text = str(fragment or "")
+    for term in _OTHER_STOP_DRUG_TAILS:
+        if term in fragment_text:
+            continue
+        if term in tail:
+            return True
+    return False
 
 
 def _continued_fragment_stopped(
@@ -4433,18 +4480,25 @@ def _continued_fragment_stopped(
     """换药续用片段随后又被停用。
 
     第一百六十二轮 [1] 只保留远期停药同句的续用片段；新药在同
-    分句或紧跟分句里再次停药（吃了三个月就停了）时，片段不能
-    把已停药物当成当前用药（第一百六十三轮 [11]）。
+    分句或紧跟分句里再次停药（吃了三个月就停了/三个月后就停药/
+    后来就停了）时，片段不能把已停药物当成当前用药
+    （第一百六十三轮 [11]、第一百六十四轮 [6][13]）。按分句
+    逐段检索，停药宾语明确是别的药时不算。
     """
-    window = "；".join(
-        [str(fragment or "")]
-        + [
-            str(clause or "").strip()
-            for clause in clauses[index + 1:index + 3]
-            if str(clause or "").strip()
-        ]
+    parts = [str(fragment or "")]
+    parts.extend(
+        str(clause or "").strip()
+        for clause in clauses[index + 1:index + 3]
+        if str(clause or "").strip()
     )
-    return _NEW_DRUG_STOPPED_AFTER_RE.search(window) is not None
+    for part in parts:
+        for match in _NEW_DRUG_STOPPED_AFTER_RE.finditer(part):
+            if _stop_after_use_names_other_drug(
+                part, match, fragment
+            ):
+                continue
+            return True
+    return False
 
 
 def _dose_missed_object_first(text: str) -> str:
@@ -4702,13 +4756,29 @@ _SWITCH_MEDICATION_PATTERN = re.compile(
     # （第一百六十三轮 [2]）
     r"(?:改用|换成|改吃|换用|改为|改服|换服|换为|重新吃|又吃上|恢复服用)"
 )
-#: 近期停药仍有抗凝作用：「停用两天/昨天停药/刚停用」按当前用药处理
+#: 近期停药仍有抗凝作用：「停用两天/昨天停药/刚停用」按当前用药处理。
+#: 天数 ≤14、周数 ≤2（含一周半），15 天以上/两周半按远期停药处理，
+#: 与 medication_safety 的 _LONG_STOP_DAYS_WEEKS 同口径
+#: （第一百六十四轮 [7]）
 _RECENT_STOP_PATTERN = re.compile(
     r"(?:停用|停药|停了|停掉|停掉了)[^，。；;,.!?！？\n]{0,3}"
-    r"(?:今天|昨天|前天|[0-9一二两三四五六七八九十]+天|几天|"
-    r"一周|两周)"
-    r"|(?:刚刚?|今天|昨天|前天|前几天|前几周|几天|几周|"
-    r"[0-9一二两三四五六七八九十]+\s*(?:天|周)前)"
+    r"(?:今天|昨天|前天|"
+    # 前一位不能是数字/中文数字：间隔里的任意字符不能让
+    # 「停用15天/停药12周」被拆成 停用1|5天、停药1|2周 绕过上限
+    # （第一百六十四轮 [7]）
+    r"(?<![0-9一二两三四五六七八九十])"
+    r"(?:1[0-4]|[1-9]|[一二三四五六七八九]|十[一二三四]?|几)天|"
+    r"(?<![0-9一二两三四五六七八九十])"
+    r"(?:一|1)\s*(?:个)?\s*(?:周|星期|礼拜)(?:半)?|"
+    r"(?<![0-9一二两三四五六七八九十])"
+    r"(?:2|两|二)\s*(?:个)?\s*(?:周|星期|礼拜)(?!半))"
+    r"|(?:刚刚?|今天|昨天|前天|前几天|前几周|几周|"
+    r"(?<![0-9一二两三四五六七八九十])"
+    r"(?:1[0-4]|[1-9]|[一二三四五六七八九]|十[一二三四]?)\s*天前|"
+    r"(?<![0-9一二两三四五六七八九十])"
+    r"(?:一|1)\s*(?:个)?\s*(?:周|星期|礼拜)前|"
+    r"(?<![0-9一二两三四五六七八九十])"
+    r"(?:2|两|二)\s*(?:个)?\s*(?:周|星期|礼拜)前)"
     r"[^，。；;,.!?！？\n]{0,4}(?:已|刚|才)?\s*"
     r"(?:停用|停药|停了|停掉|停掉了|停服|停止服用)"
 )
@@ -4717,8 +4787,10 @@ _RECENT_STOP_PATTERN = re.compile(
 _RECENT_NO_EAT_PATTERN = re.compile(
     r"(?:今天|昨天|前天|刚才|刚刚|今早|昨晚|凌晨|前几天|"
     r"最近|近来|近期|"
-    r"[0-9一二两三四五六七八九十]+\s*(?:天|周)前|"
-    r"[0-9一二两三四五六七八九十]+\s*天)"
+    # 前置时长同样只认 ≤14 天/≤2 周（第一百六十四轮 [7]）
+    r"(?:1[0-4]|[1-9]|[一二三四五六七八九]|十[一二三四]?)\s*天前|"
+    r"(?:一|1)\s*个?\s*周前|(?:2|两|二)\s*个?\s*周前|"
+    r"(?:1[0-4]|[1-9]|[一二三四五六七八九]|十[一二三四]?)\s*天)"
     r"[^，。；;,.!?！？\n]{0,6}?(?:开始|就|才|已经?)?\s*"
     r"(?:不吃|不吃了|不再吃|不再服用)"
     # 后置时长：华法林不吃了三天了（第一百二十八轮 [2]）；
@@ -4779,6 +4851,14 @@ _LONG_STOP_PATTERN = re.compile(
     r"[^，。；;,.!?！？\n]{0,6}"
     r"(?:[0-9一二两三四五六七八九十半几]+(?:个)?(?:月|年)|多月|多年|"
     r"半年|去年|前年|上年|上个月|上月|很久|好久|"
+    # 15 天以上/两周半的停药同样已超过近期窗口，按远期停药处理
+    # （与 medication_safety._LONG_STOP_DAYS_WEEKS 同口径，
+    # 第一百六十四轮 [7]）
+    r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
+    r"十[五六七八九]\s*天|"
+    r"[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
+    r"[一二三四五六七八九]百(?:零?[一二三四五六七八九十]+)?\s*天|"
+    r"(?:2|两|二)\s*个?\s*(?:周|星期|礼拜)半|"
     # 明确的 3 周以上同样是远期停药（12 周≈3 个月）
     # （第一百二十轮 [16]）
     r"(?<![0-9一二两三四五六七八九十])"
@@ -4786,7 +4866,14 @@ _LONG_STOP_PATTERN = re.compile(
     r"[1-9][0-9]+)\s*(?:个)?\s*(?:周|星期)(?:半)?"
     r"(?![0-9一二三四五六七八九十]))"
     r"|(?:[0-9一二两三四五六七八九十半几]+(?:个)?(?:月|年)|半年|多年|"
-    r"去年|前年|上年|上个月|上月|很久|好久)"
+    r"去年|前年|上年|上个月|上月|很久|好久|"
+    # 时长前置的 15 天以上/两周半同样是远期停药
+    # （第一百六十四轮 [7]）
+    r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
+    r"十[五六七八九]\s*天|"
+    r"[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
+    r"[一二三四五六七八九]百(?:零?[一二三四五六七八九十]+)?\s*天|"
+    r"(?:2|两|二)\s*个?\s*(?:周|星期|礼拜)半)"
     r"\s*(?:前|以来)?[^，。；;,.!?！？\n]{0,8}"
     r"(?:停用|停药|停了|停的|停掉|停掉了|停服|停止服用|"
     # 裸「停」在药名后（半年前就停华法林了；把华法林停了）
@@ -4826,6 +4913,13 @@ _ENGLISH_BEEN_OFF_RE = re.compile(
     r"([A-Za-z][A-Za-z\-]{2,})\b",
     re.IGNORECASE,
 )
+#: 药名前置的 been off 语序：「warfarin has been off for two years」
+#: （第一百六十四轮 [8]）
+_ENGLISH_DRUG_BEEN_OFF_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z\-]{2,})\s+"
+    r"(?:has|have|had)\s+been\s+off\b",
+    re.IGNORECASE,
+)
 
 
 def _english_known_drug(obj: str) -> bool:
@@ -4838,9 +4932,10 @@ def _english_known_drug(obj: str) -> bool:
 
 
 def _english_been_off_drug(text: str) -> bool:
-    for match in _ENGLISH_BEEN_OFF_RE.finditer(str(text or "")):
-        if _english_known_drug(match.group(1)):
-            return True
+    for pattern in (_ENGLISH_BEEN_OFF_RE, _ENGLISH_DRUG_BEEN_OFF_RE):
+        for match in pattern.finditer(str(text or "")):
+            if _english_known_drug(match.group(1)):
+                return True
     return False
 
 
@@ -4863,13 +4958,17 @@ _ENGLISH_STOP_PASSIVE_RE = re.compile(
     re.IGNORECASE,
 )
 #: 英文当前否认服药：「I am not taking warfarin」「no longer on aspirin」；
-#: 与 medication_safety._NEGATED_USE_PREFIX_EN 同口径（第一百四十三轮 [8]）
+#: 与 medication_safety._NEGATED_USE_PREFIX_EN 同口径（第一百四十三轮 [8]）；
+#: have/has/had not been taking 与 haven't taken 同样是明确停用
+#: （第一百六十四轮 [8]）
 _EN_ACTIVE_NEGATION_RE = re.compile(
     r"(?:do(?:es)? not|don't|doesn't|didn't|am not|is not|are not|not)"
     r"\s+(?:currently\s+)?(?:taking|take|using|use)\s*$"
     # no longer take/use 与 taking/on 同口径（第一百四十九轮 [5]）
     r"|no longer\s+(?:taking|take|on|using|use)\s*$"
-    r"|not\s+on\s*$",
+    r"|not\s+on\s*$"
+    r"|(?:have|has|had)(?:\s+not|\s*n't)\s+"
+    r"(?:been\s+(?:taking|using)|taken|used)\s*$",
     re.I,
 )
 _ENGLISH_NO_LONGER_RE = re.compile(
