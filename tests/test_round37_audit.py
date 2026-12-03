@@ -11,6 +11,18 @@ from loguru import logger
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _documentation_text():
+    """README 与 docs/ 专题文档的合并文本（文档契约断言用）。"""
+    parts = [(ROOT / "README.md").read_text(encoding="utf-8")]
+    docs_dir = ROOT / "docs"
+    if docs_dir.is_dir():
+        parts.extend(
+            path.read_text(encoding="utf-8")
+            for path in sorted(docs_dir.rglob("*.md"))
+        )
+    return "\n".join(parts)
+
+
 @pytest.fixture
 def store(tmp_path):
     from memory.session_store import SessionStore
@@ -648,9 +660,12 @@ def test_shared_bucket_with_address_header_fails_closed(
 def test_uvicorn_proxy_headers_disabled():
     api_source = (ROOT / "api_server.py").read_text(encoding="utf-8")
     assert "proxy_headers=False" in api_source
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "--no-proxy-headers" in readme
-    assert "FORWARDED_ALLOW_IPS" in readme
+    # README 精简后部署细节拆分到 docs/ 专题文档：文档契约在
+    # README 与 docs 全部 markdown 中任一命中即可
+    # （第一百六十三轮 CI 修复，#836 精简 README）
+    docs_text = _documentation_text()
+    assert "--no-proxy-headers" in docs_text
+    assert "FORWARDED_ALLOW_IPS" in docs_text
 
 
 def test_cleanup_log_hashes_profile(monkeypatch):
