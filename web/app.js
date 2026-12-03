@@ -4211,6 +4211,7 @@ async function bulkDelete() {
     if (restoreDeletedDraftTexts(deletedDrafts)) {
       dropSessionDraftSlots(ids);
     }
+    releaseDeletedOverflowSlot(ids);
 
     const missing = (data.missing || []).length;
     selectedSessions.clear();
@@ -5865,12 +5866,30 @@ function collectSessionDraftTexts(ids) {
         text: overflow.text,
         profile: overflow.profile || '',
       });
-      safeSessionRemove(DRAFT_OVERFLOW_KEY);
+      // 槽位等 DELETE 成功后再移除：提前移除会在删除失败或
+      // 中途刷新时丢失唯一副本（第一百六十八轮 [9][11]）
     }
   } catch {
     // 隐私模式忽略
   }
   return drafts;
+}
+
+function releaseDeletedOverflowSlot(ids) {
+  // DELETE 成功后才移除被删会话的溢出草稿槽（第一百六十八轮
+  // [9][11]）
+  try {
+    const overflow = readDraftOverflow();
+    if (
+      overflow
+      && overflow.owner
+      && ids.indexOf(overflow.owner) !== -1
+    ) {
+      safeSessionRemove(DRAFT_OVERFLOW_KEY);
+    }
+  } catch {
+    // 隐私模式忽略
+  }
 }
 
 function dropSessionDraftSlots(ids) {
@@ -5940,9 +5959,17 @@ function readDraftOverflow() {
 function appendDraftOverflow(overflowTail) {
   const previous = readDraftOverflow();
   const previousText = previous && previous.text ? previous.text : '';
-  writeDraftOverflow(
-    previousText ? previousText + '\n\n' + overflowTail : overflowTail
-  );
+  const currentOwner = pendingSessionReset ? '' : (sessionId || '');
+  const currentProfile = draftProfileSnapshot() || "";
+  const sameOwner = Boolean(previous)
+    && String(previous.owner || '') === String(currentOwner)
+    && String(previous.profile || '') === String(currentProfile);
+  // 不同会话/档案的溢出尾部不能拼接改挂：患者 A 的截断文本会被
+  // 归属成 B 并在 B 的页面按 B 档案提交（第一百六十八轮 [8]）
+  const mergedText = sameOwner && previousText
+    ? previousText + '\n\n' + overflowTail
+    : overflowTail;
+  writeDraftOverflow(mergedText);
   draftOverflowAbandoned = false;
 }
 
@@ -6060,6 +6087,7 @@ async function deleteHistory(item) {
     if (restoreDeletedDraftTexts(deletedDrafts)) {
       dropSessionDraftSlots([item.id]);
     }
+    releaseDeletedOverflowSlot([item.id]);
     await loadHistory(els.historySearch.value.trim());
     await loadRecentFeedback();
     await loadQualityInsights();

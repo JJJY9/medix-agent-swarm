@@ -108,6 +108,17 @@ def _synthetic_backup_id(item: Any) -> int:
     return -(int.from_bytes(digest, "big") % (2 ** 47) + 1)
 
 
+def _import_raw_id(item: Any) -> int:
+    """身份匹配用的原始主键：无 id/去重行用内容派生的稳定
+    合成负键，与 _import_origin_raw 同口径（第一百六十八轮 [6]）。"""
+    raw_id = _safe_db_id(
+        (item or {}).get("id") if isinstance(item, dict) else 0
+    )
+    if raw_id > 0:
+        return raw_id
+    return _synthetic_backup_id(item)
+
+
 def _import_origin_raw(item: Any) -> int:
     """插入行来源侧车记录的原始主键（无 id 行用稳定的合成负键）。"""
     raw_id = _safe_db_id(
@@ -6012,7 +6023,19 @@ class SessionStore:
                 )
             synth_match = None
             synth_fallback = None
-            for synth_id in (backup_tails or backup_profiles):
+            synth_candidates: Any = ()
+            if raw_id <= 0 and (
+                raw_id in (backup_tails or {})
+                or raw_id in (backup_profiles or {})
+            ):
+                # 调用方直接给出本行的合成键（无 id/去重行）：
+                # 不再按内容锚定到别的合成行，否则同内容孪生会
+                # 抢同一锚点、每次重导多插一条
+                # （第一百六十八轮 [6]）
+                synth_match = raw_id
+            else:
+                synth_candidates = (backup_tails or backup_profiles)
+            for synth_id in synth_candidates:
                 if synth_id > 0:
                     # 只允许锚定合成负键：正主键行的元数据属于那条
                     # 记录本身，无 id 行借它会把同秒兄弟的 raw 主键
@@ -13734,7 +13757,7 @@ class SessionStore:
                                 normalized["note"],
                             ),
                             metric_identity_claims,
-                            raw_id=_safe_db_id(raw.get("id")),
+                            raw_id=_import_raw_id(raw),
                             created_at_value=created_key,
                             pre_existing_ids=metric_pre_ids,
                             backup_exported_at=backup_exported_at,
@@ -14021,7 +14044,7 @@ class SessionStore:
                                 normalized["recorded_at"],
                             ),
                             symptom_identity_claims,
-                            raw_id=_safe_db_id(raw.get("id")),
+                            raw_id=_import_raw_id(raw),
                             created_at_value=created_key,
                             pre_existing_ids=symptom_pre_ids,
                             backup_exported_at=backup_exported_at,
@@ -14291,7 +14314,7 @@ class SessionStore:
                                 normalized["started_at"],
                             ),
                             medication_identity_claims,
-                            raw_id=_safe_db_id(raw.get("id")),
+                            raw_id=_import_raw_id(raw),
                             created_at_value=created_key,
                             pre_existing_ids=medication_pre_ids,
                             backup_exported_at=backup_exported_at,
@@ -14743,7 +14766,11 @@ class SessionStore:
                                 normalized["vaccinated_at"],
                             ),
                             vaccination_identity_claims,
-                            raw_id=raw_id,
+                            raw_id=(
+                                raw_id
+                                if raw_id > 0
+                                else _synthetic_backup_id(raw)
+                            ),
                             created_at_value=created_key,
                             pre_existing_ids=vaccination_pre_ids,
                             backup_exported_at=backup_exported_at,
@@ -14994,7 +15021,11 @@ class SessionStore:
                                 normalized["location"],
                             ),
                             appointment_identity_claims,
-                            raw_id=raw_id,
+                            raw_id=(
+                                raw_id
+                                if raw_id > 0
+                                else _synthetic_backup_id(raw)
+                            ),
                             created_at_value=created_key,
                             pre_existing_ids=appointment_pre_ids,
                             backup_exported_at=backup_exported_at,
@@ -15342,7 +15373,7 @@ class SessionStore:
                                 normalized["lab_name"], normalized["note"],
                             ),
                             lab_identity_claims,
-                            raw_id=_safe_db_id(raw.get("id")),
+                            raw_id=_import_raw_id(raw),
                             created_at_value=created_key,
                             pre_existing_ids=lab_pre_ids,
                             backup_exported_at=backup_exported_at,
@@ -15544,7 +15575,7 @@ class SessionStore:
                                 normalized["noted_at"],
                             ),
                             allergy_identity_claims,
-                            raw_id=_safe_db_id(raw.get("id")),
+                            raw_id=_import_raw_id(raw),
                             created_at_value=created_key,
                             pre_existing_ids=allergy_pre_ids,
                             backup_exported_at=backup_exported_at,
@@ -15718,7 +15749,7 @@ class SessionStore:
                                 normalized["interval_days"],
                             ),
                             care_identity_claims,
-                            raw_id=_safe_db_id(raw.get("id")),
+                            raw_id=_import_raw_id(raw),
                             created_at_value=created_key,
                             pre_existing_ids=care_pre_ids,
                             note_value=normalized["note"],
@@ -15993,7 +16024,7 @@ class SessionStore:
                                 normalized["doctor"],
                             ),
                             visit_identity_claims,
-                            raw_id=_safe_db_id(raw.get("id")),
+                            raw_id=_import_raw_id(raw),
                             created_at_value=created_key,
                             pre_existing_ids=visit_pre_ids,
                             backup_exported_at=backup_exported_at,
@@ -16222,7 +16253,7 @@ class SessionStore:
                                 normalized["diagnosed_at"],
                             ),
                             condition_identity_claims,
-                            raw_id=_safe_db_id(raw.get("id")),
+                            raw_id=_import_raw_id(raw),
                             created_at_value=created_key,
                             pre_existing_ids=condition_pre_ids,
                             backup_exported_at=backup_exported_at,
@@ -16895,20 +16926,6 @@ class SessionStore:
                     raw_medication_id = _safe_db_id(
                         raw.get("medication_id")
                     )
-                    # 重复主键备份按提醒所属档案在候选中取用药
-                    # （第一百六十五轮 [13]）
-                    mapped_medication = _pick_medication_candidate(
-                        raw_medication_id, {"profile": profile}
-                    )
-                    medication_id = (
-                        mapped_medication["id"]
-                        if mapped_medication else 0
-                    )
-                    if medication_id and _normalize_profile_name(
-                        str(mapped_medication.get("profile") or "")
-                    ) != profile:
-                        # 跨成员药物不能被提醒挂接
-                        medication_id = 0
                     medication_name = " ".join(
                         str(raw.get("medication_name") or "").split()
                     )[:MAX_MEDICATION_NAME_LENGTH]
@@ -16919,6 +16936,27 @@ class SessionStore:
                                 len("用药："):
                             ].split()
                         )[:MAX_MEDICATION_NAME_LENGTH]
+                    # 重复主键备份按提醒自带药名在候选中唯一匹配，
+                    # 没有药名线索时才按档案兜底
+                    # （第一百六十五轮 [13]、第一百六十八轮 [2]）
+                    mapped_medication = _pick_medication_candidate(
+                        raw_medication_id,
+                        {
+                            "profile": profile,
+                            "medication_name": (
+                                medication_name or med_title_hint
+                            ),
+                        },
+                    )
+                    medication_id = (
+                        mapped_medication["id"]
+                        if mapped_medication else 0
+                    )
+                    if medication_id and _normalize_profile_name(
+                        str(mapped_medication.get("profile") or "")
+                    ) != profile:
+                        # 跨成员药物不能被提醒挂接
+                        medication_id = 0
                     if not medication_id and raw_medication_id > 0:
                         med_row = self._conn.execute(
                             """
@@ -17407,7 +17445,11 @@ class SessionStore:
                             ("due_at",),
                             (due_at,),
                             reminder_identity_claims,
-                            raw_id=reminder_id,
+                            raw_id=(
+                                reminder_id
+                                if reminder_id > 0
+                                else _synthetic_backup_id(raw)
+                            ),
                             created_at_value=raw_created,
                             fallback_where=("profile = ?", (profile,)),
                             pre_existing_ids=pre_existing_reminder_ids,
@@ -27329,8 +27371,8 @@ class SessionStore:
         """
         try:
             appt = self._conn.execute(
-                "SELECT owner_visit_id, profile FROM appointments"
-                " WHERE id = ?",
+                "SELECT owner_visit_id, profile, scheduled_at"
+                " FROM appointments WHERE id = ?",
                 (int(appointment_id),),
             ).fetchone()
         except sqlite3.Error:
@@ -27354,8 +27396,23 @@ class SessionStore:
                 "  SELECT 1 FROM visit_records w"
                 "  WHERE w.followup_reminder_id = r.id AND w.id != v.id"
                 " )"
+                # 预约本身已有待办时不接管，交给 ensure_reminder
+                # 直接返回既有提醒（第一百六十八轮 [7]）
+                " AND NOT EXISTS ("
+                "  SELECT 1 FROM reminders pr"
+                "  WHERE pr.appointment_id = ? AND pr.done = 0"
+                " )"
+                # 就诊复诊日必须与预约日期一致：不同期的是遗留
+                # 预约，接管会把提醒改到它的日期（第一百六十八
+                # 轮 [13]）
+                " AND substr(?, 1, 10) = substr(v.next_followup_date, 1, 10)"
                 " ORDER BY r.id LIMIT 1",
-                (owner_visit_id, profile),
+                (
+                    owner_visit_id,
+                    profile,
+                    int(appointment_id),
+                    str(appt["scheduled_at"] or ""),
+                ),
             ).fetchone()
         except sqlite3.Error:
             return None
@@ -27380,6 +27437,13 @@ class SessionStore:
             self._conn.execute(
                 f"UPDATE reminders SET {', '.join(updates)} WHERE id = ?",
                 params,
+            )
+            # 与 ensure_reminder 一致：重新建立该预约的提醒即撤销
+            # 「不再提醒」墓碑，避免取消/恢复后提醒不再重建
+            # （第一百六十八轮 [14]）
+            self._conn.execute(
+                "DELETE FROM app_state WHERE key = ?",
+                (f"reminder_deleted_{int(appointment_id)}",),
             )
             self._conn.commit()
         except sqlite3.Error:
