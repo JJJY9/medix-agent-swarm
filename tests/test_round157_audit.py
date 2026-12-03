@@ -291,16 +291,18 @@ def test_duplicate_raw_id_note_edit_restores(tmp_path):
         st.delete_reminder(morning)
         st.update_reminder(evening, note="临时加量")
         st._now = lambda: T
-        assert st.import_data(copy.deepcopy(backup))["reminders"] == 2
+        # 被删的「早上喝水」补回；改备注的孪生行由来源侧车证明
+        # 归属直接认领，不再复活改前的旧副本
+        # （第一百七十一轮 [11] 取代原「宁重复勿丢」口径）
+        assert st.import_data(copy.deepcopy(backup))["reminders"] == 1
         notes = sorted(
             str(r["note"]) for r in st._conn.execute(
                 "SELECT note FROM reminders"
             ).fetchall()
         )
-        # 被删的「早上喝水」必须补回；同秒同内容孪生无法判别归属时
-        # 按「宁重复勿丢」各自补插（第一百四十六轮 [2] 契约）
         assert "早上喝水" in notes, notes
         assert "临时加量" in notes, notes
+        assert "晚上喝水" not in notes, notes
         assert st.import_data(copy.deepcopy(backup))["reminders"] == 0
     finally:
         st.close()

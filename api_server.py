@@ -1549,6 +1549,10 @@ def _normalize_risk_text(content: str) -> str:
     守卫（第一百二十一轮 [11]、第一百二十二轮 [12]）。
     """
     text = unicodedata.normalize("NFKC", str(content or ""))
+    # 各种 Unicode 行分隔符先统一成 \n：裸 CR/VT/FF/NEL 原本会被
+    # 当作控制字符删除、U+2028/U+2029 被当作普通空白合并，跨行
+    # 仍会拼出「高危/低危」（第一百七十一轮 [13]）
+    text = re.sub(r"[\r\v\f\u0085\u2028\u2029]", "\n", text)
     # 零宽/不可见字符同样不能隔开等级词与对象名词：按 Unicode
     # 类别整族剥离（第一百六十六轮 [8]、第一百六十九轮 [16]）
     text = "".join(

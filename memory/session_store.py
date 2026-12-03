@@ -5943,6 +5943,7 @@ class SessionStore:
         pre_existing_ids: Optional[set] = None,
         match_where: Optional[Tuple[str, Tuple[Any, ...]]] = None,
         soft_where: Optional[Tuple[str, Tuple[Any, ...]]] = None,
+        moved_soft_where: Optional[Tuple[str, Tuple[Any, ...]]] = None,
         backup_group_size: int = 0,
         backup_soft_size: int = 0,
         backup_anchor_size: int = 0,
@@ -10993,11 +10994,17 @@ class SessionStore:
                             # 本行按被删记录补插（第一百四十八轮 [5]）
                             return _ambiguous()
                         return _claim(sole, mark_moved=True)
-        if soft_where is not None and created_at_value and pre_existing_ids:
+        moved_soft = (
+            moved_soft_where
+            if moved_soft_where is not None else soft_where
+        )
+        if moved_soft is not None and created_at_value and pre_existing_ids:
             # 改挂到其他成员并编辑内容列、且主键漂移时，身份组里
             # 找不到存活行；created_at + 软字段（不限档案）+ 编辑
-            # 证据仍能唯一锚定它，避免在旧成员名下复活旧版本
-            fragment, extra = soft_where
+            # 证据仍能唯一锚定它，避免在旧成员名下复活旧版本。
+            # moved_soft_where 专供无 soft_where 的表（读数/症状）
+            # 只开启这一跨档案分支（第一百七十一轮 [7]）
+            fragment, extra = moved_soft
             moved_rows = self._conn.execute(
                 f"SELECT id, profile FROM {table} WHERE created_at = ?"
                 f" AND {fragment}",
@@ -11221,6 +11228,10 @@ class SessionStore:
                         and local_group_size < backup_group_size
                         and not _tail_matches(candidate)
                         and not _owns_edited_candidate(candidate)
+                        # 行级来源侧车证明是本行创建的存活副本：
+                        # 不能被无 id 守卫提前跳过
+                        # （第一百七十一轮 [11]）
+                        and _row_raw_origin(candidate) != raw_id
                     ):
                         # 无 id 的备份行没有元数据可用：组内确有缺行、
                         # 候选尾字段又对不上时，先按本行补插完整数据，
@@ -13800,6 +13811,12 @@ class SessionStore:
                                 "measured_at = ?",
                                 (normalized["measured_at"],),
                             ),
+                            # 改挂成员并编辑内容后找回存活读数：测量时间
+                            # 是不可编辑软字段（第一百七十一轮 [7]）
+                            moved_soft_where=(
+                                "measured_at = ?",
+                                (normalized["measured_at"],),
+                            ),
                         )
                         if existing_metric_id is not None:
                             # 配对成功的行也要计入内容计数：
@@ -14081,6 +14098,12 @@ class SessionStore:
                             ),
                             # 严重程度/备注可编辑：兜底用记录时间锚定
                             fallback_where=(
+                                "recorded_at = ?",
+                                (normalized["recorded_at"],),
+                            ),
+                            # 改挂成员并编辑内容后找回存活症状：记录时间
+                            # 是不可编辑软字段（第一百七十一轮 [7]）
+                            moved_soft_where=(
                                 "recorded_at = ?",
                                 (normalized["recorded_at"],),
                             ),
@@ -18552,8 +18575,22 @@ class SessionStore:
                                     )
                             else:
                                 # 目标预约没有提醒：把旧脱钩待办挂回
-                                # 该预约，避免覆盖成无引用待办
+                                # 该预约，避免覆盖成无引用待办；仍被
+                                # 其它就诊引用时保持脱钩，挂接后改期
+                                # 会把它改到别人的计划日
+                                # （第一百七十一轮 [8]）
+                                shared_ref = None
                                 if followup_appointment_id:
+                                    shared_ref = self._conn.execute(
+                                        "SELECT 1 FROM visit_records"
+                                        " WHERE followup_reminder_id = ?"
+                                        " AND id != ? LIMIT 1",
+                                        (old_reminder, int(visit_id)),
+                                    ).fetchone()
+                                if (
+                                    followup_appointment_id
+                                    and shared_ref is None
+                                ):
                                     self._conn.execute(
                                         "UPDATE reminders"
                                         " SET appointment_id = ?,"
@@ -24840,7 +24877,8 @@ class SessionStore:
                     # followup_scheduled 误报「未安排复诊」
                     # （第九十八轮 [15]）
                     extra_row = self._conn.execute(
-                        "SELECT id FROM appointments WHERE id = ?"
+                        "SELECT id, department, doctor FROM appointments"
+                        " WHERE id = ?"
                         " AND status = 'upcoming' AND profile = ?",
                         (
                             int(kept_extra_ids[0]),
@@ -24922,7 +24960,24 @@ class SessionStore:
                                     " ?, ?, ?, ?, ?, ?)",
                                     (
                                         reminder_title,
-                                        f"复诊 {appt_day}"[:300],
+                                        # 与 _reminder_texts 的复诊文案
+                                        # 同格式：复诊 日期 科室 医生，
+                                        # 改期时备注计划日才能同步
+                                        # （第一百七十一轮 [12]）
+                                        " ".join(
+                                            part
+                                            for part in (
+                                                f"复诊 {appt_day}",
+                                                str(
+                                                    extra_row["department"]
+                                                    or ""
+                                                ).strip(),
+                                                str(
+                                                    extra_row["doctor"] or ""
+                                                ).strip(),
+                                            )
+                                            if part
+                                        )[:300],
                                         due_day or appt_day,
                                         "",
                                         normalized["profile"],

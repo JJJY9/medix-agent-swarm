@@ -4208,10 +4208,11 @@ async function bulkDelete() {
     if (ids.includes(sessionId) && !busy && !sendInFlight) {
       clearCurrentSession();
     }
+    const overflowBeforeDelete = safeSessionGet(DRAFT_OVERFLOW_KEY);
     if (restoreDeletedDraftTexts(deletedDrafts)) {
       dropSessionDraftSlots(ids);
     }
-    releaseDeletedOverflowSlot(ids);
+    releaseDeletedOverflowSlot(ids, overflowBeforeDelete);
 
     const missing = (data.missing || []).length;
     selectedSessions.clear();
@@ -5875,10 +5876,17 @@ function collectSessionDraftTexts(ids) {
   return drafts;
 }
 
-function releaseDeletedOverflowSlot(ids) {
+function releaseDeletedOverflowSlot(ids, overflowBefore) {
   // DELETE 成功后才移除被删会话的溢出草稿槽（第一百六十八轮
-  // [9][11]）
+  // [9][11]）；恢复草稿时刚重写的槽是新内容，不能删
+  // （第一百七十一轮 [14]）
   try {
+    if (
+      overflowBefore !== undefined
+      && safeSessionGet(DRAFT_OVERFLOW_KEY) !== overflowBefore
+    ) {
+      return;
+    }
     const overflow = readDraftOverflow();
     if (
       overflow
@@ -6107,10 +6115,11 @@ async function deleteHistory(item) {
     }
     // 草稿超限未能全部放回时保留暂存槽，避免唯一副本随会话删除丢失
     // （第一百五十八轮 [15]）
+    const overflowBeforeDelete = safeSessionGet(DRAFT_OVERFLOW_KEY);
     if (restoreDeletedDraftTexts(deletedDrafts)) {
       dropSessionDraftSlots([item.id]);
     }
-    releaseDeletedOverflowSlot([item.id]);
+    releaseDeletedOverflowSlot([item.id], overflowBeforeDelete);
     await loadHistory(els.historySearch.value.trim());
     await loadRecentFeedback();
     await loadQualityInsights();
@@ -24394,6 +24403,10 @@ function settleDraftForSession(targetId, sessionProfile = '') {
     // 草稿归属改挂到目标会话，同一目标的重试/再次打开不会把它
     // 当作别的会话草稿清掉（第一百五十七轮 [15]）
     safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+    // 用户在等待期间键入所排的 200ms 防抖仍持有旧会话属主：
+    // 取消它，避免稍后把草稿属主写回旧会话
+    // （第一百七十一轮 [9]）
+    clearTimeout(draftTimer);
     if (
       els.input.value.trim()
       && sessionProfile
