@@ -1554,14 +1554,24 @@ def _normalize_risk_text(content: str) -> str:
     text = "".join(
         ch for ch in text if not _risk_invisible_char(ch)
     )
+    # 换行只在等级词紧邻行尾时合并：「低危\n结节」的对象名词
+    # 守卫仍要命中；普通词跨行不合并，避免「血压高\n危险分层」
+    # 拼出「高危」（第一百六十六轮 [8]、第一百七十轮 [4]）
     text = re.sub(
-        r"(?<=[\u4e00-\u9fff])\s+(?=[A-Za-z])"
-        r"|(?<=[A-Za-z])\s+(?=[\u4e00-\u9fff])",
+        r"(低危|中危|高危|极高危|低风险|中风险|高风险)"
+        r"[^\S\n]*\n+[^\S\n]*(?=[一-鿿A-Za-z])",
+        r"\1",
+        text,
+    )
+    # 只合并同一行内的中西文间隔
+    text = re.sub(
+        r"(?<=[一-鿿])[^\S\n]+(?=[A-Za-z])"
+        r"|(?<=[A-Za-z])[^\S\n]+(?=[一-鿿])",
         "",
         text,
     )
     return re.sub(
-        r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])",
+        r"(?<=[一-鿿])[^\S\n]+(?=[一-鿿])",
         "",
         text,
     )

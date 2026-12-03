@@ -5915,6 +5915,9 @@ const DRAFT_OVERFLOW_KEY = 'medix.draftOverflow';
 //: flushDraftNow/reassignDraftToCurrentSession 据此同步清理溢出槽
 //: （第一百六十二轮 [14]）
 let draftOverflowAbandoned = false;
+//: 放弃标记所属会话：在会话 B 清空输入不能导致切回会话 A 后
+//: pagehide 删掉 A 的溢出槽（第一百七十轮 [10]）
+let draftOverflowAbandonedSession = null;
 
 function writeDraftOverflow(overflowText) {
   // 溢出槽带上草稿所属会话与档案：患者 A 的截断尾部不能在患者 B
@@ -5956,13 +5959,24 @@ function readDraftOverflow() {
   }
 }
 
-function draftOverflowOwnedByCurrentSession() {
-  // 溢出槽是单标签页唯一副本：无归属或归属当前会话时才允许删除；
-  // 其它会话的尾部必须留给该会话恢复（第一百六十九轮 [8]）
+function draftOverflowOwnedBySession(ownerValue) {
+  // 溢出槽是单标签页唯一副本：无归属或归属指定会话时才允许
+  // 删除（第一百六十九轮 [8]）
   const overflow = readDraftOverflow();
   if (!overflow || !overflow.owner) return true;
-  const current = pendingSessionReset ? '' : (sessionId || '');
-  return overflow.owner === current;
+  return overflow.owner === String(ownerValue || '');
+}
+
+function draftOverflowOwnedByCurrentSession() {
+  return draftOverflowOwnedBySession(
+    pendingSessionReset ? '' : (sessionId || '')
+  );
+}
+
+function draftOverflowAbandonedHere() {
+  // 放弃标记只对设置它的会话生效（第一百七十轮 [10]）
+  return draftOverflowAbandoned
+    && draftOverflowAbandonedSession === (sessionId || '');
 }
 
 function appendDraftOverflow(overflowTail) {
@@ -21845,6 +21859,10 @@ async function send(question, composerSubmit = false) {
     } catch {
       // 隐私模式忽略
     }
+    // restoreComposer 的 200ms 防抖会在目标会话落定后把草稿
+    // 属主写回旧会话；本分支已同步落盘，取消该定时器
+    // （第一百七十轮 [16]）
+    clearTimeout(draftTimer);
     pendingComposerProfile = null;
     window.alert(
       sessionOpenInFlight
@@ -24152,7 +24170,7 @@ function saveDraft() {
         // 避免下次加载又把它注入回来（第一百六十一轮 [15]）；
         // 只有无归属或属于当前会话的尾部才能删
         // （第一百六十九轮 [8]）
-        if (draftOverflowOwnedByCurrentSession()) {
+        if (draftOverflowOwnedBySession(ownerSnapshot)) {
           safeSessionRemove(DRAFT_OVERFLOW_KEY);
         }
         if (!busy && !sendInFlight && !launchSendQueued) {
@@ -24252,7 +24270,7 @@ function flushDraftNow() {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
-      if (draftOverflowAbandoned && draftOverflowOwnedByCurrentSession()) {
+      if (draftOverflowAbandonedHere() && draftOverflowOwnedByCurrentSession()) {
         safeSessionRemove(DRAFT_OVERFLOW_KEY);
         draftOverflowAbandoned = false;
       }
@@ -24276,7 +24294,7 @@ function flushDraftNow() {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
-      if (draftOverflowAbandoned && draftOverflowOwnedByCurrentSession()) {
+      if (draftOverflowAbandonedHere() && draftOverflowOwnedByCurrentSession()) {
         safeSessionRemove(DRAFT_OVERFLOW_KEY);
         draftOverflowAbandoned = false;
       }
@@ -24323,7 +24341,7 @@ function reassignDraftToCurrentSession() {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
-      if (draftOverflowAbandoned && draftOverflowOwnedByCurrentSession()) {
+      if (draftOverflowAbandonedHere() && draftOverflowOwnedByCurrentSession()) {
         safeSessionRemove(DRAFT_OVERFLOW_KEY);
         draftOverflowAbandoned = false;
       }
@@ -25571,6 +25589,7 @@ els.input.addEventListener('input', () => {
   // 用户清空输入即视为放弃隐藏的溢出草稿尾部；重新输入则取消
   // （第一百六十二轮 [14]）
   draftOverflowAbandoned = !els.input.value.trim();
+  draftOverflowAbandonedSession = sessionId || '';
   // 草稿档案同步更新：换档后立即输入并回车时，防抖里的旧档案
   // 归属不能把全新的问题误判成旧患者草稿
   try {
