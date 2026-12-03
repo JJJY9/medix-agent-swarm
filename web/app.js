@@ -23965,6 +23965,9 @@ function saveDraft() {
         safeSessionRemove(DRAFT_KEY);
         safeSessionRemove(DRAFT_OWNER_KEY);
         safeSessionRemove(DRAFT_PROFILE_KEY);
+        // 用户已主动清空输入：视为放弃隐藏的溢出草稿尾部，
+        // 避免下次加载又把它注入回来（第一百六十一轮 [15]）
+        safeSessionRemove(DRAFT_OVERFLOW_KEY);
         if (!busy && !sendInFlight && !launchSendQueued) {
           // 用户已主动清空主诉：只丢弃属于当前会话的在途记录，
           // 其它会话的停止/中断主诉保留待恢复；新建会诊等待窗口内
@@ -24314,6 +24317,22 @@ ${current}`;
   // 输入提交必然 422，失败后又被原样放回，形成无法自助恢复的死循环
   const limit = 2000;
   if (merged.length > limit) {
+    // 被截掉的尾部不能只留在这一次赋值里：写回溢出槽，之后
+    // loadDraft 还能分段恢复（第一百六十一轮 [11]）
+    try {
+      const previousOverflow = safeSessionGet(
+        DRAFT_OVERFLOW_KEY
+      ) || '';
+      const overflowTail = merged.slice(limit);
+      safeSessionSet(
+        DRAFT_OVERFLOW_KEY,
+        previousOverflow
+          ? previousOverflow + '\n\n' + overflowTail
+          : overflowTail
+      );
+    } catch {
+      // 隐私模式忽略
+    }
     merged = merged.slice(0, limit);
     setVitals('warn', '输入内容超过 2000 字，已截断，请确认后发送');
   }

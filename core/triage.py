@@ -368,18 +368,36 @@ def _trailing_negation_in_clause(
         r"抽搐|抽(?!血|烟|签|奖|查|身|空|时|动|屉|水))"
         r"|(?:疼|痛)得(?:厉害|受不了|直冒汗|睡不着)"
         r"|越来越(?:疼|痛)"
+        # 复合痛觉词与「隐隐作痛/一阵一阵疼」（第一百六十一轮 [2]）
+        r"|隐隐?作痛|(?:隐|钝|刺|胀|酸|压|烧灼)痛|一阵一阵(?:疼|痛)"
         # 劳力/深呼吸/按压场景补语：「一活动就疼」「走路就疼」
-        # （第一百六十轮 [2]）
-        r"|(?:一活动|一走路|一走动|走路|走动|活动|深呼吸|按压|劳累|"
-        r"运动|上楼|爬楼)(?:时|的时候|后就?|就|后)?"
-        r"[^，。；,.!?！？\n]{0,3}(?:疼|痛)",
+        # （第一百六十轮 [2]）；[12] 用部位组约束跨部位误撤销
+        r"|(?P<scene>一活动|一走路|一走动|走路|走动|活动|深呼吸|按压|"
+        r"劳累|运动|上楼|爬楼)(?:时|的时候|后就?|就|后)?"
+        r"(?P<scene_body>[^，。；,.!?！？\n]{0,3})"
+        r"(?P<scene_pain>疼|痛)",
         follow,
     )
     if continuous is not None:
         negated_clause = _negated_phrase_item(text, end)
         symptom = continuous.group("sym")
         if symptom is None:
-            # 「疼得厉害/越来越疼」泛指疼痛：被否定短语是疼痛才撤销
+            scene_body = (
+                continuous.groupdict().get("scene_body") or ""
+            )
+            scene_parts = re.findall(
+                r"(?:腿|脚|腰|背|肚|腹|胃|膝|胳膊|手指|头|牙|肩|"
+                r"脖子|脚踝|手腕|肌肉|胸|心口|胸骨)",
+                scene_body,
+            )
+            if scene_parts and not any(
+                part in negated_clause for part in scene_parts
+            ):
+                # 场景疼痛发生在别的部位（走路腿疼）时，不撤销本
+                # 短语的否定（第一百六十一轮 [12]）
+                return True
+            # 「疼得厉害/越来越疼/隐隐作痛」泛指疼痛：被否定短语
+            # 是疼痛才撤销
             if "疼" in negated_clause or "痛" in negated_clause:
                 return False
         elif _same_negated_symptom(symptom, negated_clause):
@@ -796,9 +814,9 @@ _PREGNANCY_BLEEDING_RE = re.compile(
     r"[^。；;！!？?\n]{0,8}(?:出血|流血|见红|见(?:到)?血(?:了|啦)"
     r"|鲜血(?:直流|从[^。；;！!？?\n]{0,8}(?:流出|流下|渗出))?"
     r"|鲜红(?:色)?的?血(?!常规)|血块|血是鲜红"
-    r"|(?:褐色|粉色|咖啡色|暗红色|血性)(?:的)?分泌物"
-    r"|(?:粉色|褐色|咖啡色|暗红色)(?:的)?血(?!常规|压|糖|脂)"
-    r"|(?:褐色|粉色)血丝|分泌物带血)"
+    r"|(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|红色)(?:的)?(?:分泌物|白带)"
+    r"|(?:粉色|褐色|咖啡色|暗红色|红色)(?:的)?血(?!常规|压|糖|脂)"
+    r"|(?:褐色|粉色|粉红色|红色)血丝|(?:分泌物|白带)带血)"
     r"|(?:出血|流血)[^，。；,;！!？?\n]{0,2}(?:阴道|产道|下面|下身)"
     # 裸「见血」必须带「了/啦」：一针见血/见血封喉/见血就晕不是
     # 出血描述（第一百一十五轮 [17]）
@@ -823,7 +841,8 @@ _HEMORRHAGE_DIAGNOSIS_NAME_RE = re.compile(
 _PREG_COLOR_NEGATION_RE = re.compile(
     r"(?<![有])(?<!是)(?:没有|没见|未见|没看到|看不到|没发现|未发现|"
     r"未出现|无|不是|并非|否认)"
-    r"\s*(?:明显|任何|一点|啥|什么)?\s*"
+    r"\s*(?:看见|看到|见到|发现|出现|见|到)?\s*"
+    r"(?:任何|一点点|一丁点|一点|明显|啥|什么)?\s*"
     r"(?:看见|看到|见到|发现|出现|见|到)?\s*$"
 )
 
@@ -981,18 +1000,20 @@ def _has_pregnancy_bleeding(text: str) -> bool:
         or _pregnancy_evidence(text)
     ):
         for discharge_pattern in (
-            r"(?:褐色|粉色|咖啡色|暗红色|血性)(?:的)?分泌物",
+            r"(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|红色)"
+            r"(?:的)?(?:分泌物|白带)",
             # 倒装语序：分泌物是咖啡色的/呈褐色/有点粉色
-            # （第一百四十九轮 [2]）
-            r"分泌物\s*(?:是|呈|为|有点|有些|偏)\s*"
-            r"(?:褐色|粉色|咖啡色|暗红色|血性)(?:的)?",
-            r"(?:褐色|粉色)血丝",
-            r"分泌物带血",
+            # （第一百四十九轮 [2]、第一百六十一轮 [1] 补白带）
+            r"(?:分泌物|白带)\s*(?:是|呈|为|有点|有些|偏)\s*"
+            r"(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|红色)(?:的)?",
+            r"(?:褐色|粉色|粉红色|鲜红色|红色)血丝",
+            r"(?:分泌物|白带)带血",
             # 谓语式描述：擦的时候有点粉色/内裤上有点褐色
             # （第一百五十七轮 [3]）
             r"(?:擦|纸|内裤|护垫|卫生巾)[^。；;！!？?\n]{0,8}"
             r"(?:有点|有些|有|见|是|呈|出现|看到)"
-            r"[^。；;！!？?\n]{0,4}(?:粉色|褐色|红色|咖啡色|暗红色)",
+            r"[^。；;！!？?\n]{0,4}(?:粉色|褐色|红色|咖啡色|暗红色|"
+            r"粉红色|鲜红色)",
         ):
             for match in re.finditer(discharge_pattern, text):
                 span = match.group(0)
@@ -1000,11 +1021,21 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                 # 阳性；「有没有粉色」是不确定阳性；「不是/没有粉色」
                 # 才是否认（第一百五十八轮 [1][4]）
                 color_pos = -1
+                color_end = -1
                 for color_token in (
-                    "粉色", "褐色", "红色", "咖啡色", "暗红色"
+                    "粉色", "褐色", "红色", "咖啡色", "暗红色",
+                    "粉红色", "鲜红色",
                 ):
                     pos = span.rfind(color_token)
-                    if pos > color_pos:
+                    if pos < 0:
+                        continue
+                    token_end = pos + len(color_token)
+                    # 取最靠后的颜色，同时长度优先（粉红色不能被
+                    # 「红色」截短导致否定窗口错位）
+                    if token_end > color_end or (
+                        token_end == color_end and pos < color_pos
+                    ):
+                        color_end = token_end
                         color_pos = pos
                 if color_pos >= 0:
                     before_color = span[max(0, color_pos - 8):color_pos]
@@ -1035,11 +1066,20 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                         ):
                             later_span = later.group(0)
                             later_color = -1
+                            later_end = -1
                             for color_token in (
-                                "粉色", "褐色", "红色", "咖啡色", "暗红色"
+                                "粉色", "褐色", "红色", "咖啡色", "暗红色",
+                                "粉红色", "鲜红色",
                             ):
                                 token_pos = later_span.rfind(color_token)
-                                if token_pos > later_color:
+                                if token_pos < 0:
+                                    continue
+                                token_end = token_pos + len(color_token)
+                                if token_end > later_end or (
+                                    token_end == later_end
+                                    and token_pos < later_color
+                                ):
+                                    later_end = token_end
                                     later_color = token_pos
                             later_before = later_span[
                                 max(0, later_color - 8):later_color
@@ -3283,6 +3323,8 @@ def _severity_follow_clause(text_follow: str) -> bool:
             "冷汗", "冒冷汗", "大汗", "虚汗",
             "放射", "不缓解", "不能缓解", "持续不缓解",
             "难忍", "剧痛", "濒死", "躺不平", "端坐呼吸",
+            # 端坐呼吸的同义写法（第一百六十一轮 [6]）
+            "不能平躺", "不能平卧", "无法平躺", "没法平躺", "躺不下",
         )
     ) or (
         # 「出汗特别厉害」这类强度形态是真实病程；裸「出汗」
@@ -4276,11 +4318,16 @@ _DOSE_MISSED_OBJECT_FIRST_RE = re.compile(
     r"[0-9一二两三四五六七八九十]+(?:天|日|周)"
 )
 #: 漏服时长落在下一分句（华法林没有吃，已经三天了）：
-#: 纯时长分句（第一百六十轮 [3]）
+#: 纯时长分句或近期停药时长分句（已经停了三天了/三天没吃了）
+#: （第一百六十轮 [3]、第一百六十一轮 [4]）
 _DOSE_GAP_CLAUSE_RE = re.compile(
     r"^(?:已经|已|有|都|差不多|大概|大约)?\s*"
+    r"(?:(?:停了|停用|停服|停药|不吃了|没吃了|不再吃)\s*)?"
     r"(?:[0-9一二两三四五六七八九十半几]+|好几)\s*多?\s*"
     r"(?:天|日|周)(?:了|多)?\s*$"
+    r"|^(?:已经|已|有)?\s*"
+    r"(?:[0-9一二两三四五六七八九十半几]+|好几)\s*多?\s*"
+    r"(?:天|日|周)\s*(?:没吃|没服用|未服用|没吃药|没服药)(?:了)?\s*$"
 )
 
 
@@ -4622,8 +4669,11 @@ _LONG_STOP_PATTERN = re.compile(
     r"(?![0-9一二三四五六七八九十]))"
     r"|(?:[0-9一二两三四五六七八九十半几]+(?:个)?(?:月|年)|半年|多年|"
     r"去年|前年|上年|上个月|上月|很久|好久)"
-    r"\s*(?:前|以来)?[^，。；;,.!?！？\n]{0,4}"
-    r"(?:停用|停药|停了|停的|停掉|停掉了|停服|停止服用)"
+    r"\s*(?:前|以来)?[^，。；;,.!?！？\n]{0,8}"
+    r"(?:停用|停药|停了|停的|停掉|停掉了|停服|停止服用|"
+    # 裸「停」在药名后（半年前就停华法林了；把华法林停了）
+    # （第一百六十一轮 [7]）
+    r"停(?!(?:经|机|工|课|业|车|电|水|职|赛|战|学|产|航|手|留|靠|放|歇)))"
     # 英文停药表述（warfarin was stopped 2 years ago / no longer
     # taking / discontinued ... for years）
     r"|(?:stopped|discontinued|ceased|quit|been\s+off)\s+"
@@ -6518,7 +6568,15 @@ def _active_medical_text(
         if any(
             marker in clause
             for marker in _CONTEXT_INACTIVE_MARKERS
-        ) or _BARE_STOP_DURATION_RE.search(clause):
+        ) or _BARE_STOP_DURATION_RE.search(clause) or (
+            # 时间前置的远期停药（半年前就停华法林了/把华法林停了）
+            # 同样按已停药处理；英文停药子句走各自的既有分支
+            # （第一百六十一轮 [7]）
+            re.search(r"[一-鿿]", clause) is not None
+            and _LONG_STOP_PATTERN.search(clause) is not None
+            and not _RECENT_STOP_PATTERN.search(clause)
+            and not _RECENT_NO_EAT_PATTERN.search(clause)
+        ):
             diet_match = re.search(
                 r"(?:不吃|没吃|没有吃|未吃|不再吃|没再吃)"
                 r"([^，。；,.!?！？\n]{0,10})",
@@ -7552,9 +7610,18 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
         and (
             _has_pregnancy_bleeding(text)
             or _generic_bleeding_positive(text)
-            # 妊娠语境只写在档案病史时，颜色分泌物判定要用合并文本
-            # （第一百六十轮 [1]）
-            or _has_pregnancy_bleeding(pregnancy_text)
+            # 妊娠语境只写在档案病史时，颜色分泌物判定用合并文本；
+            # 但主诉本身必须出现颜色/白带/分泌物字样，否则病史里的
+            # 既往描述会变成每条消息的急症
+            # （第一百六十轮 [1]、第一百六十一轮 [5]）
+            or (
+                _has_pregnancy_bleeding(pregnancy_text)
+                and re.search(
+                    r"(?:粉色|褐色|咖啡色|暗红色|粉红色|鲜红色|红色|"
+                    r"白带|分泌物)",
+                    text,
+                ) is not None
+            )
         )
         and "孕产期出血" not in matches
     ):
