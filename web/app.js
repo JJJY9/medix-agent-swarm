@@ -21712,7 +21712,9 @@ async function send(question, composerSubmit = false) {
       // 保留提交时的档案归属与脱离文本
       restoreComposer(question);
       detachedComposerText = els.input.value || question;
-      persistDeletedTakeoverDraft();
+      // 新建失败：文本属于尚未创建的会话，强制落盘为无归属草稿，
+      // 刷新后等待期补充的草稿不再丢失（第一百六十四轮 [11]）
+      persistDeletedTakeoverDraft(true);
       preserveDraftProfile(launchDraftProfile, question);
       pendingComposerProfile = null;
       window.alert('新建会诊仍在准备中，刚才的主诉未提交，请稍后重试。');
@@ -21824,6 +21826,7 @@ async function send(question, composerSubmit = false) {
       } catch {
         // 隐私模式忽略
       }
+      discardRejectedInflightQuestion(question);
       return;
     }
     if (
@@ -21864,6 +21867,7 @@ async function send(question, composerSubmit = false) {
             } catch {
               // 隐私模式忽略
             }
+            discardRejectedInflightQuestion(question);
             return;
           }
         } else {
@@ -21884,6 +21888,7 @@ async function send(question, composerSubmit = false) {
           } catch {
             // 隐私模式忽略
           }
+          discardRejectedInflightQuestion(question);
           return;
         }
       } else if (
@@ -21908,6 +21913,7 @@ async function send(question, composerSubmit = false) {
         } catch {
           // 隐私模式忽略
         }
+        discardRejectedInflightQuestion(question);
         return;
       }
       // 用户已确认按当前档案发送：本地判定值同步更新，否则紧随
@@ -21960,6 +21966,7 @@ async function send(question, composerSubmit = false) {
           'active',
           `草稿已改挂到档案「${deletedTarget}」，请确认后发送`
         );
+        discardRejectedInflightQuestion(question);
         return;
       }
       window.alert(
@@ -21979,6 +21986,7 @@ async function send(question, composerSubmit = false) {
       } catch {
         // 隐私模式忽略
       }
+      discardRejectedInflightQuestion(question);
       return;
     }
     if (
@@ -22011,6 +22019,7 @@ async function send(question, composerSubmit = false) {
       } catch {
         // 隐私模式忽略
       }
+      discardRejectedInflightQuestion(question);
       return;
     }
   } catch {
@@ -23946,14 +23955,16 @@ function composerIsDetached() {
   return false;
 }
 
-function persistDeletedTakeoverDraft() {
+function persistDeletedTakeoverDraft(force = false) {
   // 会话被删除后的接管：合并文本此刻只有 DOM 副本，pagehide 的
   // 脱离态清理会连同已落盘草稿一起删除，刷新后只剩 INFLIGHT 里的
   // 原问题，等待期间补充的新草稿静默丢失（第一百六十三轮 [8]）。
   // 会话已删除（无 sessionId）时把文本按无归属草稿落盘并解除脱离
   // 标记；仍在某个会话里（等待期间切换会话）时保持脱离态原语义：
-  // 文本不属于任何已打开会话。
-  if (sessionId) return;
+  // 文本不属于任何已打开会话。新建会诊失败分支传 force=true：
+  // 文本是为尚未创建的会话准备的，即使当前仍有旧会话也不能
+  // 留在脱离态（第一百六十四轮 [11]）。
+  if (sessionId && !force) return;
   try {
     if (!els.input.value.trim()) return;
     safeSessionSet(DRAFT_KEY, els.input.value);
@@ -24079,6 +24090,29 @@ function detachInflightOwnerForDeletedSession() {
     if (!data || typeof data !== 'object') return;
     data.sessionId = '';
     safeSessionSet(INFLIGHT_QUESTION_KEY, JSON.stringify(data));
+  } catch {
+    // 隐私模式/损坏数据忽略
+  }
+}
+
+function discardRejectedInflightQuestion(question) {
+  // 草稿档案守卫拒绝发送时，本次调用入口早写的 INFLIGHT 快照必须
+  // 撤销：它从未真正发出，刷新后却会被当作「上次中断的主诉」复活，
+  // 混合/未归属文本可能按会话档案静默发送（第一百六十四轮 [10]）。
+  // 只删除问题文本与本次提交一致的主槽记录；备份槽里的其它会话
+  // 记录不受影响。
+  try {
+    const raw = safeSessionGet(INFLIGHT_QUESTION_KEY);
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object') return;
+    if (
+      String(data.question || '').trim()
+      !== String(question || '').trim()
+    ) {
+      return;
+    }
+    safeSessionRemove(INFLIGHT_QUESTION_KEY);
   } catch {
     // 隐私模式/损坏数据忽略
   }

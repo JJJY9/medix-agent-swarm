@@ -1047,12 +1047,39 @@ _PARTS_OF_DAY_SLOTS = {
     "早上晚上": 2,
 }
 
-#: 时段枚举（可带「每日/每天」前缀，也可出现在每周/隔天组合频次中）
+#: 频次词与次数之间的可选动词（每日服三次/每周服用三次/隔天服两次）：
+#: 单日、每周、隔天、每N天分支共用（第一百六十三轮 [6]、
+#: 第一百六十四轮 [5][14]）
+_FREQUENCY_VERB = r"(?:服用|服药|吃药|服|吃|用|吸入)"
+
+#: 时段枚举（可带「每日/每天」前缀，也可出现在每周/隔天组合频次中）：
+#: 时段词可用连接符组合（早、晚/早和晚），可带 饭后/餐后 尾缀
+#: （每日三餐后各一次）（第一百六十四轮 [4]）
 _PARTS_OF_DAY_RE = re.compile(
     r"(?:(每(?:日|天))\s*)?"
-    r"(早中晚|早中|早晚|中晚|晨晚|早晨晚上|早上晚上|三餐)"
-    r"\s*各?\s*([一二两三四五六七八九十\d]+)?\s*(?:次|服)"
+    r"((?:早中晚|早中|早晚|中晚|晨晚|早晨晚上|早上晚上|三餐|早|中|晚|晨)"
+    r"(?:\s*(?:和|与|、|及)\s*"
+    r"(?:早中晚|早中|早晚|中晚|晨晚|早晨晚上|早上晚上|三餐|"
+    r"早|中|晚|晨|晚上|早晨|早上))*)"
+    r"\s*(?:饭?后|餐后)?\s*各?\s*([一二两三四五六七八九十\d]+)?\s*(?:次|服)"
 )
+
+
+def _parts_of_day_slots(slots_text: str) -> int:
+    """时段枚举文本的时段数（早晨晚上=2、早、晚=2、三餐=3）。"""
+    slots_text = str(slots_text or "").replace(" ", "")
+    if not slots_text:
+        return 1
+    if slots_text in _PARTS_OF_DAY_SLOTS:
+        return _PARTS_OF_DAY_SLOTS[slots_text]
+    if "三餐" in slots_text:
+        return 3
+    normalized = (
+        slots_text.replace("早晨", "早")
+        .replace("早上", "早")
+        .replace("晚上", "晚")
+    )
+    return max(1, len({ch for ch in normalized if ch in "早中晚"}))
 
 
 def _parts_of_day_daily(text: str) -> Optional[float]:
@@ -1060,7 +1087,7 @@ def _parts_of_day_daily(text: str) -> Optional[float]:
     match = _PARTS_OF_DAY_RE.search(str(text or ""))
     if match is None:
         return None
-    slots = _PARTS_OF_DAY_SLOTS.get(match.group(2), 1)
+    slots = _parts_of_day_slots(match.group(2))
     per = _frequency_count(match.group(3) or "") or 1
     return float(slots * per)
 
@@ -1068,9 +1095,11 @@ def _parts_of_day_daily(text: str) -> Optional[float]:
 def _daily_times(text: str) -> float:
     """频次文本中「每天/每日/一天/一日N次」的每日次数（区间取下限），
     缺省 1（第一百六十轮 [11]）。时段枚举（早晚各一次）同样是
-    每日次数（第一百六十三轮 [7]）。"""
+    每日次数（第一百六十三轮 [7]）；频次词后可夹动词
+    （每天服2次）（第一百六十四轮 [14]）。"""
     match = re.search(
         r"(?:每(?:日|天)|(?<!隔)一日|(?<!隔)一天)\s*"
+        + _FREQUENCY_VERB + r"?\s*"
         r"([一二两三四五六七八九十\d]+)?"
         r"\s*(?:[-~～—–−－至到]\s*([一二两三四五六七八九十\d]+))?"
         r"\s*次",
@@ -1283,7 +1312,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             # （第一百五十九轮 [9]）
             return len(set(weekdays)) / 7 * _daily_times(text)
     weekly = re.search(
-        r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)?\s*次?", text
+        # 频次词后可夹动词：每周服用三次（第一百六十四轮 [5]）
+        r"每(?:周|星期|礼拜)\s*" + _FREQUENCY_VERB + r"?\s*"
+        r"([一二两三四五六七八九十\d]+)?\s*次?", text
     )
     if weekly:
         count = _frequency_count(weekly.group(1) or "")
@@ -1315,13 +1346,19 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         if count and weeks > 0:
             return count / (7 * weeks)
     if re.search(
-        r"隔日|隔天|隔一天|每隔一天|每隔1天|每两天|每二天", text
+        # 隔一日/每隔一日/每两日同样是隔日频次（第一百六十四轮 [9]）；
+        # 频次词后可夹动词（隔天服两次）（第一百六十四轮 [5]）
+        r"隔日|隔天|隔一天|每隔一天|每隔1天|隔一日|每隔一日|每隔1日|"
+        r"每两天|每二天|每两日|每二日",
+        text,
     ):
         # 保留明确次数：隔天两次=1/天、每两天三次=1.5/天
         # （第一百六十一轮 [10][14]）；「隔天早晚各一次」的时段
         # 枚举同样是每日次数（第一百六十三轮 [7]）
         alternate = re.search(
-            r"(?:隔日|隔天|隔一天|每隔一天|每隔1天|每两天|每二天)\s*"
+            r"(?:隔日|隔天|隔一天|每隔一天|每隔1天|隔一日|每隔一日|"
+            r"每隔1日|每两天|每二天|每两日|每二日)\s*"
+            + _FREQUENCY_VERB + r"?\s*"
             r"([一二两三四五六七八九十\d]+)?\s*次?",
             text,
         )
@@ -1334,7 +1371,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             return parts / 2
         return (count or 1) / 2
     every_days = re.search(
+        # 频次词与次数之间可夹动词：每3天服两次（第一百六十四轮 [5]）
         r"每\s*隔?\s*([一二两三四五六七八九十\d]+)\s*天\s*"
+        + _FREQUENCY_VERB + r"?\s*"
         r"([一二两三四五六七八九十\d]+)?\s*次?",
         text,
     )
@@ -1376,10 +1415,12 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         return float(count) if count else None
     parts_of_day = _PARTS_OF_DAY_RE.search(text)
     if parts_of_day is not None and parts_of_day.group(1):
-        # 「每日早中晚各一次/每日早晚各一次」：时段枚举即每日次数
-        # （第一百六十二轮 [7]）；按备选显式映射时段数，早晨晚上
-        # 是早晨+晚上两段而不是三个字（第一百六十三轮 [12][13]）
-        slots = _PARTS_OF_DAY_SLOTS.get(parts_of_day.group(2), 1)
+        # 「每日早中晚各一次/每日早晚各一次/每日三餐后各一次」：
+        # 时段枚举即每日次数（第一百六十二轮 [7]）；按备选显式
+        # 映射时段数，早晨晚上是早晨+晚上两段而不是三个字
+        # （第一百六十三轮 [12][13]）；连接符与饭后/餐后尾缀同样
+        # 按枚举计（第一百六十四轮 [4]）
+        slots = _parts_of_day_slots(parts_of_day.group(2))
         per = _frequency_count(parts_of_day.group(3) or "") or 1
         return float(slots * per)
     bare_week_days = re.search(
@@ -1400,7 +1441,7 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         # 次数之间可夹动词（每日服三次/每天吃两次/每日服2次）
         # （第一百六十三轮 [6]）
         r"(?:每(?:日|天|晚|早)|(?<!隔)一日|(?<!隔)一天|1日|1天)"
-        r"\s*(?:服用|服药|吃药|服|吃|用|吸入)?\s*"
+        r"\s*" + _FREQUENCY_VERB + r"?\s*"
         r"([一二两三四五六七八九十\d]+)?"
         r"\s*(?:[-~～—–−－至到]\s*([一二两三四五六七八九十\d]+))?"
         r"\s*次",
@@ -12627,6 +12668,20 @@ class SessionStore:
         if _foreign_claim_blocked(sole):
             # 末位兜底同样不能吞掉另一来源的继承记录
             # （第一百二十一轮 [2][8]）
+            return _ambiguous()
+        if (
+            content_where
+            and backup_group_size > 1
+            and _synthetic_sibling_exists()
+            and not _candidate_content_matches_backup(sole)
+            and _candidate_edited(sole)
+            and _content_rows_missing_for_orphan()
+        ):
+            # 重复主键备份的低位编号行可能属于被去重兄弟：本行内容
+            # 在本地已无存活行、候选内容又不像本行（改名后）时，
+            # 不能把兄弟的存活行认领成本行——按被删记录补插，
+            # 打卡历史改挂也就不会指向错误的用药
+            # （第一百六十四轮 [3]，宁重复勿丢）
             return _ambiguous()
         if _note_owned_by_other(sole):
             # 备注属于（或以更强前缀关系属于）被删兄弟时不能认领，

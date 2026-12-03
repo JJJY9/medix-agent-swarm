@@ -411,15 +411,16 @@ def test_parts_of_day_slot_counts(text, expected):
 def test_web_deleted_takeover_persists_draft():
     # 删除会话接管后的合并文本必须落盘为无归属草稿并解除脱离态，
     # 否则 pagehide 清理会把它连同草稿一起删掉
-    # （第一百六十三轮 [8]）
+    # （第一百六十三轮 [8]；第一百六十四轮 [11] 增加 force 参数，
+    # 会话已删除时的默认落盘语义不变）
     source = _app_js()
     helper = source[
-        source.index("function persistDeletedTakeoverDraft()"):
+        source.index("function persistDeletedTakeoverDraft("):
         source.index("function adoptedSessionUnrenderedDraft()")
     ]
-    assert "if (sessionId) return;" in helper
+    assert "if (sessionId && !force) return;" in helper
     assert "safeSessionSet(DRAFT_KEY, els.input.value);" in helper
     assert "safeSessionSet(DRAFT_OWNER_KEY, '');" in helper
     assert "detachedComposerText = '';" in helper
     send = source[source.index("async function send("):]
-    assert send[:70000].count("persistDeletedTakeoverDraft();") >= 3
+    assert send[:70000].count("persistDeletedTakeoverDraft(") >= 3
