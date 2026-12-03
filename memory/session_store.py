@@ -1033,9 +1033,42 @@ def _frequency_count(token: str) -> Optional[int]:
     return _CN_DIGITS.get(token)
 
 
+#: 时段枚举对应的每日次数：早晨+晚上是两个时段，不能按字符集合
+#: 去重计数（早晨晚上会被数成 早/晨/晚 三个，第一百六十三轮
+#: [12][13]）
+_PARTS_OF_DAY_SLOTS = {
+    "早中晚": 3,
+    "三餐": 3,
+    "早中": 2,
+    "早晚": 2,
+    "中晚": 2,
+    "晨晚": 2,
+    "早晨晚上": 2,
+    "早上晚上": 2,
+}
+
+#: 时段枚举（可带「每日/每天」前缀，也可出现在每周/隔天组合频次中）
+_PARTS_OF_DAY_RE = re.compile(
+    r"(?:(每(?:日|天))\s*)?"
+    r"(早中晚|早中|早晚|中晚|晨晚|早晨晚上|早上晚上|三餐)"
+    r"\s*各?\s*([一二两三四五六七八九十\d]+)?\s*(?:次|服)"
+)
+
+
+def _parts_of_day_daily(text: str) -> Optional[float]:
+    """「早晚各一次/每日早中晚各一次」估算的每日次数（无则 None）。"""
+    match = _PARTS_OF_DAY_RE.search(str(text or ""))
+    if match is None:
+        return None
+    slots = _PARTS_OF_DAY_SLOTS.get(match.group(2), 1)
+    per = _frequency_count(match.group(3) or "") or 1
+    return float(slots * per)
+
+
 def _daily_times(text: str) -> float:
     """频次文本中「每天/每日/一天/一日N次」的每日次数（区间取下限），
-    缺省 1（第一百六十轮 [11]）。"""
+    缺省 1（第一百六十轮 [11]）。时段枚举（早晚各一次）同样是
+    每日次数（第一百六十三轮 [7]）。"""
     match = re.search(
         r"(?:每(?:日|天)|(?<!隔)一日|(?<!隔)一天)\s*"
         r"([一二两三四五六七八九十\d]+)?"
@@ -1044,6 +1077,9 @@ def _daily_times(text: str) -> float:
         str(text or ""),
     )
     if match is None:
+        parts = _parts_of_day_daily(text)
+        if parts:
+            return parts
         return 1.0
     count = _frequency_count(match.group(1) or "")
     if not count:
@@ -1282,7 +1318,8 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         r"隔日|隔天|隔一天|每隔一天|每隔1天|每两天|每二天", text
     ):
         # 保留明确次数：隔天两次=1/天、每两天三次=1.5/天
-        # （第一百六十一轮 [10][14]）
+        # （第一百六十一轮 [10][14]）；「隔天早晚各一次」的时段
+        # 枚举同样是每日次数（第一百六十三轮 [7]）
         alternate = re.search(
             r"(?:隔日|隔天|隔一天|每隔一天|每隔1天|每两天|每二天)\s*"
             r"([一二两三四五六七八九十\d]+)?\s*次?",
@@ -1292,6 +1329,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             _frequency_count(alternate.group(1) or "")
             if alternate is not None else None
         )
+        parts = _parts_of_day_daily(text)
+        if parts:
+            return parts / 2
         return (count or 1) / 2
     every_days = re.search(
         r"每\s*隔?\s*([一二两三四五六七八九十\d]+)\s*天\s*"
@@ -1305,9 +1345,10 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             if every_days.group(2) else None
         )
         if count:
-            # 每3天两次=2/3 天；缺省一次保持 1/N
-            # （第一百六十一轮 [10]）
-            return (per_gap or 1) / count
+            # 每3天两次=2/3 天；缺省一次保持 1/N；时段枚举
+            # （每3天早晚各一次）同样按每日次数（第一百六十三轮 [7]）
+            parts = _parts_of_day_daily(text)
+            return (parts if parts else (per_gap or 1)) / count
         return None
     monthly = re.search(
         # 「每月两次/每月2-3次」保留明确次数并按下限
@@ -1333,23 +1374,13 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     if per_day:
         count = _frequency_count(per_day.group(1))
         return float(count) if count else None
-    parts_of_day = re.search(
+    parts_of_day = _PARTS_OF_DAY_RE.search(text)
+    if parts_of_day is not None and parts_of_day.group(1):
         # 「每日早中晚各一次/每日早晚各一次」：时段枚举即每日次数
-        # （第一百六十二轮 [7]）
-        r"每(?:日|天)\s*(早中晚|早中|早晚|中晚|晨晚|早晨晚上|三餐)"
-        r"\s*各?\s*([一二两三四五六七八九十\d]+)?\s*(?:次|服)",
-        text,
-    )
-    if parts_of_day:
-        slots_text = parts_of_day.group(1)
-        if slots_text == "三餐":
-            slots = 3
-        else:
-            slots = max(
-                1,
-                len({ch for ch in slots_text if ch in "早中晚晨"}),
-            )
-        per = _frequency_count(parts_of_day.group(2) or "") or 1
+        # （第一百六十二轮 [7]）；按备选显式映射时段数，早晨晚上
+        # 是早晨+晚上两段而不是三个字（第一百六十三轮 [12][13]）
+        slots = _PARTS_OF_DAY_SLOTS.get(parts_of_day.group(2), 1)
+        per = _frequency_count(parts_of_day.group(3) or "") or 1
         return float(slots * per)
     bare_week_days = re.search(
         # 裸「一周三天，每天两次」：每周 N 天 × 每天次数
@@ -1365,9 +1396,12 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     daily = re.search(
         # 「每日2-3次/每日两到三次」按区间下限计；en dash/减号同样
         # 是常见区间写法（第一百五十八轮 [10]、第一百五十九轮 [14]）；
-        # 「隔一天」不是每日频次（第一百六十一轮 [14]）
+        # 「隔一天」不是每日频次（第一百六十一轮 [14]）；频次词与
+        # 次数之间可夹动词（每日服三次/每天吃两次/每日服2次）
+        # （第一百六十三轮 [6]）
         r"(?:每(?:日|天|晚|早)|(?<!隔)一日|(?<!隔)一天|1日|1天)"
-        r"\s*([一二两三四五六七八九十\d]+)?"
+        r"\s*(?:服用|服药|吃药|服|吃|用|吸入)?\s*"
+        r"([一二两三四五六七八九十\d]+)?"
         r"\s*(?:[-~～—–−－至到]\s*([一二两三四五六七八九十\d]+))?"
         r"\s*次",
         text,
@@ -7067,6 +7101,38 @@ class SessionStore:
                     return True
             return False
 
+        def _synthetic_sibling_exists() -> bool:
+            """同身份组里是否存在重复主键去重产生的合成负键兄弟。
+
+            去重行与正主键行的内容/标题可能完全不同（吃药/复查、
+            药A/药B），不能用内容一致性排除它的存在；只要同档案、
+            同创建时间组里有负键行，主键撞号的低位候选行就可能
+            是它的存活版本（第一百六十三轮 [5]）。
+            """
+            if not backup_tails:
+                return False
+            created_key = str(created_at_value or "")
+            if not created_key:
+                return False
+            for other_id in backup_tails:
+                if other_id > 0:
+                    continue
+                if (
+                    backup_created
+                    and backup_created.get(other_id) != created_key
+                ):
+                    continue
+                if (
+                    backup_profiles
+                    and _normalize_profile_name(
+                        backup_profiles.get(other_id) or ""
+                    )
+                    != _normalize_profile_name(row_profile)
+                ):
+                    continue
+                return True
+            return False
+
         def _local_tail_signature_matches_sibling(
             candidate: int, target_raw_id: int
         ) -> bool:
@@ -7123,7 +7189,11 @@ class SessionStore:
             for other_id, other in backup_tails.items():
                 if other_id == target_raw_id or other is None:
                     continue
-                if other_id <= 0 or len(other) != len(tail_columns):
+                # 重复主键去重产生的合成负键兄弟同样是兄弟记录：
+                # 它的存活行（低位 id、可能被编辑）带着它的非 note
+                # 尾签名时，候选属于那条记录而不是本行
+                # （第一百六十三轮 [5]）
+                if len(other) != len(tail_columns):
                     continue
                 if (
                     backup_created
@@ -9832,6 +9902,13 @@ class SessionStore:
                 if (
                     claim_row == raw_id
                     and _same_backup_origin()
+                    # 重复主键备份的低位编号行可能属于被去重兄弟：
+                    # 候选内容不像本行时不能凭编号自认领
+                    # （第一百六十三轮 [5]）
+                    and not (
+                        _synthetic_sibling_exists()
+                        and not _candidate_content_matches_backup(claim_row)
+                    )
                     # 行级来源记录明确指向另一条备份行时不能自认领：
                     # 同秒孪生「删一改一」后本地号行是兄弟的存活行
                     # （第一百五十一轮 [3]）
@@ -11340,7 +11417,17 @@ class SessionStore:
                 elif not _candidate_from_other_backup(raw_id):
                     # 合并备份：raw 主键上的本地行若由另一份备份
                     # 创建，不能当作本行旧版本认领（第一百一十三轮 [3]）
-                    return _claim(raw_id)
+                    if (
+                        _synthetic_sibling_exists()
+                        and not _candidate_content_matches_backup(raw_id)
+                    ):
+                        # 重复主键备份：低位编号行可能是被去重兄弟的
+                        # 存活行（改名后内容不像本行）。不能认领成
+                        # 本行的旧版本，按被删记录补插，宁重复勿丢
+                        # （第一百六十三轮 [5]）
+                        pass
+                    else:
+                        return _claim(raw_id)
         if not candidates:
             twin = _cross_profile_twin_candidate()
             if twin is not None and not _candidate_from_other_backup(

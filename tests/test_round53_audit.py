@@ -13,6 +13,18 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _documentation_text():
+    """README 与 docs/ 专题文档的合并文本（文档契约断言用）。"""
+    parts = [(ROOT / "README.md").read_text(encoding="utf-8")]
+    docs_dir = ROOT / "docs"
+    if docs_dir.is_dir():
+        parts.extend(
+            path.read_text(encoding="utf-8")
+            for path in sorted(docs_dir.rglob("*.md"))
+        )
+    return "\n".join(parts)
+
+
 @pytest.fixture
 def store(tmp_path):
     from memory.session_store import SessionStore
@@ -398,9 +410,12 @@ def test_compare_gate_serializes_without_parallel_compares():
 def test_host_check_documented_as_not_a_credential():
     api_source = (ROOT / "api_server.py").read_text(encoding="utf-8")
     assert "不是认证边界" in api_source
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "无法区分" in readme
-    assert "必须设置 `MEDIX_ACCESS_TOKEN`" in readme
+    # README 精简后部署细节拆分到 docs/ 专题文档：文档契约在
+    # README 与 docs 全部 markdown 中任一命中即可
+    # （第一百六十三轮 CI 修复，#836 精简 README）
+    docs_text = _documentation_text()
+    assert "无法区分" in docs_text
+    assert "必须设置 `MEDIX_ACCESS_TOKEN`" in docs_text
 
 
 # ---------------------------------------------------------------- 报表/审计

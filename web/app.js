@@ -21712,6 +21712,7 @@ async function send(question, composerSubmit = false) {
       // 保留提交时的档案归属与脱离文本
       restoreComposer(question);
       detachedComposerText = els.input.value || question;
+      persistDeletedTakeoverDraft();
       preserveDraftProfile(launchDraftProfile, question);
       pendingComposerProfile = null;
       window.alert('新建会诊仍在准备中，刚才的主诉未提交，请稍后重试。');
@@ -22106,6 +22107,7 @@ async function send(question, composerSubmit = false) {
         els.input.value = restoredText;
         detachedComposerText = restoredText;
         detachInflightOwnerForDeletedSession();
+        persistDeletedTakeoverDraft();
         autoGrow();
         setVitals('warn', '会诊已切换，刚才的主诉未提交，请确认后重新发送');
       } else {
@@ -22179,6 +22181,7 @@ async function send(question, composerSubmit = false) {
       els.input.value = restoredText;
       detachedComposerText = restoredText;
       detachInflightOwnerForDeletedSession();
+      persistDeletedTakeoverDraft();
       preserveDraftProfile(sendProfile, restoredText);
       autoGrow();
       setVitals('warn', '会话已切换，刚才的主诉未提交，请确认后重新发送');
@@ -23941,6 +23944,24 @@ function composerIsDetached() {
   if (els.input.value === detachedComposerText) return true;
   detachedComposerText = '';
   return false;
+}
+
+function persistDeletedTakeoverDraft() {
+  // 会话被删除后的接管：合并文本此刻只有 DOM 副本，pagehide 的
+  // 脱离态清理会连同已落盘草稿一起删除，刷新后只剩 INFLIGHT 里的
+  // 原问题，等待期间补充的新草稿静默丢失（第一百六十三轮 [8]）。
+  // 会话已删除（无 sessionId）时把文本按无归属草稿落盘并解除脱离
+  // 标记；仍在某个会话里（等待期间切换会话）时保持脱离态原语义：
+  // 文本不属于任何已打开会话。
+  if (sessionId) return;
+  try {
+    if (!els.input.value.trim()) return;
+    safeSessionSet(DRAFT_KEY, els.input.value);
+    safeSessionSet(DRAFT_OWNER_KEY, '');
+  } catch {
+    // 隐私模式忽略
+  }
+  detachedComposerText = '';
 }
 
 function adoptedSessionUnrenderedDraft() {
