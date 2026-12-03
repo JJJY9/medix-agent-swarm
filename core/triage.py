@@ -522,13 +522,17 @@ _SEIZURE_VARIANT_RE = re.compile(
 )
 
 #: 卒中口语变体：嘴角歪/嘴巴有点歪/半边身子动不了/说话有点不清楚；
-#: 精确短语表只有连续子串，插入修饰即失配（第一百六十七轮 [1]）
+#: 精确短语表只有连续子串，插入修饰即失配（第一百六十七轮 [1]）；
+#: 间隔单独成组，供匹配区内否定过滤（嘴角没歪/半边身子没有麻木）
+#: （第一百六十八轮 [4][10]）
 _STROKE_VARIANT_RE = re.compile(
-    r"(?P<mouth>(?:口角|嘴角|嘴巴|嘴)[^，。；,.!?！？\n]{0,3}?"
-    r"(?:歪|偏斜|斜))"
+    r"(?P<mouth>(?:口角|嘴角|嘴巴|嘴)"
+    r"(?P<mouth_gap>[^，。；,.!?！？\n]{0,3}?)(?:歪|偏斜|斜))"
     r"|(?P<limb>(?:半边身子|半身|一侧身子|半边身体|半个身子|半边手脚)"
-    r"[^，。；,.!?！？\n]{0,4}?(?:动不了|不能动|动弹不得|没知觉|麻木|发麻))"
-    r"|(?P<speech>(?:说话|言语|口齿)[^，。；,.!?！？\n]{0,3}?"
+    r"(?P<limb_gap>[^，。；,.!?！？\n]{0,4}?)"
+    r"(?:动不了|不能动|动弹不得|没知觉|麻木|发麻))"
+    r"|(?P<speech>(?:说话|言语|口齿)"
+    r"(?P<speech_gap>[^，。；,.!?！？\n]{0,3}?)"
     r"(?:不清楚|不清|含糊|不利索|大舌头))"
 )
 
@@ -2343,11 +2347,14 @@ def _is_red_flag_text(text: str) -> bool:
     if _has_pregnancy_bleeding(text):
         # 孕产期出血同样是确定性急症信号（阴道出血/见红）
         return True
-    # 插入修饰的胸痛/呼吸困难变体同样是红旗：定义问句的保留
-    # 条件必须与 detect_red_flags 同口径（第一百四十八轮 [1]）
+    # 插入修饰的胸痛/呼吸困难/卒中/惊厥变体同样是红旗：定义问句
+    # 的保留条件必须与 detect_red_flags 同口径
+    # （第一百四十八轮 [1]、第一百六十八轮 [1]）
     return bool(
         _CHEST_PAIN_VARIANT_RE.search(text)
         or _DYSPNEA_VARIANT_RE.search(text)
+        or _STROKE_VARIANT_RE.search(text)
+        or _SEIZURE_VARIANT_RE.search(text)
     )
 
 
@@ -4958,7 +4965,7 @@ _LONG_STOP_PATTERN = re.compile(
     r"(?<!将要)(?<!就要)(?<!差不多)"
     r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)十[五六七八九]\s*天|"
-    r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
+    r"[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
     r"[一二三四五六七八九]百(?:零?[一二三四五六七八九十]+)?\s*天|"
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)"
     r"(?<!将要)(?<!就要)(?<!差不多)"
@@ -4978,7 +4985,7 @@ _LONG_STOP_PATTERN = re.compile(
     r"(?<!将要)(?<!就要)(?<!差不多)"
     r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)十[五六七八九]\s*天|"
-    r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
+    r"[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
     r"[一二三四五六七八九]百(?:零?[一二三四五六七八九十]+)?\s*天|"
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)"
     r"(?<!将要)(?<!就要)(?<!差不多)"
@@ -4999,11 +5006,13 @@ _LONG_STOP_PATTERN = re.compile(
     r"|(?:years?|months?)\s+ago"
     # 天/周量级同样按阈值区分远期与近期（15 天以上/2.5 周以上/
     # 3 周以上）（第一百六十七轮 [5]）
-    r"|(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*days?"
+    # almost/nearly 15 days 尚未到线（约 14 天）：仍按近期停药
+    # （第一百六十八轮 [3]）
+    r"|(?<!almost )(?<!nearly )(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*days?"
     r"|(?:3|three|[4-9]|1[0-9]|[2-9][0-9]|[1-9][0-9]{2,})"
     r"\s*weeks?(?:\s+and\s+a\s+half)?"
     r"|(?:2|two)\s*(?:and\s*a\s*half|\.5)\s*weeks?"
-    r"|fifteen\s+days?)"
+    r"|(?<!almost )(?<!nearly )fifteen\s+days?)"
     r"\s*(?:ago|for)?"
     r"|(?:not\s+(?:on|taking|take|using)"
     r"|no\s+longer\s+(?:taking|take|on|using|use))"
@@ -5100,6 +5109,9 @@ _EN_RECENT_STOP_WINDOW = re.compile(
     r"(?:for\s+)?(?:(?:a\s+)?(?:couple\s+of|few|several)\s+days?"
     # 前一位不能是数字：「for 15 days」不能被拆成 1|5 days
     # （第一百六十五轮 [4]）
+    # almost/nearly 15 days（约 14 天）同样在近期窗口
+    # （第一百六十八轮 [3]）
+    r"|(?:almost|nearly)\s+(?:15|fourteen|fifteen)\s+days?"
     r"|(?<![0-9])(?:1[0-4]|[1-9]|one|two|three|four|five|six|seven|"
     r"eight|nine|ten|eleven|twelve|thirteen|fourteen)\s+days?"
     r"|(?:a|one|two)\s+weeks?"
@@ -5159,7 +5171,7 @@ _ENGLISH_STOP_DURATION_RE = re.compile(
     r"|\b(?:years?|months?)\s+ago\b"
     # 天/周阈值：15 天以上、两周半以上、3 周以上为远期停药
     # （第一百六十七轮 [5]）
-    r"|\b(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*days?\b"
+    r"|(?<!almost )(?<!nearly )\b(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*days?\b"
     r"|\b(?:3|three|[4-9])\s+weeks?\b"
     r"|\b(?:2|two)\s+(?:and\s+a\s*half|\.5)\s*weeks?\b",
     re.IGNORECASE,
@@ -7952,23 +7964,31 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
     # 卒中口语变体：「我爸突然嘴角歪了」「说话有点不清楚」
     # 「半边身子动不了」按卒中红旗处理（第一百六十七轮 [1]）
     stroke_labels = {
-        "mouth": "口角歪斜",
-        "limb": "单侧肢体无力",
-        "speech": "言语不清",
+        "mouth": ("口角歪斜", "mouth_gap"),
+        "limb": ("单侧肢体无力", "limb_gap"),
+        "speech": ("言语不清", "speech_gap"),
     }
     for variant in _STROKE_VARIANT_RE.finditer(text):
-        label = stroke_labels.get(variant.lastgroup or "")
-        if label is None or label in matches:
-            continue
-        prefix = _clause_prefix(text, variant.start())
-        variant_end = variant.end()
-        suffix = _clause_suffix(text, variant_end)
-        if not _is_negated(
-            prefix, suffix
-        ) and not _trailing_negation_in_clause(
-            text, variant_end, prefix
-        ):
-            matches.append(label)
+        groups = variant.groupdict()
+        for kind, (label, gap_name) in stroke_labels.items():
+            if groups.get(kind) is None:
+                continue
+            gap = groups.get(gap_name) or ""
+            if re.search(r"(?:没|未|无|不)", gap):
+                # 否定词被匹配区吞掉：嘴角没歪/半边身子没有麻木/
+                # 说话不含糊不是红旗（第一百六十八轮 [4][10]）
+                continue
+            if label in matches:
+                continue
+            prefix = _clause_prefix(text, variant.start())
+            variant_end = variant.end()
+            suffix = _clause_suffix(text, variant_end)
+            if not _is_negated(
+                prefix, suffix
+            ) and not _trailing_negation_in_clause(
+                text, variant_end, prefix
+            ):
+                matches.append(label)
 
     # 孕期状态可能只写在档案病史里（本次主诉只描述出血）：
     # 复用 _active_medical_text 的分句过滤把患者本人的现症/妊娠

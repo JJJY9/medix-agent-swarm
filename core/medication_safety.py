@@ -1350,7 +1350,7 @@ _LONG_STOP_DAYS_WEEKS = re.compile(
     r"(?<!将要)(?<!就要)(?<!差不多)"
     r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天"
     r"|(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)十[五六七八九]\s*天"
-    r"|(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)[二三四五六七八九]十[一二三四五六七八九]?\s*天"
+    r"|[二三四五六七八九]十[一二三四五六七八九]?\s*天"
     r")"
     r"\s*(?:前|以前|之前)?\s*(?:已经|已|早就|早|都)?\s*"
     r"(?:停了|停用|停药|停的(?!时间|时候|日子|那天|话)|停服|停止服用)"
@@ -1374,7 +1374,7 @@ _LONG_STOP_DAYS_WEEKS = re.compile(
     r"(?<!将要)(?<!就要)(?<!差不多)"
     r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天"
     r"|(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)十[五六七八九]\s*天"
-    r"|(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)[二三四五六七八九]十[一二三四五六七八九]?\s*天"
+    r"|[二三四五六七八九]十[一二三四五六七八九]?\s*天"
     r")"
     r"(?:了|多|左右)?"
     r")"
@@ -1728,7 +1728,11 @@ _STOPPED_USE_PREFIX_EN = re.compile(
 )
 #: 英文近期停药（天/周内）仍有抗凝作用：按当前用药处理
 _RECENT_STOP_CONTEXT_EN = re.compile(
+    # almost/nearly 15 days 约 14 天：仍按近期停药
+    # （第一百六十八轮 [3]）
     r"(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"(?:almost|nearly)\s+(?:15|fourteen|fifteen)\s+days?\s+ago"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"(?:(?:[1-9]|1[0-4]|a|an|one|two|three|four|five|six|seven|"
     r"eight|nine|ten|eleven|twelve|thirteen|fourteen|"
     r"few|several|many|a\s+few)\s+days?\s+ago"
@@ -1809,6 +1813,9 @@ _EN_RECENT_STOP_WINDOW = re.compile(
     r"(?:for\s+)?(?:(?:a\s+)?(?:couple\s+of|few|several)\s+days?"
     # 前一位不能是数字：「for 15 days」不能被拆成 1|5 days
     # （第一百六十五轮 [4]）
+    # almost/nearly 15 days（约 14 天）同样在近期窗口
+    # （第一百六十八轮 [3]）
+    r"|(?:almost|nearly)\s+(?:15|fourteen|fifteen)\s+days?"
     r"|(?<![0-9])(?:1[0-4]|[1-9]|one|two|three|four|five|six|seven|"
     r"eight|nine|ten|eleven|twelve|thirteen|fourteen)\s+days?"
     r"|(?:a|one|two)\s+weeks?"

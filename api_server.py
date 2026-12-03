@@ -1530,7 +1530,9 @@ def _normalize_risk_text(content: str) -> str:
     # 零宽/不可见字符同样不能隔开等级词与对象名词：完整不可见
     # 字符集一次性剥离（第一百六十六轮 [8]、第一百六十七轮 [13]）
     text = re.sub(
-        "[\u200b-\u200f\u2060\ufeff\u00ad\u180e]", "", text
+        "[\u200b-\u200f\u2060-\u2064"
+        "\u202a-\u202e\u2066-\u2069"
+        "\ufeff\u00ad\u180b-\u180e\u3164\u2800\uffa0\u115f-\u1160\ufe00-\ufe0f]", "", text
     )
     text = re.sub(
         r"(?<=[\u4e00-\u9fff])\s+(?=[A-Za-z])"
@@ -14378,13 +14380,6 @@ def _family_attention(
             "label": "血压偏高",
             "detail": str(bp_alert.get("detail") or "")[:120],
         }
-    if glucose_alert:
-        # 无目标设置的偏高血糖：与健康提示 member_glucose_alerts 同口径
-        return {
-            "level": "warning",
-            "label": "血糖偏高",
-            "detail": glucose_alert[:120],
-        }
     over_target = [
         item for item in (metrics or [])
         if item.get("over_target") and not item.get("stale")
@@ -14488,6 +14483,15 @@ def _family_attention(
             "level": str(target_alert.get("level") or "info"),
             "label": str(target_alert.get("label") or "指标超出目标"),
             "detail": str(target_alert.get("detail") or "")[:120],
+        }
+    if glucose_alert:
+        # 无目标设置的偏高血糖：与健康提示 member_glucose_alerts
+        # 同口径；放在个体化目标告警之后，带目标成员的血压
+        # warning 不能被血糖提示遮蔽（第一百六十八轮 [15]）
+        return {
+            "level": "warning",
+            "label": "血糖偏高",
+            "detail": glucose_alert[:120],
         }
     if medication_lab.get("count"):
         # info 级用药安全提示（如头孢类与酒精）：延后到高危会诊、
