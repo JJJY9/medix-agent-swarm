@@ -1520,6 +1520,28 @@ def _risk_at_least(level: str, threshold: str) -> bool:
     return RISK_LEVEL_ORDER.get(level, 0) >= RISK_LEVEL_ORDER[threshold]
 
 
+def _risk_invisible_char(ch: str) -> bool:
+    """风险文本中的不可见/零宽字符（按 Unicode 类别判定）。
+
+    枚举黑名单永远漏字：tag 字符、变体选择符、组合符、双向控制
+    都属于 Cf/Mn/Me/Cs/Co 等类别，这里按类别整族剥离，另补
+    Cn 区间（U+2065 等）与 Hangul/盲文填充符
+    （第一百六十九轮 [16]）。
+    """
+    category = unicodedata.category(ch)
+    if category in ("Cf", "Cs", "Co", "Mn", "Me"):
+        return True
+    if category == "Cc":
+        return ch != "\n"
+    code = ord(ch)
+    return (
+        ch in "\u3164\uffa0\u2800\u115f\u1160"
+        or 0x2060 <= code <= 0x206F
+        or 0xE0000 <= code <= 0xE0FFF
+        or 0xFFF0 <= code <= 0xFFFF
+    )
+
+
 def _normalize_risk_text(content: str) -> str:
     """归一风险文本：全角转半角，去掉等级词与对象词之间的空白。
 
@@ -1527,12 +1549,10 @@ def _normalize_risk_text(content: str) -> str:
     守卫（第一百二十一轮 [11]、第一百二十二轮 [12]）。
     """
     text = unicodedata.normalize("NFKC", str(content or ""))
-    # 零宽/不可见字符同样不能隔开等级词与对象名词：完整不可见
-    # 字符集一次性剥离（第一百六十六轮 [8]、第一百六十七轮 [13]）
-    text = re.sub(
-        "[\u200b-\u200f\u2060-\u2064"
-        "\u202a-\u202e\u2066-\u2069"
-        "\ufeff\u00ad\u180b-\u180e\u3164\u2800\uffa0\u115f-\u1160\ufe00-\ufe0f]", "", text
+    # 零宽/不可见字符同样不能隔开等级词与对象名词：按 Unicode
+    # 类别整族剥离（第一百六十六轮 [8]、第一百六十九轮 [16]）
+    text = "".join(
+        ch for ch in text if not _risk_invisible_char(ch)
     )
     text = re.sub(
         r"(?<=[\u4e00-\u9fff])\s+(?=[A-Za-z])"
@@ -10187,6 +10207,10 @@ async def _weekly_report_impl(
                 "label": row["label"],
                 "count": row["count"],
                 "avg_value1": round(row["sum1"] / row["count"], 2),
+                # 原始和随分组下发：阈值判定必须用未舍入均值，
+                # 否则 6.99/7.0/7.0 会因 2 位舍入在单档案与家庭
+                # 视图之间给出相反结论（第一百六十九轮 [15]）
+                "sum_value1": row["sum1"],
                 "avg_value2": (
                     round(row["sum2"] / row["with_second"], 2)
                     if row["with_second"] else None
@@ -10916,6 +10940,16 @@ def _build_health_insights(
                 for item in (report.get("metric_contexts") or {})
                 .get("glucose", [])
             }
+
+            def _context_raw_avg(group: Dict[str, Any]) -> float:
+                # 阈值比较用未舍入均值：metric_contexts 的
+                # avg_value1 已四舍五入到 2 位（第一百六十九轮 [15]）
+                raw_sum = group.get("sum_value1")
+                raw_count = int(group.get("count") or 0)
+                if raw_sum is not None and raw_count:
+                    return float(raw_sum) / raw_count
+                return float(group.get("avg_value1") or 0)
+
             fasting_groups = [
                 contexts[key]
                 for key in ("fasting", "unspecified")
@@ -10926,7 +10960,7 @@ def _build_health_insights(
             )
             fasting_avg = (
                 sum(
-                    float(group.get("avg_value1") or 0)
+                    _context_raw_avg(group)
                     * int(group.get("count") or 0)
                     for group in fasting_groups
                 ) / fasting_count
@@ -10943,7 +10977,7 @@ def _build_health_insights(
             )
             random_avg = (
                 sum(
-                    float(group.get("avg_value1") or 0)
+                    _context_raw_avg(group)
                     * int(group.get("count") or 0)
                     for group in random_groups
                 ) / random_count
@@ -10974,13 +11008,13 @@ def _build_health_insights(
                 ))
             elif (
                 postprandial
-                and float(postprandial.get("avg_value1") or 0) >= 11.1
+                and _context_raw_avg(postprandial) >= 11.1
             ):
                 insights.append(_health_insight(
                     "metric_glucose_postprandial",
                     "info",
                     f"餐后血糖平均 "
-                    f"{float(postprandial['avg_value1']):g} mmol/L 明显偏高",
+                    f"{_context_raw_avg(postprandial):g} mmol/L 明显偏高",
                     f"共 {postprandial.get('count')} 次。",
                     "如多次偏高，请咨询医生。",
                     "metric",
@@ -14474,24 +14508,35 @@ def _family_attention(
             "label": f"用药打卡 {int(preview_shown)}%",
             "detail": "",
         }
-    if target_alert:
+    if target_alert and str(
+        target_alert.get("level") or "info"
+    ) == "warning":
         # 已配置个体化目标的成员：窗口内更早的超标读数同样要提示，
         # 不能只看最新一条（两天前的 165/100 不能被今天的正常读数
-        # 掩盖成「暂无需要关注」）。放在 warning 级检查之后：
-        # info 级目标提示不能盖掉库存/漏服等 warning
+        # 掩盖成「暂无需要关注」）。warning 级目标提示先于血糖；
+        # info 级目标提示不能盖掉 warning 级血糖或库存/漏服等
+        # （第一百六十八轮 [15]、第一百六十九轮 [10][13]）
         return {
-            "level": str(target_alert.get("level") or "info"),
+            "level": "warning",
             "label": str(target_alert.get("label") or "指标超出目标"),
             "detail": str(target_alert.get("detail") or "")[:120],
         }
     if glucose_alert:
         # 无目标设置的偏高血糖：与健康提示 member_glucose_alerts
-        # 同口径；放在个体化目标告警之后，带目标成员的血压
-        # warning 不能被血糖提示遮蔽（第一百六十八轮 [15]）
+        # 同口径；只排在 warning 级目标告警之后
+        # （第一百六十八轮 [15]）
         return {
             "level": "warning",
             "label": "血糖偏高",
             "detail": glucose_alert[:120],
+        }
+    if target_alert:
+        # info 级目标提示（窗口内仅 1 次超标等）：warning 级血糖
+        # 已经返回，这里再给 info 提示（第一百六十九轮 [10][13]）
+        return {
+            "level": str(target_alert.get("level") or "info"),
+            "label": str(target_alert.get("label") or "指标超出目标"),
+            "detail": str(target_alert.get("detail") or "")[:120],
         }
     if medication_lab.get("count"):
         # info 级用药安全提示（如头孢类与酒精）：延后到高危会诊、
@@ -15136,7 +15181,10 @@ async def family_overview(days: int = 7):
         peak = target_peaks.get(member) or {}
         parts = []
         details = []
-        total_over = sum(counts.values())
+        # 等级按「单指标」超标次数判定：两种指标各 1 次只是 info，
+        # 与健康提示 member_metric_alerts 的 over>=2 同口径
+        # （第一百六十九轮 [14]）
+        max_over = max(counts.values()) if counts else 0
         level = "info"
         for metric, over_count in sorted(counts.items()):
             label, default_unit, _ = METRIC_TYPES.get(
@@ -15162,12 +15210,13 @@ async def family_overview(days: int = 7):
                         ("最低 " if lower else "最高 ")
                         + f"{peak_value:g}{unit_text}"
                     )
-        if total_over >= 2 or (
+        if max_over >= 2 or (
             peak.get("bp_sys", 0.0) >= 160
             or peak.get("bp_dia", 0.0) >= 100
         ):
-            # 与健康提示 member_metric_alerts 同口径：多次超标或重度
-            # 峰值按 warning 展示，不因最新一条正常而降级
+            # 与健康提示 member_metric_alerts 同口径：单指标多次超标
+            # 或重度峰值按 warning 展示，不因最新一条正常而降级
+            # （第一百六十九轮 [14]）
             level = "warning"
         detail = "、".join(parts)
         if details:

@@ -290,13 +290,16 @@ def test_web_overflow_discard_flag():
         source.index("function flushDraftNow()"):
         source.index("window.addEventListener('pagehide'")
     ]
-    assert "if (draftOverflowAbandoned) {" in flush
+    # 归属守卫见第一百六十九轮 [8]：只清理属于当前会话的槽
+    assert "draftOverflowAbandoned" in flush
+    assert "draftOverflowOwnedByCurrentSession()" in flush
     assert "safeSessionRemove(DRAFT_OVERFLOW_KEY);" in flush
     reassign = source[
         source.index("function reassignDraftToCurrentSession()"):
         source.index("function clearDraft()")
     ]
-    assert "if (draftOverflowAbandoned) {" in reassign
+    assert "draftOverflowAbandoned" in reassign
+    assert "draftOverflowOwnedByCurrentSession()" in reassign
 
 
 def test_web_send_takeover_saves_truncated_tail():

@@ -5956,6 +5956,15 @@ function readDraftOverflow() {
   }
 }
 
+function draftOverflowOwnedByCurrentSession() {
+  // 溢出槽是单标签页唯一副本：无归属或归属当前会话时才允许删除；
+  // 其它会话的尾部必须留给该会话恢复（第一百六十九轮 [8]）
+  const overflow = readDraftOverflow();
+  if (!overflow || !overflow.owner) return true;
+  const current = pendingSessionReset ? '' : (sessionId || '');
+  return overflow.owner === current;
+}
+
 function appendDraftOverflow(overflowTail) {
   const previous = readDraftOverflow();
   const previousText = previous && previous.text ? previous.text : '';
@@ -24140,8 +24149,12 @@ function saveDraft() {
         safeSessionRemove(DRAFT_OWNER_KEY);
         safeSessionRemove(DRAFT_PROFILE_KEY);
         // 用户已主动清空输入：视为放弃隐藏的溢出草稿尾部，
-        // 避免下次加载又把它注入回来（第一百六十一轮 [15]）
-        safeSessionRemove(DRAFT_OVERFLOW_KEY);
+        // 避免下次加载又把它注入回来（第一百六十一轮 [15]）；
+        // 只有无归属或属于当前会话的尾部才能删
+        // （第一百六十九轮 [8]）
+        if (draftOverflowOwnedByCurrentSession()) {
+          safeSessionRemove(DRAFT_OVERFLOW_KEY);
+        }
         if (!busy && !sendInFlight && !launchSendQueued) {
           // 用户已主动清空主诉：只丢弃属于当前会话的在途记录，
           // 其它会话的停止/中断主诉保留待恢复；新建会诊等待窗口内
@@ -24239,7 +24252,7 @@ function flushDraftNow() {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
-      if (draftOverflowAbandoned) {
+      if (draftOverflowAbandoned && draftOverflowOwnedByCurrentSession()) {
         safeSessionRemove(DRAFT_OVERFLOW_KEY);
         draftOverflowAbandoned = false;
       }
@@ -24263,7 +24276,7 @@ function flushDraftNow() {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
-      if (draftOverflowAbandoned) {
+      if (draftOverflowAbandoned && draftOverflowOwnedByCurrentSession()) {
         safeSessionRemove(DRAFT_OVERFLOW_KEY);
         draftOverflowAbandoned = false;
       }
@@ -24310,7 +24323,7 @@ function reassignDraftToCurrentSession() {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
-      if (draftOverflowAbandoned) {
+      if (draftOverflowAbandoned && draftOverflowOwnedByCurrentSession()) {
         safeSessionRemove(DRAFT_OVERFLOW_KEY);
         draftOverflowAbandoned = false;
       }

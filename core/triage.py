@@ -450,6 +450,10 @@ def _is_negated_with_trailing(prefix: str, suffix: str) -> bool:
 _CHEST_PAIN_VARIANT_RE = re.compile(
     r"(?:胸腔|胸口|胸前区|心前区|心口|胸部|胸骨后|胸骨|胸)"
     r"(?:有一点点|有点点|有点|有些|有一点|一点点|一丝|轻微|隐隐|隐|中间|中部|"
+    # 裸「有」：「胸口有压迫感/胸口有明显压迫感」是缺血等价主诉；
+    # 「胸口没有压迫感」的「没」在「有」之前，不会命中
+    # （第一百六十九轮 [2]）
+    r"有|"
     # 中心性/正中部位写法与 X性/X样 后缀（胸部正中疼痛/胸骨中段疼
     # 痛/心前区压榨性疼痛/心口处疼/胸口压迫感）（第一百零三轮
     # [1][2]）
@@ -527,14 +531,31 @@ _SEIZURE_VARIANT_RE = re.compile(
 #: （第一百六十八轮 [4][10]）
 _STROKE_VARIANT_RE = re.compile(
     r"(?P<mouth>(?:口角|嘴角|嘴巴|嘴)"
-    r"(?P<mouth_gap>[^，。；,.!?！？\n]{0,3}?)(?:歪|偏斜|斜))"
+    r"(?P<mouth_gap>[^，。；,.!?！？\n]{0,5}?)(?:歪|偏斜|斜))"
     r"|(?P<limb>(?:半边身子|半身|一侧身子|半边身体|半个身子|半边手脚)"
-    r"(?P<limb_gap>[^，。；,.!?！？\n]{0,4}?)"
+    r"(?P<limb_gap>[^，。；,.!?！？\n]{0,5}?)"
     r"(?:动不了|不能动|动弹不得|没知觉|麻木|发麻))"
     r"|(?P<speech>(?:说话|言语|口齿)"
-    r"(?P<speech_gap>[^，。；,.!?！？\n]{0,3}?)"
+    r"(?P<speech_gap>[^，。；,.!?！？\n]{0,5}?)"
     r"(?:不清楚|不清|含糊|不利索|大舌头))"
 )
+
+#: 间隔里的「不/无」未必是否定：忍不住/不自主/无故是真实卒中描述
+#: 的一部分（第一百六十九轮 [5]）
+_STROKE_GAP_INFIX_RE = re.compile(
+    r"(?:忍不住|不禁|不由得|不自主|不由自主|不自觉|不停(?:地)?|"
+    r"不断|不听使唤|无缘无故|无故|毫无征兆)"
+)
+_STROKE_GAP_NEG_RE = re.compile(r"(?:没|未|无|不)")
+
+
+def _stroke_gap_negated(gap: str) -> bool:
+    """匹配区间隔是否含真实否定（先剥离描述性「不/无」短语）。"""
+    if not gap:
+        return False
+    return _STROKE_GAP_NEG_RE.search(
+        _STROKE_GAP_INFIX_RE.sub("", gap)
+    ) is not None
 
 #: 胸部压榨感/闷痛的修饰变体（胸口像压了块石头）不在此处理：
 #: 只兜底「部位+修饰+疼/痛」，避免与其它规则混淆
@@ -638,6 +659,10 @@ def _postpartum_recent_positive(text: str) -> bool:
 #: 妊娠/先兆流产的典型组合）；绝经/停经多年不是妊娠（第八十四轮）
 _AMENORRHEA_BASE_RE = re.compile(
     r"停经|闭经|月经推迟|月经推后|月经没来|月经未至|没来月经|"
+    # 「没来大姨妈/没来例假」是最常见的停经口语；昵称前置时
+    # 归一化只在后接月经线索时生效，这里直接补动词前置语序
+    # （第一百六十九轮 [3]）
+    r"没来(?:大姨妈|例假|姨妈|生理期|经期)|"
     r"大姨妈推迟|大姨妈没来|例假推迟|例假没来|"
     r"经期推迟|经期推后|经期没来|经期未至|"
     r"生理期推迟|生理期推后|生理期没来|生理期未至|"
@@ -961,7 +986,7 @@ def _has_pregnancy_bleeding(text: str) -> bool:
         if (
             _uncertain_bleeding_window(uncertainty_window)
             and "不再" not in internal_body
-            and not _non_pregnancy_bleeding_site(span, prefix)
+            and not _non_pregnancy_bleeding_site(span, prefix, text)
             and not any(
                 word in span or word in prefix[-6:]
                 for word in _GUM_BLEEDING_WORDS
@@ -1019,7 +1044,7 @@ def _has_pregnancy_bleeding(text: str) -> bool:
             )
         if gum_hit:
             continue
-        if _non_pregnancy_bleeding_site(span, prefix):
+        if _non_pregnancy_bleeding_site(span, prefix, text):
             continue
         if not (
             _is_negated(prefix, _clause_suffix(text, match.end()))
@@ -1047,7 +1072,7 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                 )
             if (
                 not gum_hit
-                and not _non_pregnancy_bleeding_site(term, prefix)
+                and not _non_pregnancy_bleeding_site(term, prefix, text)
                 and not _is_negated(
                     prefix, _clause_suffix(text, start + len(term))
                 )
@@ -1200,7 +1225,7 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                     # 非颜色谓语的模式沿用整体否定判定
                     continue
                 prefix = _clause_prefix(text, match.start())
-                if _non_pregnancy_bleeding_site(match.group(0), prefix):
+                if _non_pregnancy_bleeding_site(match.group(0), prefix, text):
                     continue
                 if _is_negated(
                     prefix, _clause_suffix(text, match.end())
@@ -1223,7 +1248,9 @@ _NON_PREG_BLEEDING_WORDS = (
 )
 
 
-def _non_pregnancy_bleeding_site(span: str, prefix: str) -> bool:
+def _non_pregnancy_bleeding_site(
+    span: str, prefix: str, context: str = ""
+) -> bool:
     """匹配片段/前缀是否明确指向非妊娠部位。"""
     head = span[:4]
     # 只看当前枚举项：前面的「牙龈出血和」/「牙龈出血、」不能把
@@ -1247,6 +1274,23 @@ def _non_pregnancy_bleeding_site(span: str, prefix: str) -> bool:
             "剖宫产", "剖腹产", "产妇", "产后", "孕妇", "孕期", "产褥",
         )
     )
+    if not obstetric:
+        # 常见妊娠措辞（孕8周/怀孕/妊娠）即使写在上一分句，同样
+        # 按产科语境走「便/尿只有紧邻出血词才排除」的邻接判定，
+        # 「小便后粉色分泌物」是孕产期出血而「小便带血」仍是
+        # 泌尿部位（第一百六十九轮 [1]）
+        source = re.sub(
+            r"(?:没有?|未|不是|排除)\s*怀孕", "", str(context or "")
+        )
+        obstetric = bool(
+            re.search(
+                r"孕\s*[0-9一二三四五六七八九十]+\s*[周月]", source
+            )
+            or any(
+                word in source
+                for word in ("怀孕", "妊娠", "早孕", "孕妈", "准妈妈")
+            )
+        )
     if obstetric:
         # 会阴/伤口出血（产后常在便溺时发现）仍按孕产期出血处理
         if any(
@@ -1394,7 +1438,7 @@ def _generic_bleeding_positive(text: str) -> bool:
                         for word in _GUM_BLEEDING_WORDS
                     )
                 )
-                or _non_pregnancy_bleeding_site(term, prefix)
+                or _non_pregnancy_bleeding_site(term, prefix, text)
                 or _bleeding_jianxue_idiom(text, start, term)
                 or _bleeding_negated(
                     prefix, _clause_suffix(text, start + len(term))
@@ -1454,7 +1498,7 @@ def _colloquial_bleeding_positive(text: str) -> bool:
                 + span
                 + text[match.end(): match.end() + 6]
             )
-            and not _non_pregnancy_bleeding_site(span, prefix)
+            and not _non_pregnancy_bleeding_site(span, prefix, text)
             and not gum_hit
         ):
             # 「不确定内裤上有没有血」（第一百一十八轮 [1]）
@@ -1478,7 +1522,7 @@ def _colloquial_bleeding_positive(text: str) -> bool:
             continue
         if gum_hit:
             continue
-        if _non_pregnancy_bleeding_site(span, prefix):
+        if _non_pregnancy_bleeding_site(span, prefix, text):
             continue
         if not (
             _is_negated(prefix, _clause_suffix(text, match.end()))
@@ -4442,8 +4486,11 @@ _FINISHED_DOSE_RE = re.compile(
 )
 #: 单次漏服（今天没吃/漏服了一次/N 天没吃）仍处于用药/抗凝状态
 _DOSE_MISSED_PATTERN = re.compile(
-    r"(?:今天|今早|今晨|早上|中午|晚上|今晚|昨天|昨晚|昨夜|前天|"
-    r"前晚|刚才|这次|这一顿|这顿|"
+    r"(?:今天|今早|今晨|早上|中午|晚上|今晚|昨天|昨晚|昨夜|"
+    r"大前天|大前晚|(?<!大)前天|(?<!大)前晚|刚才|这次|这一顿|这顿|"
+    # 「周一起就没吃」：星期语序与英文 since Monday 同口径
+    # （第一百六十九轮 [4]）
+    r"(?:周|星期|礼拜)[一二三四五六日天](?:起|开始)?|"
     r"[0-9一二两三四五六七八九十]+(?:天|日)来?|几天|数天|两三天|"
     r"[0-9一二两三四五六七八九十]+周来?|几周)"
     r"[^，。；,.!?！？\n]{0,8}"
@@ -4890,6 +4937,8 @@ _RECENT_STOP_PATTERN = re.compile(
 #: 「昨天开始不吃华法林了」不能整句丢弃。裸「不吃了」仍按已停处理
 _RECENT_NO_EAT_PATTERN = re.compile(
     r"(?:今天|昨天|前天|刚才|刚刚|今早|昨晚|凌晨|前几天|"
+    # 「周一起就不吃了」同样按近期停药（第一百六十九轮 [4]）
+    r"(?:周|星期|礼拜)[一二三四五六日天](?:起|开始)?|"
     r"最近|近来|近期|"
     # 前置时长同样只认 ≤14 天/≤2 周（第一百六十四轮 [7]）
     r"(?:1[0-4]|[1-9]|[一二三四五六七八九]|十[一二三四]?)\s*天前|"
@@ -4954,7 +5003,9 @@ _LONG_STOP_PATTERN = re.compile(
     r"停(?!(?:经|机|工|课|业|车|电|水|职|赛|战|学|产|航|手|留|靠|放|歇)))"
     # 间隔不能跨越「不到/不足/没到/未满」：停药不到15天/不到两周半
     # 是近期停药（第一百六十五轮 [5]）
-    r"(?:(?!不到|不足|没到|未满|不满|没满|差)[^，。；;,.!?！？\n]){0,6}"
+    # 「差三天」是不到三天，但「差不多」是约数：后面跟 20 天
+    # 以上仍按远期停药（第一百六十九轮 [9]）
+    r"(?:(?!不到|不足|没到|未满|不满|没满|差(?!不多))[^，。；;,.!?！？\n]){0,6}"
     r"(?:(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)半个月|[0-9一二两三四五六七八九十几]+(?:个)?(?:月|年)|多月|多年|"
     r"半年|去年|前年|上年|上个月|上月|很久|好久|"
     # 15 天以上/两周半的停药同样已超过近期窗口，按远期停药处理
@@ -4963,7 +5014,11 @@ _LONG_STOP_PATTERN = re.compile(
     # 仍按近期停药（第一百六十六轮 [5][12]）
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)"
     r"(?<!将要)(?<!就要)(?<!差不多)"
-    r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
+    r"1[5-9]\s*天|"
+    # 快/将近/差不多 + 20 天以上同样按远期停药：与中文数词
+    # 二十系列同口径，二者不能因数字写法不同结论相反
+    # （第一百六十九轮 [9]）
+    r"(?:[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)十[五六七八九]\s*天|"
     r"[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
     r"[一二三四五六七八九]百(?:零?[一二三四五六七八九十]+)?\s*天|"
@@ -4983,7 +5038,11 @@ _LONG_STOP_PATTERN = re.compile(
     # （第一百六十六轮 [5][12]）
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)"
     r"(?<!将要)(?<!就要)(?<!差不多)"
-    r"(?:1[5-9]|[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
+    r"1[5-9]\s*天|"
+    # 快/将近/差不多 + 20 天以上同样按远期停药：与中文数词
+    # 二十系列同口径，二者不能因数字写法不同结论相反
+    # （第一百六十九轮 [9]）
+    r"(?:[2-9][0-9]|[1-9][0-9]{2,})\s*天|"
     r"(?<!快)(?<!快要)(?<!将近)(?<!接近)(?<!马上)(?<!即将)(?<!将要)(?<!就要)(?<!差不多)十[五六七八九]\s*天|"
     r"[二三四五六七八九]十[一二三四五六七八九]?\s*天|"
     r"[一二三四五六七八九]百(?:零?[一二三四五六七八九十]+)?\s*天|"
@@ -7974,9 +8033,10 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
             if groups.get(kind) is None:
                 continue
             gap = groups.get(gap_name) or ""
-            if re.search(r"(?:没|未|无|不)", gap):
+            if _stroke_gap_negated(gap):
                 # 否定词被匹配区吞掉：嘴角没歪/半边身子没有麻木/
-                # 说话不含糊不是红旗（第一百六十八轮 [4][10]）
+                # 说话不含糊不是红旗（第一百六十八轮 [4][10]）；
+                # 忍不住/不自主/无故不是否定（第一百六十九轮 [5]）
                 continue
             if label in matches:
                 continue
