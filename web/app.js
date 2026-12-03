@@ -23521,6 +23521,12 @@ async function refreshHistoryProfileOptions() {
 
 function refreshProfileOptions(selected = undefined) {
   const profiles = readProfiles();
+  // 维护真实档案名集合：旧名被新档案复用后，改名别名解析随之失效
+  // （第一百六十六轮 [9][11]）
+  realProfileNames.clear();
+  for (const profileName of Object.keys(profiles)) {
+    realProfileNames.add(String(profileName));
+  }
   let desired = selected;
   if (desired === undefined && pendingRenamedProfile) {
     const renamed = pendingRenamedProfile;
@@ -24269,11 +24275,10 @@ function clearDraft() {
     safeSessionRemove(DRAFT_OWNER_KEY);
     safeSessionRemove(DRAFT_PROFILE_KEY);
     safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
-    // 溢出尾部属于被清掉的草稿：跨属主暂存只保留正文，不能让
-    // 患者 A 的尾部留在槽里等患者 B 的会话复活
-    // （第一百六十五轮 [14]）
-    safeSessionRemove(DRAFT_OVERFLOW_KEY);
-    draftOverflowAbandoned = false;
+    // 溢出槽保留：loadDraft 按写入时记录的会话/档案归属决定是否
+    // 恢复；提交或切换会话时删除它会让 2000 字以外的尾部永久丢失
+    // （第一百六十六轮 [4][10]）。用户主动清空输入的放弃路径由
+    // saveDraft/flushDraftNow 的 draftOverflowAbandoned 分支清理。
   } catch {
     // 忽略
   }
@@ -24491,9 +24496,17 @@ ${current}`;
 //: 旧档案名按新名解析，避免跨档案守卫把草稿永久卡死
 //: （第一百六十五轮 [15]）
 const profileAliasPairs = Object.create(null);
+//: 当前真实存在的档案名：旧名被新档案复用时，别名解析必须失效，
+//: 否则旧患者草稿会按同名新档案静默发送
+//: （第一百六十六轮 [9][11]）
+const realProfileNames = new Set();
 
 function resolveProfileAliasName(name) {
   let value = String(name || '');
+  if (realProfileNames.has(value)) {
+    // 真实档案名不是别名：复用同名的新档案是另一位患者
+    return value;
+  }
   for (let i = 0; i < 4; i += 1) {
     const next = profileAliasPairs[value];
     if (!next || next === value) break;

@@ -91,6 +91,32 @@ def _safe_db_id(value: Any) -> int:
         return 0
     return parsed
 
+
+def _synthetic_backup_id(item: Any) -> int:
+    """无 id/去重行的稳定合成负键：同一备份行每次导入得到同一个键。
+
+    与导入顺序无关，来源侧车与身份匹配用同一键，重复导入才能
+    认领上次补插的副本（第一百六十六轮 [7]）。
+    """
+    payload = json.dumps(
+        item if isinstance(item, dict) else {},
+        sort_keys=True, ensure_ascii=False, default=str,
+    )
+    digest = hashlib.blake2b(
+        payload.encode("utf-8"), digest_size=6
+    ).digest()
+    return -(int.from_bytes(digest, "big") % (2 ** 47) + 1)
+
+
+def _import_origin_raw(item: Any) -> int:
+    """插入行来源侧车记录的原始主键（无 id 行用稳定的合成负键）。"""
+    raw_id = _safe_db_id(
+        (item or {}).get("id") if isinstance(item, dict) else 0
+    )
+    if raw_id > 0:
+        return raw_id
+    return _synthetic_backup_id(item)
+
 #: 会诊标题取第一轮主诉的前 40 个字符
 MAX_TITLE_LENGTH = 40
 #: 历史列表里展示的答复预览长度
@@ -12869,7 +12895,6 @@ class SessionStore:
                 "ids": ids, "profiles": profiles, "created": created,
                 "contents": contents, "tails": tails, "softs": softs,
             }
-        synth = 0
         for item in raw_items[:limit]:
             if not isinstance(item, dict):
                 continue
@@ -12877,9 +12902,10 @@ class SessionStore:
             if raw_id <= 0:
                 # 无 id 行（CSV/第三方导出）分配合成负键：只用于
                 # 尾字段/内容的跨行归属比较，不代表任何可认领的
-                # 本地主键（第九十六轮 [2][3]）
-                synth -= 1
-                raw_id = synth
+                # 本地主键（第九十六轮 [2][3]）；键由内容派生，
+                # 来源侧车用同一键，重复导入可认领补插副本
+                # （第一百六十六轮 [7]）
+                raw_id = _synthetic_backup_id(item)
             ids.add(raw_id)
             profiles[raw_id] = _normalize_profile_name(
                 item.get("profile")
@@ -13130,8 +13156,11 @@ class SessionStore:
             raw_value = int(raw_id)
         except (TypeError, ValueError):
             return
-        if local_value <= 0 or raw_value <= 0:
+        if local_value <= 0:
             return
+        # raw_value 允许为负：合成负键（重复主键去重行/无 id 行）在同一
+        # 备份内稳定，同样记录来源；否则补插副本下一轮无法认领、
+        # 每次导入都新插一条（第一百六十六轮 [7]）
         try:
             self._conn.execute(
                 "INSERT INTO app_state(key, value) VALUES (?, ?)"
@@ -13206,6 +13235,10 @@ class SessionStore:
                         if item_id in seen_ids:
                             dedupe_item = dict(dedupe_item)
                             dedupe_item["id"] = 0
+                            # 记住被去重行的原始主键：用药打卡/历史按
+                            # 原始 id 的候选表需要它（第一百六十六轮
+                            # [15]）
+                            dedupe_item["_dedupe_original_id"] = item_id
                         else:
                             seen_ids.add(item_id)
                 cleaned_items.append(dedupe_item)
@@ -13800,7 +13833,7 @@ class SessionStore:
                         ),
                     )
                     self._record_import_row_origin(
-                        "health_metrics", cursor.lastrowid, raw.get("id")
+                        "health_metrics", cursor.lastrowid, _import_origin_raw(raw)
                     )
                     metrics_imported += 1
 
@@ -14042,7 +14075,7 @@ class SessionStore:
                         ),
                     )
                     self._record_import_row_origin(
-                        "symptoms", cursor.lastrowid, raw.get("id")
+                        "symptoms", cursor.lastrowid, _import_origin_raw(raw)
                     )
                     symptoms_imported += 1
 
@@ -14093,9 +14126,11 @@ class SessionStore:
                     return True
 
                 if len(candidates) == 1:
-                    # 档案不符时不能挂到同 id 的另一成员用药上：
-                    # 交给调用方按日志自带档案/药名重新查找
-                    return candidates[0] if _matches(candidates[0]) else None
+                    # 唯一候选即该原始主键的权威映射：改名前导出的
+                    # 打卡/历史仍要按旧药名恢复，不能因改名/改挂被判
+                    # 无效丢弃（第一百六十六轮 [3]）；重复主键的
+                    # 跨成员歧义在下方多候选消歧
+                    return candidates[0]
                 matched = [item for item in candidates if _matches(item)]
                 if len(matched) == 1:
                     return matched[0]
@@ -14349,14 +14384,25 @@ class SessionStore:
                         )
                         actual_id = int(cursor.lastrowid)
                         self._record_import_row_origin(
-                            "medications", actual_id, raw.get("id")
+                            "medications", actual_id, _import_origin_raw(raw)
                         )
                         medications_imported += 1
                     try:
                         raw_id = int(raw.get("id"))
                     except (TypeError, ValueError, OverflowError):
                         raw_id = 0
+                    dedupe_original = _safe_db_id(
+                        raw.get("_dedupe_original_id")
+                    )
+                    map_keys = []
                     if raw_id:
+                        map_keys.append(raw_id)
+                    # 被去重行（id 已置 0）按其原始主键登记：打卡/历史
+                    # 才能在全候选里按档案匹配到它（第一百六十六轮
+                    # [15]）
+                    if dedupe_original > 0:
+                        map_keys.append(dedupe_original)
+                    if map_keys:
                         # 目标库主键漂移时实际命中行可能属于另一档案
                         # （改挂）：打卡/历史必须写到真实行档案名下
                         actual_profile = normalized["profile"]
@@ -14371,12 +14417,16 @@ class SessionStore:
                             actual_profile = str(actual_row["profile"] or "")
                             actual_name = str(actual_row["name"] or "")
                             actual_dose = str(actual_row["dose"] or "")
-                        medication_id_map.setdefault(raw_id, []).append({
+                        map_entry = {
                             "id": actual_id,
                             "profile": actual_profile,
                             "name": actual_name,
                             "dose": actual_dose,
-                        })
+                        }
+                        for map_key in map_keys:
+                            medication_id_map.setdefault(
+                                map_key, []
+                            ).append(map_entry)
 
             medication_logs_imported = 0
             existing_log_counts: Dict[tuple, int] = {}
@@ -14731,7 +14781,7 @@ class SessionStore:
                         )
                         vaccination_id = int(cursor.lastrowid)
                         self._record_import_row_origin(
-                            "vaccinations", vaccination_id, raw_id
+                            "vaccinations", vaccination_id, _import_origin_raw(raw)
                         )
                         vaccinations_imported += 1
                     if raw_id > 0 and vaccination_id > 0:
@@ -15094,7 +15144,7 @@ class SessionStore:
                         )
                         appointment_id = int(cursor.lastrowid)
                         self._record_import_row_origin(
-                            "appointments", appointment_id, raw_id
+                            "appointments", appointment_id, _import_origin_raw(raw)
                         )
                         imported_appointment_ids.add(appointment_id)
                         imported_appointment_raw_notes[appointment_id] = (
@@ -15299,7 +15349,7 @@ class SessionStore:
                             ),
                         )
                         self._record_import_row_origin(
-                            "lab_results", cursor.lastrowid, raw.get("id")
+                            "lab_results", cursor.lastrowid, _import_origin_raw(raw)
                         )
                         lab_results_imported += 1
                         continue
@@ -15355,7 +15405,7 @@ class SessionStore:
                         ),
                     )
                     self._record_import_row_origin(
-                        "lab_results", cursor.lastrowid, raw.get("id")
+                        "lab_results", cursor.lastrowid, _import_origin_raw(raw)
                     )
                     lab_results_imported += 1
 
@@ -15533,7 +15583,7 @@ class SessionStore:
                         ),
                     )
                     self._record_import_row_origin(
-                        "allergies", cursor.lastrowid, raw.get("id")
+                        "allergies", cursor.lastrowid, _import_origin_raw(raw)
                     )
                     allergies_imported += 1
 
@@ -15707,7 +15757,7 @@ class SessionStore:
                         ),
                     )
                     self._record_import_row_origin(
-                        "care_items", cursor.lastrowid, raw.get("id")
+                        "care_items", cursor.lastrowid, _import_origin_raw(raw)
                     )
                     care_items_imported += 1
 
@@ -16029,8 +16079,8 @@ class SessionStore:
                     if raw_visit_key and new_visit_id:
                         visit_raw_local_map[raw_visit_key] = new_visit_id
                         self._record_import_row_origin(
-                            "visit_records", new_visit_id, raw_visit_key
-                        )
+                            "visit_records", new_visit_id, _import_origin_raw(raw)
+                    )
                     if new_visit_id and (
                         mapped_followup_appointment_id
                         or raw_followup_reminder
@@ -16207,7 +16257,7 @@ class SessionStore:
                         ),
                     )
                     self._record_import_row_origin(
-                        "conditions", cursor.lastrowid, raw.get("id")
+                        "conditions", cursor.lastrowid, _import_origin_raw(raw)
                     )
                     conditions_imported += 1
 
@@ -17668,6 +17718,47 @@ class SessionStore:
                             # 旧备份不能把它重新挂回
                             # （第一百三十一轮 [9]）
                             continue
+                    if reminder_id <= 0:
+                        # 无 id/去重行：仅当本备份里存在内容/尾字段完全
+                        # 相同的正主键孪生行（该孪生也能承担恢复）且
+                        # 上次补插的副本仍存活时直接复用——否则同一
+                        # 备份每次导入都会再插一条、行数无界增长
+                        # （第一百六十六轮 [7]）。内容可区分的孪生
+                        # （备注不同的删一改一）仍按宁重复勿丢补插；
+                        # 副本被删除后侧车 JOIN 不到行，照常补插
+                        tail_columns = IMPORT_TAIL_COLUMNS.get("reminders")
+                        own_tails = None
+                        if tail_columns:
+                            own_tails = tuple(
+                                self._tail_value_key(raw.get(column))
+                                for column in tail_columns
+                            )
+                        twin_backup_row = any(
+                            other_id > 0
+                            and str(
+                                reminder_backup_meta["created"].get(
+                                    other_id
+                                ) or ""
+                            ) == raw_created
+                            and reminder_backup_meta["tails"].get(
+                                other_id
+                            ) == own_tails
+                            for other_id in reminder_backup_meta["tails"]
+                        )
+                        if twin_backup_row:
+                            synth_hit = self._conn.execute(
+                                "SELECT 1 FROM app_state s"
+                                " JOIN reminders r"
+                                " ON s.key = 'import_raw_origin:reminders:'"
+                                " || r.id"
+                                " WHERE s.value LIKE ? LIMIT 1",
+                                (
+                                    "%:"
+                                    + str(_synthetic_backup_id(raw)),
+                                ),
+                            ).fetchone()
+                            if synth_hit is not None:
+                                continue
                     cursor = self._conn.execute(
                         """
                         INSERT INTO reminders(
@@ -17691,8 +17782,8 @@ class SessionStore:
                         imported_reminder_ids.add(new_reminder_id)
                         inserted_reminder_ids.add(new_reminder_id)
                         self._record_import_row_origin(
-                            "reminders", new_reminder_id, reminder_id
-                        )
+                            "reminders", new_reminder_id, _import_origin_raw(raw)
+                    )
                     if reminder_id > 0 and new_reminder_id:
                         raw_reminder_id_map[reminder_id] = new_reminder_id
                     if new_reminder_id and repeats_from > 0:

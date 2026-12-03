@@ -1527,6 +1527,9 @@ def _normalize_risk_text(content: str) -> str:
     守卫（第一百二十一轮 [11]、第一百二十二轮 [12]）。
     """
     text = unicodedata.normalize("NFKC", str(content or ""))
+    # 零宽空格/字节序标记不是可见字符：去掉后再做空白归一
+    # （第一百六十六轮 [8]）
+    text = text.replace("\u200b", "").replace("\ufeff", "")
     text = re.sub(
         r"(?<=[\u4e00-\u9fff])\s+(?=[A-Za-z])"
         r"|(?<=[A-Za-z])\s+(?=[\u4e00-\u9fff])",
@@ -1534,7 +1537,7 @@ def _normalize_risk_text(content: str) -> str:
         text,
     )
     return re.sub(
-        r"(?<=[\u4e00-\u9fff])[ \t\u3000]+(?=[\u4e00-\u9fff])",
+        r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])",
         "",
         text,
     )

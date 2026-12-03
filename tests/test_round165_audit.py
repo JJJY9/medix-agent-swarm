@@ -425,7 +425,9 @@ def test_web_overflow_slot_owner_binding():
         source.index("function clearDraft()"):
         source.index("function settleDraftForSession(")
     ]
-    assert "safeSessionRemove(DRAFT_OVERFLOW_KEY);" in clear
+    # 第一百六十六轮 [4][10] 起提交/切换会话不清溢出槽（否则超长
+    # 草稿尾部永久丢失），恢复时的归属校验决定是否注入
+    assert "safeSessionRemove(DRAFT_OVERFLOW_KEY);" not in clear
 
 
 # ---------------------------------------------------------------- [15]
