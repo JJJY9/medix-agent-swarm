@@ -194,7 +194,9 @@ def test_no_id_twin_move_delete_restores(tmp_path):
         st.update_reminder(mom, profile="爸爸")
         st.delete_reminder(dad)
         st._now = lambda: T
-        assert st.import_data(copy.deepcopy(backup))["reminders"] == 2
+        # 第一百六十六轮 [7] 起无 id 行的行级来源侧车可认领改挂的
+        # 存活行：被删记录补回且不再产生重复副本（此前歧义下补插 2 条）
+        assert st.import_data(copy.deepcopy(backup))["reminders"] == 1
         rows = st._conn.execute(
             "SELECT profile, note, advance_days FROM reminders"
         ).fetchall()
@@ -203,6 +205,7 @@ def test_no_id_twin_move_delete_restores(tmp_path):
             and int(r["advance_days"]) == 1
             for r in rows
         )
+        assert any(str(r["note"]) == "n1" for r in rows)
         assert st.import_data(copy.deepcopy(backup))["reminders"] == 0
     finally:
         st.close()
