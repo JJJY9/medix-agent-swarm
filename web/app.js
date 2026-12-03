@@ -5867,9 +5867,10 @@ function dropSessionDraftSlots(ids) {
 //: 输入框，否则发送 422 后 restoreComposer 截断会永久丢失尾部
 //: （第一百五十八轮 [15]）
 const DRAFT_INPUT_MAX = 2000;
-//: 删除会话合并草稿的本地溢出槽：已删会话的暂存槽没有入口可消费，
-//: 超出上限的尾部写入这里，loadDraft() 在输入框为空时注入
-//: （第一百五十九轮 [10]）
+//: 删除会话合并草稿的溢出槽（sessionStorage，按标签页隔离）：
+//: 已删会话的暂存槽没有入口可消费，超出上限的尾部写入这里，
+//: loadDraft() 在输入框为空时分段注入
+//: （第一百五十九轮 [10]、第一百六十轮 [12][13][17]）
 const DRAFT_OVERFLOW_KEY = 'medix.draftOverflow';
 
 function restoreDeletedDraftTexts(drafts) {
@@ -5882,11 +5883,20 @@ function restoreDeletedDraftTexts(drafts) {
     : joined;
   const clamped = merged.length > DRAFT_INPUT_MAX;
   if (clamped) {
-    // 超出部分写入可恢复的本地溢出槽：被删会话的暂存槽没有入口
-    // 可消费，不能作为唯一副本（第一百五十九轮 [10]）
+    // 超出部分追加进可恢复的溢出槽（追加而非覆盖，避免后一次
+    // 超限静默丢弃上一次已保存的尾部）；被删会话的暂存槽没有
+    // 入口可消费，不能作为唯一副本
+    // （第一百五十九轮 [10]、第一百六十轮 [12][13]）
     try {
-      safeStorageSet(
-        DRAFT_OVERFLOW_KEY, merged.slice(DRAFT_INPUT_MAX)
+      const previousOverflow = safeSessionGet(
+        DRAFT_OVERFLOW_KEY
+      ) || '';
+      const newTail = merged.slice(DRAFT_INPUT_MAX);
+      safeSessionSet(
+        DRAFT_OVERFLOW_KEY,
+        previousOverflow
+          ? previousOverflow + '\n\n' + newTail
+          : newTail
       );
     } catch {
       // 隐私模式忽略
@@ -25010,18 +25020,25 @@ let deferredCrossOwnerDraft = null;
 function loadDraft() {
   try {
     const draft = safeSessionGet(DRAFT_KEY);
-    const overflow = safeStorageGet(DRAFT_OVERFLOW_KEY);
+    const overflow = safeSessionGet(DRAFT_OVERFLOW_KEY);
     if (
       overflow
       && !draft
       && !els.input.value.trim()
     ) {
-      // 删除会话时超出 2000 字上限的尾部草稿：输入框没有其它草稿
-      // 时恢复并清空溢出槽，按未归属草稿要求确认
-      // （第一百五十九轮 [10]）
-      els.input.value = overflow;
+      // 删除会话时超出 2000 字上限的尾部草稿：只注入前 2000 字，
+      // 其余写回溢出槽，避免发送 422 后被 restoreComposer 截断
+      // 永久丢失；按未归属草稿要求确认
+      // （第一百五十九轮 [10]、第一百六十轮 [12]）
+      const overflowHead = overflow.slice(0, DRAFT_INPUT_MAX);
+      const overflowRest = overflow.slice(DRAFT_INPUT_MAX);
+      els.input.value = overflowHead;
       autoGrow();
-      safeStorageRemove(DRAFT_OVERFLOW_KEY);
+      if (overflowRest) {
+        safeSessionSet(DRAFT_OVERFLOW_KEY, overflowRest);
+      } else {
+        safeSessionRemove(DRAFT_OVERFLOW_KEY);
+      }
       try {
         safeSessionSet(
           DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE
@@ -25120,6 +25137,15 @@ function restoreDeferredCrossOwnerDraft() {
 //: 回到原会话时注入此前暂存的跨会话草稿（第一百一十九轮 [14]）
 function consumeDeferredDraftForSession(targetId) {
   if (!targetId) return;
+  if (
+    deferredCrossOwnerDraft
+    && deferredCrossOwnerDraft.owner === targetId
+  ) {
+    // 槽内已是同一份草稿：内存副本不能在启动恢复后二次写回，
+    // 否则已发送/清空的草稿会在重新打开会话时复活
+    // （第一百六十轮 [14]）
+    deferredCrossOwnerDraft = null;
+  }
   let raw = null;
   try {
     raw = safeSessionGet('medix.deferredDraft.' + targetId);
