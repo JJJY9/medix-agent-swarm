@@ -1037,7 +1037,7 @@ def _daily_times(text: str) -> float:
     """频次文本中「每天/每日/一天/一日N次」的每日次数（区间取下限），
     缺省 1（第一百六十轮 [11]）。"""
     match = re.search(
-        r"(?:每(?:日|天)|一日|一天)\s*"
+        r"(?:每(?:日|天)|(?<!隔)一日|(?<!隔)一天)\s*"
         r"([一二两三四五六七八九十\d]+)?"
         r"\s*(?:[-~～—–−－至到]\s*([一二两三四五六七八九十\d]+))?"
         r"\s*次",
@@ -1217,6 +1217,20 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             # 「每周一、三、五每天两次」：星期列表 × 每天次数
             # （第一百五十九轮 [9]）
             return len(set(weekdays)) / 7 * _daily_times(text)
+    weekday_day_range = re.search(
+        # 「每周5-6天，每天2次」：天数区间取下限并乘每天次数
+        # （第一百六十一轮 [9]）
+        r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*"
+        r"(?:[-~～—–−－至到])\s*"
+        r"([一二两三四五六七八九十\d]+)\s*天",
+        text,
+    )
+    if weekday_day_range:
+        first = _frequency_count(weekday_day_range.group(1))
+        second = _frequency_count(weekday_day_range.group(2))
+        candidates = [value for value in (first, second) if value]
+        if candidates:
+            return min(candidates) / 7 * _daily_times(text)
     weekly = re.search(
         r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)?\s*次?", text
     )
@@ -1249,14 +1263,37 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         count = _frequency_count(bare_week.group(2))
         if count and weeks > 0:
             return count / (7 * weeks)
-    if re.search(r"隔日|隔天|每隔一天|每隔1天|每两天|每二天", text):
-        return 1 / 2
+    if re.search(
+        r"隔日|隔天|隔一天|每隔一天|每隔1天|每两天|每二天", text
+    ):
+        # 保留明确次数：隔天两次=1/天、每两天三次=1.5/天
+        # （第一百六十一轮 [10][14]）
+        alternate = re.search(
+            r"(?:隔日|隔天|隔一天|每隔一天|每隔1天|每两天|每二天)\s*"
+            r"([一二两三四五六七八九十\d]+)?\s*次?",
+            text,
+        )
+        count = (
+            _frequency_count(alternate.group(1) or "")
+            if alternate is not None else None
+        )
+        return (count or 1) / 2
     every_days = re.search(
-        r"每\s*隔?\s*([一二两三四五六七八九十\d]+)\s*天", text
+        r"每\s*隔?\s*([一二两三四五六七八九十\d]+)\s*天\s*"
+        r"([一二两三四五六七八九十\d]+)?\s*次?",
+        text,
     )
     if every_days:
         count = _frequency_count(every_days.group(1))
-        return 1 / count if count else None
+        per_gap = (
+            _frequency_count(every_days.group(2) or "")
+            if every_days.group(2) else None
+        )
+        if count:
+            # 每3天两次=2/3 天；缺省一次保持 1/N
+            # （第一百六十一轮 [10]）
+            return (per_gap or 1) / count
+        return None
     monthly = re.search(
         # 「每月两次/每月2-3次」保留明确次数并按下限
         # （第一百五十八轮 [11]、第一百五十九轮 [14]）
@@ -1283,8 +1320,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         return float(count) if count else None
     daily = re.search(
         # 「每日2-3次/每日两到三次」按区间下限计；en dash/减号同样
-        # 是常见区间写法（第一百五十八轮 [10]、第一百五十九轮 [14]）
-        r"(?:每(?:日|天|晚|早)|一日|一天|1日|1天)"
+        # 是常见区间写法（第一百五十八轮 [10]、第一百五十九轮 [14]）；
+        # 「隔一天」不是每日频次（第一百六十一轮 [14]）
+        r"(?:每(?:日|天|晚|早)|(?<!隔)一日|(?<!隔)一天|1日|1天)"
         r"\s*([一二两三四五六七八九十\d]+)?"
         r"\s*(?:[-~～—–−－至到]\s*([一二两三四五六七八九十\d]+))?"
         r"\s*次",
@@ -5912,12 +5950,27 @@ class SessionStore:
                 # 恢复重插后漂移的旧备份 raw id 不在此集合
                 # （第一百五十八轮 [9]）
                 and origin_raw in (backup_ids or ())
-                # 候选完整尾字段精确命中本备份行时，沿用既有「尾签名
-                # 精确归属」语义（round147/148 契约）
                 and not _tail_matches(candidate)
             ):
                 # 行级来源指向另一条备份行：这是那条记录的存活行，
                 # 任何认领路径都不能吞掉（第一百五十二轮 [3][11]）
+                return None
+            if (
+                origin_raw is not None
+                and origin_raw != raw_id
+                and origin_raw in (backup_ids or ())
+                and origin_raw not in seen_raw_ids
+                and backup_profiles
+                and _normalize_profile_name(
+                    backup_profiles.get(origin_raw) or ""
+                )
+                != _normalize_profile_name(
+                    backup_profiles.get(raw_id) or ""
+                )
+            ):
+                # 候选由另一成员尚未处理的备份行创建：尾字段全等的
+                # 同秒孪生不是归属证据，任何认领路径都不能吞掉
+                # （第一百六十一轮 [3]）
                 return None
             if _foreign_local_new_blocked(candidate):
                 # 外来源备份导入：本地新建行不能认领备份记录
@@ -11552,6 +11605,14 @@ class SessionStore:
                             # 否则存活行会被复制（第一百三十一轮 [8]）
                             return _claim(
                                 min(candidates), mark_moved=True
+                            )
+                        owned_fallback = _identity_group_owned_edited()
+                        if owned_fallback is not None:
+                            # 预算分支补插前先找归属证据严格偏向本行
+                            # 的已编辑存活行，避免第二次重导补插改前
+                            # 旧副本（第一百六十一轮 [8]）
+                            return _claim(
+                                owned_fallback, mark_moved=True
                             )
                         return _ambiguous()
                     sole = min(candidates)
