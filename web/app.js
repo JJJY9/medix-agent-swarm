@@ -5867,6 +5867,10 @@ function dropSessionDraftSlots(ids) {
 //: 输入框，否则发送 422 后 restoreComposer 截断会永久丢失尾部
 //: （第一百五十八轮 [15]）
 const DRAFT_INPUT_MAX = 2000;
+//: 删除会话合并草稿的本地溢出槽：已删会话的暂存槽没有入口可消费，
+//: 超出上限的尾部写入这里，loadDraft() 在输入框为空时注入
+//: （第一百五十九轮 [10]）
+const DRAFT_OVERFLOW_KEY = 'medix.draftOverflow';
 
 function restoreDeletedDraftTexts(drafts) {
   if (!drafts.length) return true;
@@ -5878,6 +5882,15 @@ function restoreDeletedDraftTexts(drafts) {
     : joined;
   const clamped = merged.length > DRAFT_INPUT_MAX;
   if (clamped) {
+    // 超出部分写入可恢复的本地溢出槽：被删会话的暂存槽没有入口
+    // 可消费，不能作为唯一副本（第一百五十九轮 [10]）
+    try {
+      safeStorageSet(
+        DRAFT_OVERFLOW_KEY, merged.slice(DRAFT_INPUT_MAX)
+      );
+    } catch {
+      // 隐私模式忽略
+    }
     merged = merged.slice(0, DRAFT_INPUT_MAX);
   }
   els.input.value = merged;
@@ -5937,7 +5950,7 @@ function restoreDeletedDraftTexts(drafts) {
   setVitals(
     'warn',
     clamped
-      ? '已删除会诊的草稿超过 2000 字上限，暂存草稿仍保留在本地'
+      ? '已删除会诊的草稿超过 2000 字上限，超出部分已保存为本地溢出草稿'
       : mixed
         ? '已删除会诊的草稿已并入输入框，含不同档案的文本，请整体改写后再发送'
         : '已删除会诊的未发送草稿已放回输入框'
@@ -21809,26 +21822,55 @@ async function send(question, composerSubmit = false) {
       // 未选档案时输入的草稿：不得静默按当前会话档案发送
       // （第一百三十三轮 [13]）
       if (!currentProfile) {
-        window.alert('输入框草稿尚未选择档案，请先选择档案后再发送。');
-        if (!els.input.value.trim()) {
-          els.input.value = question;
+        const noSelectableProfiles =
+          !Object.keys(profilesCache || {}).length;
+        if (noSelectableProfiles) {
+          // 部署里没有任何可用档案：提示选择不存在的档案会让草稿
+          // 永远无法发送，确认后按未指定档案继续
+          // （第一百五十九轮 [15]）
+          if (
+            !window.confirm(
+              '当前还没有常用档案，是否按未指定档案发送这条草稿？'
+            )
+          ) {
+            if (!els.input.value.trim()) {
+              els.input.value = question;
+            }
+            autoGrow();
+            try {
+              safeSessionSet(DRAFT_KEY, question);
+              safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+              safeSessionSet(
+                DRAFT_OWNER_KEY,
+                pendingSessionReset ? '' : (sessionId || '')
+              );
+              draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+            } catch {
+              // 隐私模式忽略
+            }
+            return;
+          }
+        } else {
+          window.alert('输入框草稿尚未选择档案，请先选择档案后再发送。');
+          if (!els.input.value.trim()) {
+            els.input.value = question;
+          }
+          autoGrow();
+          try {
+            // 再次回车仍按未归属草稿拦截（第一百三十四轮 [11]）
+            safeSessionSet(DRAFT_KEY, question);
+            safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+            safeSessionSet(
+              DRAFT_OWNER_KEY,
+              pendingSessionReset ? '' : (sessionId || '')
+            );
+            draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+          } catch {
+            // 隐私模式忽略
+          }
+          return;
         }
-        autoGrow();
-        try {
-          // 再次回车仍按未归属草稿拦截（第一百三十四轮 [11]）
-          safeSessionSet(DRAFT_KEY, question);
-          safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
-          safeSessionSet(
-            DRAFT_OWNER_KEY,
-            pendingSessionReset ? '' : (sessionId || '')
-          );
-          draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
-        } catch {
-          // 隐私模式忽略
-        }
-        return;
-      }
-      if (
+      } else if (
         !window.confirm(
           `输入框草稿未选择档案，是否按当前档案「${currentProfile}」发送？`
         )
@@ -24968,6 +25010,29 @@ let deferredCrossOwnerDraft = null;
 function loadDraft() {
   try {
     const draft = safeSessionGet(DRAFT_KEY);
+    const overflow = safeStorageGet(DRAFT_OVERFLOW_KEY);
+    if (
+      overflow
+      && !draft
+      && !els.input.value.trim()
+    ) {
+      // 删除会话时超出 2000 字上限的尾部草稿：输入框没有其它草稿
+      // 时恢复并清空溢出槽，按未归属草稿要求确认
+      // （第一百五十九轮 [10]）
+      els.input.value = overflow;
+      autoGrow();
+      safeStorageRemove(DRAFT_OVERFLOW_KEY);
+      try {
+        safeSessionSet(
+          DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE
+        );
+      } catch {
+        // 隐私模式忽略
+      }
+      draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      setVitals('warn', '已恢复超出输入上限的草稿尾部');
+      return;
+    }
     if (!draft) return;
     const owner = safeSessionGet(DRAFT_OWNER_KEY);
     // 草稿带有归属会话且与当前会话不符（如深链指向另一位患者）：
@@ -24991,6 +25056,19 @@ function loadDraft() {
         owner,
         profile: safeSessionGet(DRAFT_PROFILE_KEY),
       };
+      // 立即把草稿按属主落槽：恢复落定前刷新/再次导航不会丢
+      // （第一百五十九轮 [11]）
+      try {
+        safeSessionSet(
+          'medix.deferredDraft.' + owner,
+          JSON.stringify({
+            text: draft,
+            profile: deferredCrossOwnerDraft.profile ?? null,
+          })
+        );
+      } catch {
+        // 隐私模式忽略
+      }
       // 存储键照旧清掉：陈旧档案归属不能回流到新草稿
       // （第九十一轮 [14]）；暂存副本在目标会话恢复失败时回还
       // （第一百一十六轮 [12]）

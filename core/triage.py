@@ -810,11 +810,14 @@ _HEMORRHAGE_DIAGNOSIS_NAME_RE = re.compile(
 )
 
 #: 谓语式粉色/褐色描述的颜色否定（仅作用于颜色谓语）：
-#: 有没有粉色是不确定阳性，没有血但有点粉色是否定别的谓语
-#: （第一百五十八轮 [1][4]）
+#: 有没有/是不是/不确定 为不确定阳性；「没有血但有点粉色」是否定
+#: 别的谓语；否定词与颜色之间允许明显/任何等修饰
+#: （第一百五十八轮 [1][4]、第一百五十九轮 [7]）
 _PREG_COLOR_NEGATION_RE = re.compile(
-    r"(?<![有])(?:没有|没见|未见|没看到|看不到|没发现|未发现|"
-    r"未出现|无|不是|并非|否认)\s*(?:看见|看到|见到|发现|出现|见)?\s*$"
+    r"(?<![有])(?<!是)(?:没有|没见|未见|没看到|看不到|没发现|未发现|"
+    r"未出现|无|不是|并非|否认)"
+    r"\s*(?:明显|任何|一点|啥|什么)?\s*"
+    r"(?:看见|看到|见到|发现|出现|见|到)?\s*$"
 )
 
 #: 口语出血表述：「阴道流了一点血」「有少量血」「内裤上有点血」
@@ -997,9 +1000,62 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                     if pos > color_pos:
                         color_pos = pos
                 if color_pos >= 0:
-                    if _PREG_COLOR_NEGATION_RE.search(
-                        span[max(0, color_pos - 8):color_pos]
+                    before_color = span[max(0, color_pos - 8):color_pos]
+                    uncertain_color = re.search(
+                        r"(?:不确定|不知道|分不清|不清楚|是不是|"
+                        r"有没有|是否)",
+                        before_color,
+                    )
+                    if (
+                        not uncertain_color
+                        and _PREG_COLOR_NEGATION_RE.search(before_color)
                     ):
+                        # 被否定的颜色之后、同一分句内仍可能有肯定颜色：
+                        # 「不是粉色，但是有点褐色」不能整句跳过
+                        # （第一百五十九轮 [1]）
+                        tail_start = match.end()
+                        clause_stop = len(text)
+                        for stop_ch in "。；;！!？?\n":
+                            stop_pos = text.find(stop_ch, tail_start)
+                            if stop_pos != -1:
+                                clause_stop = min(clause_stop, stop_pos)
+                        for later in re.finditer(
+                            r"(?<![不没未])(?:有点|有些|有|见|是|呈|"
+                            r"出现|看到)"
+                            r"[^。；;！!？?\n]{0,2}"
+                            r"(?:粉色|褐色|红色|咖啡色|暗红色)",
+                            text[tail_start:clause_stop],
+                        ):
+                            later_span = later.group(0)
+                            later_color = -1
+                            for color_token in (
+                                "粉色", "褐色", "红色", "咖啡色", "暗红色"
+                            ):
+                                token_pos = later_span.rfind(color_token)
+                                if token_pos > later_color:
+                                    later_color = token_pos
+                            later_before = later_span[
+                                max(0, later_color - 8):later_color
+                            ]
+                            if re.search(
+                                r"(?:不确定|不知道|分不清|不清楚|"
+                                r"是不是|有没有|是否)",
+                                later_before,
+                            ):
+                                return True
+                            if _PREG_COLOR_NEGATION_RE.search(
+                                later_before
+                            ):
+                                continue
+                            later_start = tail_start + later.start()
+                            if _is_negated(
+                                _clause_prefix(text, later_start),
+                                _clause_suffix(
+                                    text, tail_start + later.end()
+                                ),
+                            ):
+                                continue
+                            return True
                         continue
                 elif re.search(
                     r"(?:没有|没|未见|未|无)", span
@@ -2769,8 +2825,9 @@ def _clean_complaint_clause(
             # 补语；「问一下胸痛」的礼貌词不是病程证据
             # （第一百五十八轮 [6]）
             or re.search(
-                r"(?:抽搐|抽|疼|痛|咳嗽|咳|嗽|吐|咯|烧|晕|喘|呼吸|"
-                r"困难|呕|泻|麻|抖|痒|肿)"
+                r"(?:抽搐|抽|晕倒|晕厥|昏过去|昏迷|意识丧失|意识不清|"
+                r"咯血|咳血|呕血|吐血|疼|痛|咳嗽|咳|嗽|吐|咯|烧|晕|"
+                r"喘|呼吸|困难|呕|泻|麻|抖|痒|肿)"
                 r"(?:了)?(?:一下|一会儿|好一会儿|一阵子)",
                 prefix,
             ) is not None
@@ -3708,16 +3765,49 @@ IMMUNOSUPPRESSION_TERMS = (
     for _canonical, _aliases in _DRUG_GROUPS.get(_group, ())
     for alias in _aliases
 )
-#: 长期激素的动词/时长口语形态：长期吃激素/一直服用激素/激素吃了半年
-#: （第一百五十八轮 [2]）
+#: 长期激素的动词/时长口语形态：长期吃激素/一直服用激素/激素吃了半年/
+#: 吃激素半年了/吃了半年激素（第一百五十八轮 [2]、第一百五十九轮 [3]）
+_LONG_TERM_YEARS = (
+    r"(?:半年|一年|[0-9一二两三四五六七八九十]+年|几年|多年)"
+)
 _LONG_TERM_STEROID_RE = re.compile(
     r"(?:长期|常年|一直|多年|好几年|持续)"
     r"[^，。；;,.!?！？\n]{0,6}(?:吃|服用|口服|应用|用|使用|静滴|注射)?"
     r"[^，。；;,.!?！？\n]{0,4}激素"
     r"|激素[^，。；;,.!?！？\n]{0,3}(?:吃|用|服|口服|应用)了?"
-    r"[^，。；;,.!?！？\n]{0,3}"
-    r"(?:半年|一年|[0-9一二两三四五六七八九十]+年|几年|多年)"
+    r"[^，。；;,.!?！？\n]{0,3}" + _LONG_TERM_YEARS +
+    r"|(?:吃|服用|口服|应用|用|使用|静滴|注射)(?:了|有|都)?\s*激素"
+    r"[^，。；;,.!?！？\n]{0,2}" + _LONG_TERM_YEARS +
+    r"|(?:吃|服用|口服|应用|用|使用|静滴|注射)(?:了|有|都)?"
+    r"[^，。；;,.!?！？\n]{0,2}" + _LONG_TERM_YEARS +
+    r"[^，。；;,.!?！？\n]{0,2}激素"
 )
+
+
+def _long_term_steroid_positive(text: str) -> bool:
+    """长期激素表述为阳性（否认/停药语境不触发免疫抑制伴发热）。
+
+    「一直没用激素」「否认长期服用激素」不是免疫抑制状态
+    （第一百五十九轮 [13]）。
+    """
+    source = str(text or "")
+    for match in _LONG_TERM_STEROID_RE.finditer(source):
+        span = match.group(0)
+        if re.search(
+            r"(?:没用|不用|未用|没有|否认|从未|并未|未服|停用|停了)",
+            span,
+        ):
+            continue
+        window = source[max(0, match.start() - 6):match.start()]
+        if re.search(r"(?:否认|没有|没用|未用|从未|不曾|无)", window):
+            continue
+        prefix = _clause_prefix(source, match.start())
+        if _is_negated(
+            prefix, _clause_suffix(source, match.end())
+        ):
+            continue
+        return True
+    return False
 ANTICOAGULANT_TERMS = (
     "华法林", "利伐沙班", "阿哌沙班", "达比加群", "艾多沙班",
     "肝素", "低分子肝素", "抗凝",
@@ -3820,7 +3910,7 @@ _HEAD_TRAUMA_RE = re.compile(
     r"还在|一直在|一直|不停地|不停|仍然|仍|也|都|真的|确实|是|"
     r"一下|又|还|在|"
     r"疑似|不确定|不知道)\s*){0,3}"
-    r"(?:外伤|受伤|撞伤|砸伤|磕伤|摔伤|摔破|撞|磕|碰|砸|摔|"
+    r"(?:外伤|受伤|受(?:了点|了些|了)?(?:外)?伤|撞伤|砸伤|磕伤|摔伤|摔破|撞|磕|碰|砸|摔|"
     r"伤|着地|破|"
     # 部位词直接跟伤口/出血动词同样是头部外伤：后脑勺流血了/
     # 头顶出血/后脑勺缝了三针（第一百零八轮 [1]）；持续出血与
@@ -7182,8 +7272,9 @@ def _context_flags(text: str, context: Any) -> List[Tuple[str, str]]:
                 for term in IMMUNOSUPPRESSION_TERMS
             )
             # 长期吃/服用激素等动词形态同样按免疫抑制处理
-            # （第一百五十八轮 [2]）
-            or _LONG_TERM_STEROID_RE.search(active_text) is not None
+            # （第一百五十八轮 [2]）；否认/停药语境除外
+            # （第一百五十九轮 [13]）
+            or _long_term_steroid_positive(active_text)
         )
         and _has_fever(patient_text)
     ):
@@ -7329,8 +7420,16 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
         seizure_hit = False
         for variant in _SEIZURE_VARIANT_RE.finditer(text):
             prefix = _clause_prefix(text, variant.start())
-            if re.search(
-                # 身体部位抽动/抽筋（眼皮跳、腿抽筋）不是惊厥
+            systemic = re.search(
+                # 双侧/全身性肢体抽动不是局部抽筋：双手/手脚/两只手/
+                # 四肢抽了几下要按惊厥处理
+                # （第一百五十九轮 [2][6]）
+                r"(?:双手|双脚|两手|两只手|两只脚|手脚|四肢|全身|浑身)"
+                r"[^，。；,.!?！？\n]{0,2}$",
+                prefix,
+            )
+            if not systemic and re.search(
+                # 单肢抽动/抽筋（眼皮跳、腿抽筋）不是惊厥
                 # （第一百五十八轮 [7][13]）
                 r"(?:小腿|大腿|腿|脚|手指|手|胳膊|眼皮|嘴角|肌肉)"
                 r"[^，。；,.!?！？\n]{0,2}$",
