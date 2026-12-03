@@ -889,10 +889,13 @@ _COMPLAINT_DISCHARGE_RE = re.compile(
     r"[^。；;！!？?\n]{0,4}(?:分泌物|白带|血丝)"
     r"|(?:分泌物|白带)" + _DISCHARGE_WINDOW +
     r"(?:粉色|粉红色|褐色|咖啡色|暗红色|鲜红色|淡粉色|淡红色|红色|"
-    r"发红|偏红|微红|有点粉|有点红|发粉)(?:的)?"
+    r"发红|偏红|微红|有点粉|有点红|发粉|带点红|带了点红|红了|"
+    r"红(?!糖|枣|豆|薯|烧|肿|斑|疹|酒|包))(?:的)?"
     r"(?=$|[，。；;、！!？?\s]|分泌物|白带|血丝)"
     r"|(?:擦|纸|内裤|护垫|卫生巾)[^。；;！!？?\n]{0,8}"
-    r"(?:粉色|粉红色|褐色|咖啡色|暗红色|鲜红色|淡粉色|淡红色|红色)"
+    r"(?:粉色|粉红色|褐色|咖啡色|暗红色|鲜红色|淡粉色|淡红色|红色|"
+    r"发红|有点红|有点粉|带点红|红了|红(?!糖|枣|豆|薯|烧|肿|斑|疹|"
+    r"酒|包))"
 )
 
 #: 口语出血表述：「阴道流了一点血」「有少量血」「内裤上有点血」
@@ -1059,15 +1062,20 @@ def _has_pregnancy_bleeding(text: str) -> bool:
             r"(?:分泌物|白带)" + _DISCHARGE_WINDOW +
             r"(?:是|呈|为|有点|有些|偏|发)?\s*"
             r"(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|淡粉色|"
-            r"淡红色|红色|发红|偏红|微红|有点粉|有点红|发粉)(?:的)?",
+            r"淡红色|红色|发红|偏红|微红|有点粉|有点红|发粉|"
+            # 裸「红」口语谓语（内裤上有点红/白带带点红/白带红了）；
+            # 红糖/红枣/红豆等饮食词排除（第一百六十五轮 [8]）
+            r"带点红|带了点红|红了|"
+            r"红(?!糖|枣|豆|薯|烧|肿|斑|疹|酒|包|旗|枣水))(?:的)?",
             r"(?:褐色|粉色|粉红色|鲜红色|红色)血丝",
             r"(?:分泌物|白带)带血",
-            # 谓语式描述：擦的时候有点粉色/内裤上有点褐色
-            # （第一百五十七轮 [3]）
+            # 谓语式描述：擦的时候有点粉色/内裤上有点褐色/内裤上有点红
+            # （第一百五十七轮 [3]、第一百六十五轮 [8]）
             r"(?:擦|纸|内裤|护垫|卫生巾)[^。；;！!？?\n]{0,8}"
-            r"(?:有点|有些|有|见|是|呈|出现|看到)"
+            r"(?:有点|有些|有|见|是|呈|出现|看到|带点|带了点)"
             r"[^。；;！!？?\n]{0,4}(?:粉色|褐色|红色|咖啡色|暗红色|"
-            r"粉红色|鲜红色)",
+            r"粉红色|鲜红色|淡粉色|淡红色|发红|有点红|红了|"
+            r"红(?!糖|枣|豆|薯|烧|肿|斑|疹|酒|包))",
         ):
             for match in re.finditer(discharge_pattern, text):
                 span = match.group(0)
@@ -2567,6 +2575,13 @@ def _clean_complaint_clause(
                 _is_red_flag_text(rest)
                 and _CAUSE_TAIL_RE.search(rest) is not None
             )
+            # 前文已有患者症状/妊娠语境：前缀后的定义问句是新症状，
+            # 与后缀分支同口径（我前两天感冒了，能解释一下抽搐是
+            # 什么病吗）（第一百六十五轮 [2]）
+            or (patient_context_seen and _is_red_flag_text(rest))
+            # 颜色分泌物主诉不是纯定义问句：孕产期出血在
+            # detect_red_flags 按妊娠语境判定（第一百六十五轮 [3]）
+            or _COMPLAINT_DISCHARGE_RE.search(rest) is not None
         ):
             return _clean_complaint_clause(
                 rest, patient_context_seen, help_follows,
@@ -2759,6 +2774,13 @@ def _clean_complaint_clause(
             # 语境，后置定义问句里的红旗是新症状；仅有主体/生活
             # 叙述（我正在准备考试）不算（第九十二/九十三轮 [14]）
             or (symptom_context_seen and _is_red_flag_text(clause))
+            # 前文已有患者症状/妊娠语境（孕8周，胸痛见于什么病）：
+            # 后置定义问句里的红旗是新症状，与后缀分支同口径
+            # （第一百六十五轮 [2]）
+            or (patient_context_seen and _is_red_flag_text(clause))
+            # 颜色分泌物主诉同样不是纯科普（有褐色分泌物见于什么病）
+            # （第一百六十五轮 [3]）
+            or _COMPLAINT_DISCHARGE_RE.search(stripped) is not None
             # 孕产期出血：前文妊娠语境 + 出血性主诉
             # （第一百二十三轮 [1]）
             or (
@@ -3003,6 +3025,10 @@ def _clean_complaint_clause(
             or any(term in prefix for term in PREGNANCY_BLEEDING_TERMS)
             or _PREGNANCY_BLEEDING_RE.search(prefix) is not None
             or _colloquial_bleeding_positive(prefix)
+            # 颜色分泌物（有褐色分泌物是什么病）同样是孕产期出血主诉，
+            # 妊娠语境由 detect_red_flags 按档案/前文合并判定
+            # （第一百六十五轮 [3]）
+            or _COMPLAINT_DISCHARGE_RE.search(prefix) is not None
             # 无「我」字的亲属/孕产主诉（岳父胸痛是什么病 / 怀孕了
             # 抽搐是什么病）同样是真实急症描述（第九十三轮 [2]）
             or (
@@ -4048,7 +4074,10 @@ _HEAD_TRAUMA_RE = re.compile(
     # （第一百零九轮 [1][4]）
     r"还在|一直在|一直|不停地|不停|仍然|仍|也|都|真的|确实|是|"
     r"一下|又|还|在|"
-    r"疑似|不确定|不知道)\s*){0,3}"
+    r"疑似|不确定|不知道|"
+    # 口语被动：头给撞了、脑袋让门给撞了、头叫人撞了
+    # （第一百六十五轮 [1]）；让/叫 后允许施事短语再接动词
+    r"给|(?:让|叫)[^，。；,.!?！？\n]{0,8})\s*){0,3}"
     r"(?:外伤|受伤|受(?:(?:了|着)?(?:一点|一丁点|一些|点|些)?)?(?:轻|小|外)?伤|撞伤|砸伤|磕伤|摔伤|摔破|撞|磕|碰|砸|摔|"
     r"伤|着地|破|"
     # 部位词直接跟伤口/出血动词同样是头部外伤：后脑勺流血了/
@@ -4440,19 +4469,35 @@ def _continued_after_long_stop(clause: str) -> str:
 #: 续用之后再次停药：「吃了三个月就停了」「三个月后就停了」
 #: （第一百六十三轮 [11]）；连接词补 后/以后，第二分支不再整窗
 #: 锚定（按分句检索），纯停药分句（后来就停了）同样命中
-#: （第一百六十四轮 [13]）
+#: （第一百六十四轮 [13]）；「不吃饭/不吃菜」不是停药
+#: （第一百六十五轮 [7]）
 _NEW_DRUG_STOPPED_AFTER_RE = re.compile(
     r"(?:吃|服用|吃药|服|用|使用)(?:了|过)?"
     r"[^，。；;,.!?！？\n]{0,10}?"
     r"(?:就|便|也|都|后来|之后|然后|随即|以后|后)\s*"
-    r"(?:停(?:了|药|用|服|掉)|不吃了?|没再吃|不再吃|没吃了)"
+    r"(?:停(?:了|药|用|服|掉)|不吃(?!饭|菜|东西|主食|零食)(?:了)?|"
+    r"没再吃|不再吃|没吃了)"
     r"|(?:已经|已)?\s*(?:吃了?|服用了?|用了?)?"
     r"[0-9一二两三四五六七八九十半几]+\s*(?:个)?(?:月|年|周|天)"
     r"[^，。；;,.!?！？\n]{0,4}?"
     r"(?:就|也|便|都|后来|之后|然后|以后|后)\s*"
-    r"(?:停(?:了|药|用|服|掉)|不吃了?|没再吃)"
+    r"(?:停(?:了|药|用|服|掉)|不吃(?!饭|菜|东西|主食|零食)(?:了)?|"
+    r"没再吃)"
     r"|(?:后来|之后|然后)\s*(?:就|也|便|都)?\s*"
-    r"(?:停(?:了|药|用|服|掉)|不吃了?)"
+    r"(?:停(?:了|药|用|服|掉)|不吃(?!饭|菜|东西|主食|零食)(?:了)?)"
+)
+
+
+#: 前置宾语判断时排除的「远期停药的被停药」：间隔里有停药动词时，
+#: 前置药名不属于本次停药
+_STOP_VERB_HINT_RE = re.compile(
+    r"(?:停用|停药|停了|停的|停掉|停服|停止服用)"
+)
+#: 时间/语气词宾语形态：「停了一个月了」「一段时间」不是点名他药
+_STOP_OBJECT_TIME_RE = re.compile(
+    r"^(?:半|几|好|数|多|[0-9一二两三四五六七八九十百]+)?\s*(?:个)?"
+    r"(?:月|年|周|星期|礼拜|天|日)(?:半|多|了|左右)?$"
+    r"|^(?:一段时间|了一段时间|好久|很久|一会儿|一阵子)(?:了)?$"
 )
 
 
@@ -4461,15 +4506,38 @@ def _stop_after_use_names_other_drug(
 ) -> bool:
     """「吃了三个月就停了X」的停药宾语是否点名了别的药。
 
-    被停宾语是续用片段药名之外的已知药物时，停的不是片段里的药，
-    片段不能因此被判为已停（第一百六十四轮 [6]）。
+    被停宾语是续用片段药名之外的已知药物（后置或前置语序）或
+    未识别的非时间宾语时，停的不是片段里的药，片段不能因此被判
+    为已停（第一百六十四轮 [6]、第一百六十五轮 [7]，宁可不认领）。
     """
-    tail = str(part or "")[match.end(): match.end() + 12]
     fragment_text = str(fragment or "")
+    text = str(part or "")
+    before = text[max(0, match.start() - 10): match.start()]
+    after = text[match.end(): match.end() + 12]
     for term in _OTHER_STOP_DRUG_TAILS:
         if term in fragment_text:
             continue
-        if term in tail:
+        if term in after:
+            return True
+        # 宾语前置（阿司匹林吃了三个月就停了）：前置词不含停药动词
+        # 时才把药名算作本次停药宾语——「半年前停华法林后吃…」的
+        # 华法林是被停的他药，与本次停药无关
+        if term in before and _STOP_VERB_HINT_RE.search(before) is None:
+            return True
+    # 未识别的非空宾语默认按他药（宁可不认领）
+    obj_match = re.match(
+        r"^\s*(?:了|啦|的|啊|呀|吧|呢)*\s*([一-龥]{2,8})",
+        after,
+    )
+    if obj_match is not None:
+        obj = obj_match.group(1)
+        if (
+            obj not in fragment_text
+            and _STOP_OBJECT_TIME_RE.match(obj) is None
+            and obj not in (
+                "这个", "这种", "那个", "那种", "这个药", "那种药",
+            )
+        ):
             return True
     return False
 
@@ -4848,7 +4916,9 @@ _LONG_STOP_PATTERN = re.compile(
     # 两年了）（第一百零五轮 [8]）；「停经两个月」是月经史，
     # 「停车/停机/停工」等非药物宾语也不是停药（第九十四轮 [6]）
     r"停(?!(?:经|机|工|课|业|车|电|水|职|赛|战|学|产|航|手|留|靠|放|歇)))"
-    r"[^，。；;,.!?！？\n]{0,6}"
+    # 间隔不能跨越「不到/不足/没到/未满」：停药不到15天/不到两周半
+    # 是近期停药（第一百六十五轮 [5]）
+    r"(?:(?!不到|不足|没到|未满|不满|没满|差)[^，。；;,.!?！？\n]){0,6}"
     r"(?:[0-9一二两三四五六七八九十半几]+(?:个)?(?:月|年)|多月|多年|"
     r"半年|去年|前年|上年|上个月|上月|很久|好久|"
     # 15 天以上/两周半的停药同样已超过近期窗口，按远期停药处理
@@ -4974,6 +5044,23 @@ _EN_ACTIVE_NEGATION_RE = re.compile(
 _ENGLISH_NO_LONGER_RE = re.compile(
     r"\b(?:no\s+longer\s+(?:taking|take|on|using|use)"
     r"|not\s+(?:on|taking|take|using))\b",
+    re.IGNORECASE,
+)
+#: 英文否定用药之后的近期时长：≤14 天/≤2 周、today/since yesterday
+#: 等仍在抗凝窗口，与中文「停了两天」同口径
+#: （第一百六十五轮 [4][6]）
+_EN_RECENT_STOP_WINDOW = re.compile(
+    r"^[^.;!?\n]{0,30}?(?:"
+    r"(?:for\s+)?(?:(?:a\s+)?(?:couple\s+of|few|several)\s+days?"
+    # 前一位不能是数字：「for 15 days」不能被拆成 1|5 days
+    # （第一百六十五轮 [4]）
+    r"|(?<![0-9])(?:1[0-4]|[1-9]|one|two|three|four|five|six|seven|"
+    r"eight|nine|ten|eleven|twelve|thirteen|fourteen)\s+days?"
+    r"|(?:a|one|two)\s+weeks?"
+    r"|today|tonight|this\s+(?:morning|afternoon|evening)"
+    r"|yesterday|last\s+night"
+    r"|since\s+(?:yesterday|last\s+\w+|monday|tuesday|wednesday|"
+    r"thursday|friday|saturday|sunday)))",
     re.IGNORECASE,
 )
 
@@ -6263,6 +6350,15 @@ def _active_term_mention(text: str, term: str) -> bool:
             or _FUTURE_STOP_PATTERN.search(window) is not None
             or _STOP_INTENT_PATTERN.search(window) is not None
             or continuation
+            # 英文近期停药（I have not been taking warfarin for two
+            # days）仍在抗凝窗口，与中文「停了两天」同口径
+            # （第一百六十五轮 [4][6]）
+            or (
+                _EN_ACTIVE_NEGATION_RE.search(prefix) is not None
+                and _EN_RECENT_STOP_WINDOW.search(
+                    text[start + len(term): start + len(term) + 60]
+                ) is not None
+            )
         )
         negated = (
             not _TRIAGE_DOUBLE_NEGATION.search(prefix)

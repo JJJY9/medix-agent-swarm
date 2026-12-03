@@ -1353,7 +1353,9 @@ _LONG_STOP_DAYS_WEEKS = re.compile(
     r"(?:停用|停药|停了|停的(?!时间|时候|日子|那天|话)|停服|"
     r"停止服用|停(?!(?:经|机|工|课|业|车|电|水|职|赛|战|学|产|"
     r"航|手|留|靠|放|歇)))"
-    r"[^，。；,.!?！？\n]{0,4}?"
+    # 间隔不能跨越「不到/不足/没到/未满」：停药不到15天是近期停药
+    # （第一百六十五轮 [5]）
+    r"(?:(?!不到|不足|没到|未满|不满|没满|差)[^，。；,.!?！？\n]){0,4}?"
     r"(?:"
     r"(?:[3-9]|[1-9][0-9]+)\s*(?:个)?\s*(?:周|星期)"
     r"|(?:2|两|二)\s*(?:个)?\s*(?:周|星期)半"
@@ -1776,6 +1778,23 @@ _NEGATED_USE_PREFIX_EN = re.compile(
     r"\s*$|no longer\s+(?:taking|take|on|using|use)\s*$"
     r"|(?:have|has|had)(?:\s+not|\s*n't)\s+"
     r"(?:been\s+(?:taking|using)|taken|used)\s*$",
+    re.IGNORECASE,
+)
+#: 英文否定用药后的近期时长：≤14 天/≤2 周、today/since yesterday
+#: 等仍在抗凝窗口（与 triage._EN_RECENT_STOP_WINDOW 同口径）
+#: （第一百六十五轮 [4][6]）
+_EN_RECENT_STOP_WINDOW = re.compile(
+    r"^[^.;!?\n]{0,30}?(?:"
+    r"(?:for\s+)?(?:(?:a\s+)?(?:couple\s+of|few|several)\s+days?"
+    # 前一位不能是数字：「for 15 days」不能被拆成 1|5 days
+    # （第一百六十五轮 [4]）
+    r"|(?<![0-9])(?:1[0-4]|[1-9]|one|two|three|four|five|six|seven|"
+    r"eight|nine|ten|eleven|twelve|thirteen|fourteen)\s+days?"
+    r"|(?:a|one|two)\s+weeks?"
+    r"|today|tonight|this\s+(?:morning|afternoon|evening)"
+    r"|yesterday|last\s+night"
+    r"|since\s+(?:yesterday|last\s+\w+|monday|tuesday|wednesday|"
+    r"thursday|friday|saturday|sunday)))",
     re.IGNORECASE,
 )
 #: 持续用药：「过去半年每天吃」「既往长期服用」不是既往用药
@@ -2406,7 +2425,13 @@ def _alias_matches(text: str, alias: str) -> bool:
                 )
                 or _PAST_USE_PREFIX.search(prefix)
                 or _PAST_USE_PREFIX_EN.search(prefix)
-                or _NEGATED_USE_PREFIX_EN.search(prefix)
+                # 英文否定用药带近期时长（I have not taken warfarin
+                # for 3 days/since yesterday）仍按在用处理
+                # （第一百六十五轮 [4]）
+                or (
+                    _NEGATED_USE_PREFIX_EN.search(prefix)
+                    and _EN_RECENT_STOP_WINDOW.search(suffix) is None
+                )
             ):
                 continue
             return True

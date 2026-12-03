@@ -603,9 +603,9 @@ def test_frontend_takeover_and_inflight_merge():
     assert "preserveDraftProfile(sendProfile, restoredText);" in takeover
     # 档案冲突分支与相邻分支一致：合并草稿而不是整段覆盖
     conflict_start = source.index(
-        "if (submitProfile && submitProfile !== sendProfile) {"
+        "preserveDraftProfile(submitProfile, question);"
     )
-    conflict = source[conflict_start:conflict_start + 1200]
+    conflict = source[max(0, conflict_start - 600):conflict_start + 100]
     assert "restoreComposer(question);" in conflict
     assert "detachedComposerText = question;" not in conflict
     assert "preserveDraftProfile(submitProfile, question);" in conflict

@@ -1205,8 +1205,10 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         # 工作日区间：每周一至周五/每周1-5（第一百五十一轮 [11]）；
         # 区间后接「次」是次数区间（每周1-5次），接「天/日」是每周
         # 天数区间（每周5-6天），都不能当星期跨度（第一百五十二轮
-        # [9]、第一百五十四轮 [11]）
-        r"每(?:周|星期|礼拜)\s*(?:周|星期|礼拜)?\s*"
+        # [9]、第一百五十四轮 [11]）；频次词后可夹动词
+        # （每周服1-5）（第一百六十五轮 [12]）
+        r"每(?:周|星期|礼拜)\s*" + _FREQUENCY_VERB + r"?\s*"
+        r"(?:周|星期|礼拜)?\s*"
         r"([一二三四五六日天\d])\s*(?:至|到|~|～|—|－|-)\s*"
         r"(?:周|星期|礼拜)?\s*([一二三四五六日天\d])(?!\s*(?:次|天|日))",
         text,
@@ -1219,8 +1221,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             # （第一百五十八轮 [11]）
             return (end - start + 1) / 7 * _daily_times(text)
     weekday_number_list = re.search(
-        # 数字星期列表：每周1、3、5（第一百五十一轮 [11]）
-        r"每(?:周|星期|礼拜)\s*"
+        # 数字星期列表：每周1、3、5（第一百五十一轮 [11]）；
+        # 频次词后可夹动词（每周服1、3、5）（第一百六十五轮 [12]）
+        r"每(?:周|星期|礼拜)\s*" + _FREQUENCY_VERB + r"?\s*"
         r"(\d(?:\s*[、，,和及]\s*(?:周|星期|礼拜)?\s*\d)+)",
         text,
     )
@@ -1238,8 +1241,10 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             return len(days) / 7 * _daily_times(text)
     weekday_days = re.search(
         # 「每周五天」是每周 N 天；「天」是星期字，不能让它落进
-        # 连写星期被误算成 2 天（第一百五十三轮 [6]）
-        r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*天",
+        # 连写星期被误算成 2 天（第一百五十三轮 [6]）；频次词后
+        # 可夹动词（每周服5天）（第一百六十五轮 [12]）
+        r"每(?:周|星期|礼拜)\s*" + _FREQUENCY_VERB + r"?\s*"
+        r"([一二两三四五六七八九十\d]+)\s*天",
         text,
     )
     if weekday_days:
@@ -1251,8 +1256,10 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     weekday_day_range = re.search(
         # 「每周5-6天/每周五到六天，每天2次」：天数区间取下限并
         # 乘每天次数；中文数字写法必须先于 weekday_list
-        # （第一百六十一轮 [9]、第一百六十二轮 [6]）
-        r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*"
+        # （第一百六十一轮 [9]、第一百六十二轮 [6]）；频次词后
+        # 可夹动词（第一百六十五轮 [12]）
+        r"每(?:周|星期|礼拜)\s*" + _FREQUENCY_VERB + r"?\s*"
+        r"([一二两三四五六七八九十\d]+)\s*"
         r"(?:[-~～—–−－至到])\s*"
         r"([一二两三四五六七八九十\d]+)\s*天",
         text,
@@ -1265,8 +1272,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             return min(candidates) / 7 * _daily_times(text)
     weekday_count_range = re.search(
         # 「每周3-4次/每周三到四次」：次数区间取下限
-        # （第一百六十二轮 [6]）
-        r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*"
+        # （第一百六十二轮 [6]）；频次词后可夹动词（第一百六十五轮 [12]）
+        r"每(?:周|星期|礼拜)\s*" + _FREQUENCY_VERB + r"?\s*"
+        r"([一二两三四五六七八九十\d]+)\s*"
         r"(?:[-~～—–−－至到])\s*"
         r"([一二两三四五六七八九十\d]+)\s*次",
         text,
@@ -1278,8 +1286,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         if candidates:
             return min(candidates) / 7
     weekday_concat = re.search(
-        # 连写星期：每周一三五（第一百五十二轮 [15]）
-        r"每(?:周|星期|礼拜)\s*"
+        # 连写星期：每周一三五（第一百五十二轮 [15]）；频次词后
+        # 可夹动词（每周服一三五）（第一百六十五轮 [12]）
+        r"每(?:周|星期|礼拜)\s*" + _FREQUENCY_VERB + r"?\s*"
         r"((?:周|星期|礼拜)?\s*[一二三四五六日天]{2,6})(?!\s*次)",
         text,
     )
@@ -1292,7 +1301,7 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             # （第一百五十九轮 [9]）
             return len(set(weekdays)) / 7 * _daily_times(text)
     weekday_list = re.search(
-        r"每(?:周|星期|礼拜)\s*"
+        r"每(?:周|星期|礼拜)\s*" + _FREQUENCY_VERB + r"?\s*"
         r"((?:周|星期|礼拜)?\s*[一二三四五六日天](?!\s*[天日])"
         r"(?:[\s、，,和及]+(?:周|星期|礼拜)?\s*[一二三四五六日天]"
         r"(?!\s*[天日]))*)"
@@ -7143,12 +7152,14 @@ class SessionStore:
             return False
 
         def _synthetic_sibling_exists() -> bool:
-            """同身份组里是否存在重复主键去重产生的合成负键兄弟。
+            """是否存在重复主键去重产生的合成负键兄弟。
 
             去重行与正主键行的内容/标题可能完全不同（吃药/复查、
-            药A/药B），不能用内容一致性排除它的存在；只要同档案、
-            同创建时间组里有负键行，主键撞号的低位候选行就可能
-            是它的存活版本（第一百六十三轮 [5]）。
+            药A/药B），不能用内容一致性排除它的存在；跨档案的重复
+            主键备份里去重行与本行档案不同，也不能按档案过滤——
+            只要同创建时间组里有负键行，主键撞号的低位候选行就
+            可能是它的存活版本（第一百六十三轮 [5]、第一百六十五
+            轮 [9]）。
             """
             if not backup_tails:
                 return False
@@ -7161,14 +7172,6 @@ class SessionStore:
                 if (
                     backup_created
                     and backup_created.get(other_id) != created_key
-                ):
-                    continue
-                if (
-                    backup_profiles
-                    and _normalize_profile_name(
-                        backup_profiles.get(other_id) or ""
-                    )
-                    != _normalize_profile_name(row_profile)
                 ):
                     continue
                 return True
@@ -11418,9 +11421,17 @@ class SessionStore:
                     )
                     or (
                         table == "reminders"
-                        and _tail_prefers_sibling(raw_id)
+                        # 跨档案重复主键备份：被去重行与本行档案不同，
+                        # 尾字段归属比较同样要跨档案（第一百六十五轮
+                        # [9]）
+                        and _tail_prefers_sibling(raw_id, cross_profile=True)
                         and not _tail_matches(raw_id)
-                        and not _candidate_edited(raw_id)
+                        and (
+                            not _candidate_edited(raw_id)
+                            # 合成负键兄弟存在时，已编辑的同号行同样
+                            # 可能是兄弟的存活版本（第一百六十五轮 [9]）
+                            or _synthetic_sibling_exists()
+                        )
                     )
                 ):
                     # 本主键上的行其实是同组另一条孪生备份记录的
@@ -12518,6 +12529,14 @@ class SessionStore:
             # 尾字段亲和不足以判定归属：必须按被删记录补回
             # （第一百四十一轮 [8]，与第八十七轮放宽契约一致）
             and not _backup_content_shared_with_sibling()
+            # 跨档案同内容兄弟同理：改挂到对方档案的存活行不能被
+            # 认领成本行版本，被删记录必须补回（第一百六十五轮 [10]）
+            and not (
+                _backup_content_shared_cross_profile()
+                and _tail_prefers_sibling_any_content(
+                    sole, cross_profile=True
+                )
+            )
         ):
             # 组已满但候选是内容精确命中本行的编辑存活行：与缺行
             # 预算同口径认领，避免第二次导入补插编辑前旧副本
@@ -12686,6 +12705,13 @@ class SessionStore:
         if _note_owned_by_other(sole):
             # 备注属于（或以更强前缀关系属于）被删兄弟时不能认领，
             # 否则被删备注永久丢失（第一百三十三轮 [8]）
+            return _ambiguous()
+        if (
+            _backup_content_shared_cross_profile()
+            and _tail_prefers_sibling_any_content(sole, cross_profile=True)
+        ):
+            # 跨档案同内容兄弟的尾字段更偏向对方：候选是那条记录的
+            # 改挂存活行，本行按被删记录补插（第一百六十五轮 [10]）
             return _ambiguous()
         return _claim(sole)
 
@@ -14021,7 +14047,71 @@ class SessionStore:
                     symptoms_imported += 1
 
             medications_imported = 0
-            medication_id_map: Dict[int, Dict[str, Any]] = {}
+            #: 同一备份原始主键可对应多条用药（重复主键备份的去重行）：
+            #: 打卡/历史用日志自带的档案+药名+剂量在候选中唯一匹配，
+            #: 不能把所有同 id 打卡合并到一条用药（第一百六十五轮 [13]）
+            medication_id_map: Dict[int, List[Dict[str, Any]]] = {}
+
+            def _pick_medication_candidate(
+                raw_medication_id: Any, raw: Dict[str, Any]
+            ) -> Optional[Dict[str, Any]]:
+                try:
+                    candidates = medication_id_map.get(
+                        int(raw_medication_id)
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                if not candidates:
+                    return None
+                wanted_profile = ""
+                try:
+                    wanted_profile = _normalize_profile_name(
+                        raw.get("profile"), strict=True
+                    )
+                except (ValueError, TypeError):
+                    wanted_profile = ""
+                wanted_name = " ".join(
+                    str(
+                        raw.get("medication_name") or raw.get("name") or ""
+                    ).split()
+                )
+                wanted_dose = " ".join(
+                    str(
+                        raw.get("medication_dose") or raw.get("dose") or ""
+                    ).split()
+                )
+
+                def _matches(item: Dict[str, Any]) -> bool:
+                    if wanted_profile and _normalize_profile_name(
+                        str(item.get("profile") or "")
+                    ) != wanted_profile:
+                        return False
+                    if wanted_name and str(item.get("name") or "") != wanted_name:
+                        return False
+                    if wanted_dose and str(item.get("dose") or "") != wanted_dose:
+                        return False
+                    return True
+
+                if len(candidates) == 1:
+                    # 档案不符时不能挂到同 id 的另一成员用药上：
+                    # 交给调用方按日志自带档案/药名重新查找
+                    return candidates[0] if _matches(candidates[0]) else None
+                matched = [item for item in candidates if _matches(item)]
+                if len(matched) == 1:
+                    return matched[0]
+                by_profile = [
+                    item for item in candidates
+                    if wanted_profile
+                    and _normalize_profile_name(
+                        str(item.get("profile") or "")
+                    ) == wanted_profile
+                ]
+                if len(by_profile) == 1:
+                    return by_profile[0]
+                # 无法唯一归属时交由调用方按日志自带档案/药名重新查找，
+                # 绝不把同 id 打卡合并到一条用药并改写档案
+                return None
+
             medication_identity_claims: Dict[tuple, set] = {}
             if isinstance(raw_medications, list):
                 medication_pre_ids = self._existing_ids_locked(
@@ -14271,19 +14361,22 @@ class SessionStore:
                         # （改挂）：打卡/历史必须写到真实行档案名下
                         actual_profile = normalized["profile"]
                         actual_name = normalized["name"]
+                        actual_dose = normalized.get("dose") or ""
                         actual_row = self._conn.execute(
-                            "SELECT profile, name FROM medications"
+                            "SELECT profile, name, dose FROM medications"
                             " WHERE id = ?",
                             (actual_id,),
                         ).fetchone()
                         if actual_row is not None:
                             actual_profile = str(actual_row["profile"] or "")
                             actual_name = str(actual_row["name"] or "")
-                        medication_id_map[raw_id] = {
+                            actual_dose = str(actual_row["dose"] or "")
+                        medication_id_map.setdefault(raw_id, []).append({
                             "id": actual_id,
                             "profile": actual_profile,
                             "name": actual_name,
-                        }
+                            "dose": actual_dose,
+                        })
 
             medication_logs_imported = 0
             existing_log_counts: Dict[tuple, int] = {}
@@ -14297,12 +14390,9 @@ class SessionStore:
                         invalid += 1
                         continue
                     target: Optional[Dict[str, Any]] = None
-                    try:
-                        target = medication_id_map.get(
-                            int(raw.get("medication_id"))
-                        )
-                    except (TypeError, ValueError, OverflowError):
-                        target = None
+                    target = _pick_medication_candidate(
+                        raw.get("medication_id"), raw
+                    )
                     if target is None:
                         name = " ".join(
                             str(raw.get("medication_name") or "").split()
@@ -14422,12 +14512,9 @@ class SessionStore:
                 ]:
                     if not isinstance(raw, dict):
                         continue
-                    try:
-                        target = medication_id_map.get(
-                            int(raw.get("medication_id"))
-                        )
-                    except (TypeError, ValueError, OverflowError):
-                        target = None
+                    target = _pick_medication_candidate(
+                        raw.get("medication_id"), raw
+                    )
                     if target is None:
                         invalid += 1
                         continue
@@ -16716,8 +16803,10 @@ class SessionStore:
                     raw_medication_id = _safe_db_id(
                         raw.get("medication_id")
                     )
-                    mapped_medication = medication_id_map.get(
-                        raw_medication_id
+                    # 重复主键备份按提醒所属档案在候选中取用药
+                    # （第一百六十五轮 [13]）
+                    mapped_medication = _pick_medication_candidate(
+                        raw_medication_id, {"profile": profile}
                     )
                     medication_id = (
                         mapped_medication["id"]
@@ -17791,6 +17880,13 @@ class SessionStore:
                             and str(appt_row["scheduled_at"] or "")[:10]
                             == visit_followup_date[:10]
                         )
+                    owner_visit = _safe_db_id(appt_row["owner_visit_id"])
+                    if owner_visit and owner_visit != int(visit_id):
+                        # 预约已被另一条就诊拥有：旧备份的就诊链接不能
+                        # 抢挂到他人预约（与 set_visit_followup_links 同
+                        # 口径）；否则改期会连带改写无关就诊的复诊日期
+                        # 并注入提醒（第一百六十五轮 [11]）
+                        appointment_ok = False
                     if followup_appointment_id and appointment_ok:
                         # 同一自动预约已被另一条就诊占用：旧备份里的共享
                         # 链接不能重新建立，否则编辑任一就诊会连带删除

@@ -384,8 +384,9 @@ def test_expected_question_reconcile_cancels_second_pass():
 def test_load_draft_clears_stale_profile_owner():
     source = _web_source()
     start = source.index("function loadDraft() {")
-    # 第一百五十九轮 [10] 函数首部新增溢出草稿恢复块，窗口放宽
-    block = source[start:start + 2600]
+    # 第一百五十九轮 [10] / 第一百六十五轮 [14] 函数首部新增
+    # 带归属校验的溢出草稿恢复块，窗口放宽
+    block = source[start:start + 4200]
     assert "safeSessionRemove(DRAFT_PROFILE_KEY);" in block
     assert "draftProfileMemory = null;" in block
 

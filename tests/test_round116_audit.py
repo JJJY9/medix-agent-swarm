@@ -456,7 +456,8 @@ def _app_js():
 def test_web_cross_owner_draft_deferred():
     source = _app_js()
     start = source.index("function loadDraft()")
-    block = source[start:start + 2600]
+    # 第一百六十五轮 [14] 溢出恢复块带归属校验，窗口加宽
+    block = source[start:start + 4200]
     # 跨会话草稿先暂存文本，同时照旧清掉存储键（第九十一轮 [14]）；
     # 目标会话恢复失败时由暂存副本回还（第一百一十六轮 [12]）
     assert "deferredCrossOwnerDraft = {" in block

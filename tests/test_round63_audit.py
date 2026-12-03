@@ -492,10 +492,9 @@ def test_frontend_round63_guards():
     source = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
     # 恢复改写的档案与提交时不同：按草稿冲突中止
     assert "const submitProfile = sendProfile;" in source
-    assert (
-        "if (submitProfile && submitProfile !== sendProfile)"
-        in source
-    )
+    # 第一百六十五轮 [15] 起等号守卫带档案改名别名解析
+    assert "submitProfile !== sendProfile" in source
+    assert "profilesAliasEqual(submitProfile, sendProfile)" in source
     assert "preserveDraftProfile(submitProfile, question);" in source
     # 在途记录携带发送前基线，启动对账要求问答 id 更新
     assert "baseline: baselineMessageId," in source
