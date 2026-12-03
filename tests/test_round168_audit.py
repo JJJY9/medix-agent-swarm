@@ -376,9 +376,14 @@ def test_web_overflow_slot_released_only_after_delete():
         source.index("async function deleteHistory(item)"):
         source.index("async function renameHistory(")
     ]
-    assert "releaseDeletedOverflowSlot([item.id]);" in history
+    # 旧槽值一并传入：恢复草稿重写后的新槽不能删
+    # （第一百七十一轮 [14]）
+    assert (
+        "releaseDeletedOverflowSlot([item.id], overflowBeforeDelete);"
+        in history
+    )
     assert history.index("dropSessionDraftSlots") < history.index(
-        "releaseDeletedOverflowSlot([item.id]);"
+        "releaseDeletedOverflowSlot([item.id], overflowBeforeDelete);"
     )
 
 

@@ -297,6 +297,23 @@ def _same_negated_symptom(symptom: str, negated: str) -> bool:
     return symptom in negated
 
 
+#: 复发归属：又/再次 前紧邻处点名的其它症状、人物或生理事件，
+#: 不是本短语的复发（胃病又犯了/医生又来了/月经又来了）
+#: （第一百七十一轮 [5][10]）
+_OTHER_SYMPTOM_OR_EVENT_RE = re.compile(
+    r"(?:咳嗽|咳|喘|发烧|发热|头晕|头疼|头痛|恶心|呕吐|腹泻|拉稀|"
+    r"皮疹|瘙痒|心慌|心悸|气短|胸闷|腰|胃|肚子|腹|关节|牙|腿|脚|"
+    r"眼睛|眼|耳|鼻|嗓子|出汗|抽搐|老毛病|"
+    r"医生|大夫|护士|医院|月经|例假|大姨妈|孩子|宝宝|家里人)"
+)
+
+
+def _recurrence_names_other(follow: str, start: int) -> bool:
+    """复发词前 10 字内是否点名了别的症状/人物/生理事件。"""
+    window = str(follow or "")[max(0, start - 10):start]
+    return _OTHER_SYMPTOM_OR_EVENT_RE.search(window) is not None
+
+
 def _trailing_negation_in_clause(
     text: str, end: int, prefix: str = ""
 ) -> bool:
@@ -343,7 +360,9 @@ def _trailing_negation_in_clause(
         r"抽(?!血|烟|签|奖|查|身|空|时|动|屉|水))",
         follow,
     )
-    if recurrence is not None:
+    if recurrence is not None and not _recurrence_names_other(
+        follow, recurrence.start()
+    ):
         # 只有紧接复发类谓语、且与被否定短语同一症状才算复发；
         # 「又复查/又去上班/又过了」等无关「又」不撤销否定
         # （第一百三十五轮 [4][13]、「胸痛没有了，又咳嗽」不是胸痛复发
@@ -378,16 +397,10 @@ def _trailing_negation_in_clause(
             r"(?=\s*(?:[，。；;！？!?]|$))",
             follow,
         )
-        if generic is not None:
-            before_generic = follow[
-                max(0, generic.start() - 8):generic.start()
-            ]
-            if re.search(
-                r"(?:咳嗽|咳|喘|发烧|发热|头晕|头疼|头痛|恶心|呕吐|"
-                r"腹泻|拉稀|皮疹|瘙痒|心慌|心悸|气短)",
-                before_generic,
-            ) is None:
-                return False
+        if generic is not None and not _recurrence_names_other(
+            follow, generic.start()
+        ):
+            return False
     # 后续分句的持续症状同样撤销后置否定：「胸痛没有了」是过去时，
     # 「现在还是疼/还在烧/疼得厉害」是当前症状
     # （第一百三十七轮 [1]）
@@ -560,7 +573,11 @@ _STROKE_VARIANT_RE = re.compile(
     r"(?P<mouth>(?:口角|嘴角|嘴巴|嘴|脸)"
     r"(?P<mouth_gap>[^，。；,.!?！？\n]{0,5}?)(?:歪|偏斜|斜))"
     r"|(?P<limb>(?:半边身子|半身|一侧身子|半边身体|半个身子|半边手脚|"
-    r"一侧肢体|单侧肢体|一侧手脚|单侧手脚)"
+    r"一侧肢体|单侧肢体|一侧手脚|单侧手脚|"
+    # 左右侧写法：左侧肢体无力/右边身子发麻/左胳膊没力气
+    # （第一百七十一轮 [4]）
+    r"左侧肢体|右侧肢体|左侧手脚|右侧手脚|左边身子|右边身子|"
+    r"左胳膊|右胳膊)"
     r"(?P<limb_gap>[^，。；,.!?！？\n]{0,5}?)"
     # 口语描述词：无力/没力气/使不上劲/不听使唤（第一百七十轮 [1]）；
     # 「没有力气/不听使唤」自带否定字但这里是谓语而非间隔，不会被
@@ -1310,30 +1327,29 @@ def _non_pregnancy_bleeding_site(
         )
     )
     if not obstetric:
-        # 常见妊娠措辞（孕8周/怀孕/妊娠）即使写在上一分句，同样
-        # 按产科语境走「便/尿只有紧邻出血词才排除」的邻接判定，
-        # 「小便后粉色分泌物」是孕产期出血而「小便带血」仍是
-        # 泌尿部位（第一百六十九轮 [1]）
+        # 妊娠语境复用外层同一套证据：孕3个月/孕12+3/孕早期/孕晚期/
+        # 剖宫产术后/月子期间 等写法都要算产科语境，否则「小便后
+        # 见红」会被回退路径当泌尿部位（第一百七十一轮 [1]）。
+        # 档案病史里的家属分句已由 _active_medical_text 过滤，
+        # 这里不再按家属称谓整句丢弃（否则「我老婆怀孕32周，
+        # 小便后见红」「孕8周孩子发育挺好」都会漏报，
+        # 第一百七十一轮 [2][3]）
         source = re.sub(
-            r"(?:没有?|未|不是|排除)\s*怀孕", "", str(context or "")
+            r"(?:没有?|未|不是|排除|否认)\s*(?:怀孕|妊娠)",
+            "",
+            str(context or ""),
         )
-        # 家属分句里的怀孕/妊娠（我妈怀孕/老婆怀孕）不是患者本人的
-        # 产科语境（第一百七十轮 [12]）
-        source = "；".join(
-            clause
-            for clause in re.split(r"[，。；;,.!?！？\n]", source)
-            if not any(
-                marker in clause for marker in _FAMILY_HISTORY_MARKERS
-            )
-        )
+        # 停经口语含「妈」字，先归一为月经再判定
+        # （与 _active_medical_text 同口径，第一百七十一轮 [2]）
+        source = re.sub(r"没(?:有)?来(?:大姨妈|姨妈)", "没来月经", source)
         obstetric = bool(
-            re.search(
-                r"孕\s*[0-9一二三四五六七八九十]+\s*[周月]", source
-            )
+            PREGNANCY_WEEK_PATTERN.search(source)
             or any(
-                word in source
-                for word in ("怀孕", "妊娠", "早孕", "孕妈", "准妈妈")
+                _pregnancy_term_positive(source, term)
+                for term in PREGNANCY_TERMS
             )
+            or _CAESAREAN_RECENT_RE.search(source)
+            or _postpartum_recent_positive(source)
             # 近期停经/月经推迟同样是妊娠语境：小便后见红按孕产期
             # 出血处理（第一百七十轮 [11]）
             or _recent_amenorrhea_positive(source)
@@ -8096,6 +8112,12 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
                 # 否定词被匹配区吞掉：嘴角没歪/半边身子没有麻木/
                 # 说话不含糊不是红旗（第一百六十八轮 [4][10]）；
                 # 忍不住/不自主/无故不是否定（第一百六十九轮 [5]）
+                continue
+            if kind == "mouth" and re.search(
+                r"(?:气|笑|吓|惊|冻)", gap
+            ):
+                # 「脸都气歪了/笑歪了」是情绪夸张口语，不是面瘫
+                # （第一百七十一轮 [15]）
                 continue
             if label in matches:
                 continue
