@@ -5872,6 +5872,10 @@ const DRAFT_INPUT_MAX = 2000;
 //: loadDraft() 在输入框为空时分段注入
 //: （第一百五十九轮 [10]、第一百六十轮 [12][13][17]）
 const DRAFT_OVERFLOW_KEY = 'medix.draftOverflow';
+//: 用户是否刚把输入框整体清空（放弃隐藏的溢出草稿尾部）：
+//: flushDraftNow/reassignDraftToCurrentSession 据此同步清理溢出槽
+//: （第一百六十二轮 [14]）
+let draftOverflowAbandoned = false;
 
 function restoreDeletedDraftTexts(drafts) {
   if (!drafts.length) return true;
@@ -5898,6 +5902,7 @@ function restoreDeletedDraftTexts(drafts) {
           ? previousOverflow + '\n\n' + newTail
           : newTail
       );
+      draftOverflowAbandoned = false;
     } catch {
       // 隐私模式忽略
     }
@@ -22076,7 +22081,27 @@ async function send(question, composerSubmit = false) {
             : `${question}\n\n${pendingDraft}`;
         }
         if (restoredText.length > 2000) {
+          // 截断的尾部写回溢出槽，不能静默丢失
+          // （第一百六十二轮 [15]）
+          try {
+            const previousOverflow = safeSessionGet(
+              DRAFT_OVERFLOW_KEY
+            ) || '';
+            const overflowTail = restoredText.slice(2000);
+            safeSessionSet(
+              DRAFT_OVERFLOW_KEY,
+              previousOverflow
+                ? previousOverflow + '\n\n' + overflowTail
+                : overflowTail
+            );
+            draftOverflowAbandoned = false;
+          } catch {
+            // 隐私模式忽略
+          }
           restoredText = restoredText.slice(0, 2000);
+          setVitals(
+            'warn', '输入内容超过 2000 字，已截断，请确认后发送'
+          );
         }
         els.input.value = restoredText;
         detachedComposerText = restoredText;
@@ -22129,7 +22154,27 @@ async function send(question, composerSubmit = false) {
           : `${question}\n\n${pendingDraft}`;
       }
       if (restoredText.length > 2000) {
+        // 截断的尾部写回溢出槽，不能静默丢失
+        // （第一百六十二轮 [15]）
+        try {
+          const previousOverflow = safeSessionGet(
+            DRAFT_OVERFLOW_KEY
+          ) || '';
+          const overflowTail = restoredText.slice(2000);
+          safeSessionSet(
+            DRAFT_OVERFLOW_KEY,
+            previousOverflow
+              ? previousOverflow + '\n\n' + overflowTail
+              : overflowTail
+          );
+          draftOverflowAbandoned = false;
+        } catch {
+          // 隐私模式忽略
+        }
         restoredText = restoredText.slice(0, 2000);
+        setVitals(
+          'warn', '输入内容超过 2000 字，已截断，请确认后发送'
+        );
       }
       els.input.value = restoredText;
       detachedComposerText = restoredText;
@@ -24042,6 +24087,10 @@ function flushDraftNow() {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
+      if (draftOverflowAbandoned) {
+        safeSessionRemove(DRAFT_OVERFLOW_KEY);
+        draftOverflowAbandoned = false;
+      }
       return;
     }
     if (els.input.value.trim()) {
@@ -24062,6 +24111,10 @@ function flushDraftNow() {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
+      if (draftOverflowAbandoned) {
+        safeSessionRemove(DRAFT_OVERFLOW_KEY);
+        draftOverflowAbandoned = false;
+      }
       if (!busy && !sendInFlight && !launchSendQueued) {
         // 与 saveDraft 一致：只丢弃属于当前会话的在途记录；
         // 启动等待窗口内刚写入的在途主诉必须保留
@@ -24105,6 +24158,10 @@ function reassignDraftToCurrentSession() {
       safeSessionRemove(DRAFT_KEY);
       safeSessionRemove(DRAFT_OWNER_KEY);
       safeSessionRemove(DRAFT_PROFILE_KEY);
+      if (draftOverflowAbandoned) {
+        safeSessionRemove(DRAFT_OVERFLOW_KEY);
+        draftOverflowAbandoned = false;
+      }
     }
   } catch {
     // 忽略
@@ -25066,6 +25123,7 @@ function loadDraft() {
         // 隐私模式忽略
       }
       draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      draftOverflowAbandoned = false;
       setVitals('warn', '已恢复超出输入上限的草稿尾部');
       return;
     }
@@ -25302,6 +25360,9 @@ function toggleVoice() {
 
 els.input.addEventListener('input', () => {
   autoGrow();
+  // 用户清空输入即视为放弃隐藏的溢出草稿尾部；重新输入则取消
+  // （第一百六十二轮 [14]）
+  draftOverflowAbandoned = !els.input.value.trim();
   // 草稿档案同步更新：换档后立即输入并回车时，防抖里的旧档案
   // 归属不能把全新的问题误判成旧患者草稿
   try {

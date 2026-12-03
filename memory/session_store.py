@@ -1183,6 +1183,35 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             # 「每周5天每天2次」：每周天数乘每天次数
             # （第一百六十轮 [10]）
             return count / 7 * _daily_times(text)
+    weekday_day_range = re.search(
+        # 「每周5-6天/每周五到六天，每天2次」：天数区间取下限并
+        # 乘每天次数；中文数字写法必须先于 weekday_list
+        # （第一百六十一轮 [9]、第一百六十二轮 [6]）
+        r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*"
+        r"(?:[-~～—–−－至到])\s*"
+        r"([一二两三四五六七八九十\d]+)\s*天",
+        text,
+    )
+    if weekday_day_range:
+        first = _frequency_count(weekday_day_range.group(1))
+        second = _frequency_count(weekday_day_range.group(2))
+        candidates = [value for value in (first, second) if value]
+        if candidates:
+            return min(candidates) / 7 * _daily_times(text)
+    weekday_count_range = re.search(
+        # 「每周3-4次/每周三到四次」：次数区间取下限
+        # （第一百六十二轮 [6]）
+        r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*"
+        r"(?:[-~～—–−－至到])\s*"
+        r"([一二两三四五六七八九十\d]+)\s*次",
+        text,
+    )
+    if weekday_count_range:
+        first = _frequency_count(weekday_count_range.group(1))
+        second = _frequency_count(weekday_count_range.group(2))
+        candidates = [value for value in (first, second) if value]
+        if candidates:
+            return min(candidates) / 7
     weekday_concat = re.search(
         # 连写星期：每周一三五（第一百五十二轮 [15]）
         r"每(?:周|星期|礼拜)\s*"
@@ -1217,20 +1246,6 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             # 「每周一、三、五每天两次」：星期列表 × 每天次数
             # （第一百五十九轮 [9]）
             return len(set(weekdays)) / 7 * _daily_times(text)
-    weekday_day_range = re.search(
-        # 「每周5-6天，每天2次」：天数区间取下限并乘每天次数
-        # （第一百六十一轮 [9]）
-        r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*"
-        r"(?:[-~～—–−－至到])\s*"
-        r"([一二两三四五六七八九十\d]+)\s*天",
-        text,
-    )
-    if weekday_day_range:
-        first = _frequency_count(weekday_day_range.group(1))
-        second = _frequency_count(weekday_day_range.group(2))
-        candidates = [value for value in (first, second) if value]
-        if candidates:
-            return min(candidates) / 7 * _daily_times(text)
     weekly = re.search(
         r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)?\s*次?", text
     )
@@ -1318,6 +1333,35 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     if per_day:
         count = _frequency_count(per_day.group(1))
         return float(count) if count else None
+    parts_of_day = re.search(
+        # 「每日早中晚各一次/每日早晚各一次」：时段枚举即每日次数
+        # （第一百六十二轮 [7]）
+        r"每(?:日|天)\s*(早中晚|早中|早晚|中晚|晨晚|早晨晚上|三餐)"
+        r"\s*各?\s*([一二两三四五六七八九十\d]+)?\s*(?:次|服)",
+        text,
+    )
+    if parts_of_day:
+        slots_text = parts_of_day.group(1)
+        if slots_text == "三餐":
+            slots = 3
+        else:
+            slots = max(
+                1,
+                len({ch for ch in slots_text if ch in "早中晚晨"}),
+            )
+        per = _frequency_count(parts_of_day.group(2) or "") or 1
+        return float(slots * per)
+    bare_week_days = re.search(
+        # 裸「一周三天，每天两次」：每周 N 天 × 每天次数
+        # （第一百六十二轮 [13]）
+        r"(?:^|[^每\d一二两三四五六七八九十])\s*(?:一|1)\s*"
+        r"(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)\s*天",
+        text,
+    )
+    if bare_week_days:
+        count = _frequency_count(bare_week_days.group(1))
+        if count and 1 <= count <= 7:
+            return count / 7 * _daily_times(text)
     daily = re.search(
         # 「每日2-3次/每日两到三次」按区间下限计；en dash/减号同样
         # 是常见区间写法（第一百五十八轮 [10]、第一百五十九轮 [14]）；
@@ -11954,6 +11998,14 @@ class SessionStore:
                         if candidate not in moved
                         and candidate not in matched
                         and _soft_matches(candidate)
+                        # 只有被编辑过的存活行才是本行版本；未编辑的
+                        # 精确副本属于另一条备份行，不能靠软字段唯一
+                        # 抢先认领（第一百六十二轮 [12]）
+                        and _candidate_edited(candidate)
+                        and not _note_owned_by_other(candidate)
+                        and not _tail_prefers_sibling_any_content(
+                            candidate
+                        )
                     ]
                     if len(claimed_pool) == 1:
                         candidates = {claimed_pool[0]}
@@ -12285,6 +12337,11 @@ class SessionStore:
             raw_id <= 0
             and _candidate_edited(sole)
             and _candidate_content_matches_backup(sole)
+            # 同秒孪生「改挂+删除」：备注/尾字段归属另一条备份行的
+            # 候选不能先认领，否则被删记录的原内容永不补回
+            # （第一百六十二轮 [5]）
+            and not _note_owned_by_other(sole)
+            and not _tail_prefers_sibling_any_content(sole)
             and (
                 (
                     (tail_where is None or _tail_matches(sole))
