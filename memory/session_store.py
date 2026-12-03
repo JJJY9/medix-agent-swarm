@@ -11276,7 +11276,10 @@ class SessionStore:
                 return _ambiguous()
             if deferred_candidate is not None and (
                 (
-                    raw_id > 0
+                    # 合成负键（无 id/重复主键去重行）同样可以认领被
+                    # 本地编辑的存活行：否则完成提醒/停用药重导会补插
+                    # 编辑前旧副本（第一百六十九轮 [6]）
+                    raw_id != 0
                     and not _note_owned_by_other(deferred_candidate)
                     and (
                         tail_where is None
@@ -16846,6 +16849,14 @@ class SessionStore:
                 IMPORT_LIST_LIMITS["reminders"], "reminders",
             )
             if isinstance(raw_reminders, list):
+                # 本轮导入开始前的最大提醒 id：「上次补插的副本」必须
+                # 在这一轮之前就存在，否则同一文件里的 N 条相同重复
+                # 主键行会互相吞掉（第一百六十九轮 [11]）
+                reminder_pre_max_id = int(
+                    self._conn.execute(
+                        "SELECT COALESCE(MAX(id), 0) FROM reminders"
+                    ).fetchone()[0]
+                )
                 reminder_group_sizes = self._identity_group_sizes(
                     reminder_valid_rows,
                     IMPORT_LIST_LIMITS["reminders"],
@@ -17835,10 +17846,12 @@ class SessionStore:
                                 " JOIN reminders r"
                                 " ON s.key = 'import_raw_origin:reminders:'"
                                 " || r.id"
-                                " WHERE s.value LIKE ? LIMIT 1",
+                                " WHERE s.value LIKE ?"
+                                " AND r.id <= ? LIMIT 1",
                                 (
                                     "%:"
                                     + str(_synthetic_backup_id(raw)),
+                                    reminder_pre_max_id,
                                 ),
                             ).fetchone()
                             if synth_hit is not None:
@@ -18954,6 +18967,72 @@ class SessionStore:
                 " OR followup_appointment_id IN ("
                 "SELECT id FROM appointments WHERE status = 'cancelled'))"
             )
+
+            # 半挂接（fa=0 但 fr 指向脱钩 pending）的就诊：同日自动
+            # 复诊预约已完成时提醒失去意义（已取消的预约仍可恢复并
+            # 接管该提醒，r83/r84 契约，导入时保留）。按
+            # owner_visit_id/备注标记解析预约并要求日期一致，避免
+            # 复诊已改期时误删合法提醒（第一百六十九轮 [7]）
+            half_linked_rows = self._conn.execute(
+                "SELECT v.id, v.profile, v.next_followup_date,"
+                " v.followup_reminder_id, r.due_at"
+                " FROM visit_records v"
+                " JOIN reminders r ON r.id = v.followup_reminder_id"
+                " WHERE v.followup_appointment_id = 0"
+                "   AND v.followup_reminder_id != 0"
+                "   AND r.done = 0 AND r.appointment_id = 0"
+                # 被多条就诊共享的复诊提醒不能因单条就诊删除
+                # （r85/r167 契约）
+                "   AND NOT EXISTS ("
+                "    SELECT 1 FROM visit_records w"
+                "    WHERE w.followup_reminder_id = r.id"
+                "      AND w.id != v.id"
+                "   )"
+            ).fetchall()
+            for half_row in half_linked_rows:
+                visit_day = str(
+                    half_row["next_followup_date"] or ""
+                )[:10]
+                due_day = str(half_row["due_at"] or "")[:10]
+                appt_row = self._conn.execute(
+                    "SELECT id, status, scheduled_at FROM appointments"
+                    " WHERE profile = ?"
+                    "   AND status = 'completed'"
+                    "   AND (owner_visit_id = ?"
+                    "     OR (owner_visit_id = 0 AND note LIKE ?))"
+                    " ORDER BY id LIMIT 1",
+                    (
+                        str(half_row["profile"] or ""),
+                        int(half_row["id"]),
+                        f"%由就诊记录 #{int(half_row['id'])} 自动创建%",
+                    ),
+                ).fetchone()
+                if appt_row is None:
+                    continue
+                appt_day = str(appt_row["scheduled_at"] or "")[:10]
+                if not appt_day or (
+                    appt_day != visit_day and appt_day != due_day
+                ):
+                    # 复诊计划已改期：保留提醒
+                    continue
+                self._conn.execute(
+                    "DELETE FROM reminders WHERE id = ? AND done = 0"
+                    " AND appointment_id = 0",
+                    (int(half_row["followup_reminder_id"]),),
+                )
+                if str(appt_row["status"]) == "completed":
+                    self._conn.execute(
+                        "UPDATE visit_records"
+                        " SET followup_appointment_id = ?,"
+                        " followup_reminder_id = 0 WHERE id = ?",
+                        (int(appt_row["id"]), int(half_row["id"])),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE visit_records SET followup_reminder_id = 0"
+                        " WHERE id = ?",
+                        (int(half_row["id"]),),
+                    )
 
             # 就诊仍链接已完成预约时：脱钩 pending 提醒失去意义，
             # 不复诊就不该再提醒；保留预约链接作为历史，只清提醒
@@ -27365,9 +27444,10 @@ class SessionStore:
     ) -> Optional[Dict[str, Any]]:
         """接管就诊仍挂着的脱钩复诊提醒（导入恢复的半挂接状态）。
 
-        visit.followup_appointment_id=0 且 visit.followup_reminder_id
-        指向未完成、未附着预约的提醒时，「提醒」按钮不能再建第二条
-        （第一百六十七轮 [11]）。
+        visit.followup_appointment_id=0（或恰为本预约）且
+        visit.followup_reminder_id 指向未完成、未附着预约的提醒时,
+        「提醒」按钮不能再建第二条（第一百六十七轮 [11]、
+        第一百六十九轮 [12]）。
         """
         try:
             appt = self._conn.execute(
@@ -27387,7 +27467,10 @@ class SessionStore:
             row = self._conn.execute(
                 "SELECT r.id FROM visit_records v"
                 " JOIN reminders r ON r.id = v.followup_reminder_id"
-                " WHERE v.id = ? AND v.followup_appointment_id = 0"
+                # 就诊仍链接本预约（fa=A）同样可以接管其脱钩提醒：
+                # 该提醒本就是这次复诊的提醒（第一百六十九轮 [12]）
+                " WHERE v.id = ? AND (v.followup_appointment_id = 0"
+                "   OR v.followup_appointment_id = ?)"
                 " AND r.done = 0 AND r.appointment_id = 0"
                 " AND r.profile = ?"
                 # 被多条就诊共享的复诊提醒不是本预约专属，不能接管
@@ -27409,6 +27492,7 @@ class SessionStore:
                 " ORDER BY r.id LIMIT 1",
                 (
                     owner_visit_id,
+                    int(appointment_id),
                     profile,
                     int(appointment_id),
                     str(appt["scheduled_at"] or ""),
@@ -27417,6 +27501,53 @@ class SessionStore:
         except sqlite3.Error:
             return None
         if row is None:
+            # 预约已有自己的待办时，就诊仍挂着的同日脱钩提醒是重复项：
+            # 合并删除它，避免同一次复诊两条 pending 各自到期提醒
+            # （第一百六十九轮 [12]）
+            try:
+                dup = self._conn.execute(
+                    "SELECT r.id, v.id AS visit_id FROM visit_records v"
+                    " JOIN reminders r ON r.id = v.followup_reminder_id"
+                    " WHERE v.id = ? AND (v.followup_appointment_id = 0"
+                    "   OR v.followup_appointment_id = ?)"
+                    " AND r.done = 0 AND r.appointment_id = 0"
+                    " AND r.profile = ?"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM visit_records w"
+                    "  WHERE w.followup_reminder_id = r.id AND w.id != v.id"
+                    " )"
+                    " AND EXISTS ("
+                    "  SELECT 1 FROM reminders pr"
+                    "  WHERE pr.appointment_id = ? AND pr.done = 0"
+                    " )"
+                    " AND substr(?, 1, 10)"
+                    "   = substr(v.next_followup_date, 1, 10)"
+                    " ORDER BY r.id LIMIT 1",
+                    (
+                        owner_visit_id,
+                        int(appointment_id),
+                        profile,
+                        int(appointment_id),
+                        str(appt["scheduled_at"] or ""),
+                    ),
+                ).fetchone()
+            except sqlite3.Error:
+                return None
+            if dup is not None:
+                try:
+                    self._conn.execute(
+                        "DELETE FROM reminders WHERE id = ? AND done = 0"
+                        " AND appointment_id = 0",
+                        (int(dup["id"]),),
+                    )
+                    self._conn.execute(
+                        "UPDATE visit_records"
+                        " SET followup_reminder_id = 0 WHERE id = ?",
+                        (int(dup["visit_id"]),),
+                    )
+                    self._conn.commit()
+                except sqlite3.Error:
+                    return None
             return None
         reminder_id = int(row["id"])
         updates = ["appointment_id = ?", "updated_at = ?"]

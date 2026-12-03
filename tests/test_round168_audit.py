@@ -384,13 +384,17 @@ def test_web_overflow_slot_released_only_after_delete():
 
 # ---------------------------------------------------------------- [15]
 def test_family_attention_glucose_after_target_alert():
-    # 血糖提示排在个体化目标告警之后（第一百六十八轮 [15]）
+    # 血糖提示排在 warning 级个体化目标告警之后、info 级目标提示之前
+    # （第一百六十八轮 [15]；分级排序见第一百六十九轮 [10][13]）
     source = (
         ROOT / "api_server.py"
     ).read_text(encoding="utf-8")
-    assert source.index("if target_alert:") < source.index(
-        "if glucose_alert:"
+    warning_target = source.index(
+        'if target_alert and str('
     )
+    glucose = source.index("if glucose_alert:")
+    info_target = source.index("if target_alert:", glucose)
+    assert warning_target < glucose < info_target
 
 
 # ---------------------------------------------------------------- [16]

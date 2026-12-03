@@ -356,7 +356,15 @@ def test_delete_historical_appointment_keeps_reminder(tmp_path, status):
     try:
         st._now = lambda: T
         st.save_profile("妈妈", {})
-        st.import_data(copy.deepcopy(_followup_backup(status)))
+        backup = _followup_backup(status)
+        if status == "completed":
+            # 同日已完成的复诊在导入时清理脱钩 pending
+            # （第一百六十九轮 [7]）；这里用不同日的历史预约
+            # 验证删除历史预约本身不影响复诊提醒
+            backup["appointments"][0]["scheduled_at"] = (
+                "2026-11-01T09:00"
+            )
+        st.import_data(copy.deepcopy(backup))
         row = st._conn.execute(
             "SELECT id FROM appointments"
         ).fetchone()
