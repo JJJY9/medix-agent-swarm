@@ -289,8 +289,7 @@ def test_web_restore_composer_saves_truncated_tail():
         source.index("function restoreComposer(question)"):
         source.index("function restoreComposer(question)") + 1500
     ]
-    assert "DRAFT_OVERFLOW_KEY" in block
-    assert "merged.slice(limit)" in block
+    assert "appendDraftOverflow(merged.slice(limit))" in block
 
 
 def test_web_cleared_input_discards_overflow():

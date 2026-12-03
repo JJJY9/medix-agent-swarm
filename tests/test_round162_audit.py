@@ -302,7 +302,8 @@ def test_web_send_takeover_saves_truncated_tail():
     start = source.index("async function send(")
     block = source[start:start + 30000]
     assert block.count("restoredText.slice(2000)") >= 2
-    assert block.count("DRAFT_OVERFLOW_KEY") >= 2
+    # 第一百六十五轮 [14] 起尾部写入收敛到 appendDraftOverflow
+    assert block.count("appendDraftOverflow(") >= 2
     assert block.count(
         "输入内容超过 2000 字，已截断，请确认后发送"
     ) >= 2

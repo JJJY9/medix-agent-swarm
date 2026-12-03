@@ -328,8 +328,8 @@ def test_web_overflow_uses_session_storage_and_appends():
         source.index("function restoreDeletedDraftTexts"):
         source.index("async function deleteHistory")
     ]
-    assert "safeSessionGet(" in restore
-    assert "previousOverflow" in restore
+    # 第一百六十五轮 [14] 起追加写入收敛到 appendDraftOverflow
+    assert "appendDraftOverflow(" in restore
     assert "safeStorageSet(" not in restore
     assert "safeStorageGet(" not in restore
 
@@ -340,11 +340,11 @@ def test_web_overflow_restore_is_chunked():
     source = _app_js()
     load = source[
         source.index("function loadDraft()"):
-        source.index("function loadDraft()") + 1800
+        source.index("function loadDraft()") + 3000
     ]
-    assert "overflow.slice(0, DRAFT_INPUT_MAX)" in load
-    assert "overflow.slice(DRAFT_INPUT_MAX)" in load
-    assert "safeSessionSet(DRAFT_OVERFLOW_KEY, overflowRest)" in load
+    assert "overflow.text.slice(0, DRAFT_INPUT_MAX)" in load
+    assert "overflow.text.slice(DRAFT_INPUT_MAX)" in load
+    assert "writeDraftOverflow(overflowRest)" in load
 
 
 # ---------------------------------------------------------------- [14]

@@ -472,6 +472,8 @@ def test_frontend_round64_guards():
     assert "draftProfileMemory = profile;" in source
     assert "safeSessionSet(DRAFT_PROFILE_KEY, profile);" in source
     # 恢复把档案清空时同样拦截（submitProfile 非空即比较）
-    assert "if (submitProfile && submitProfile !== sendProfile)" in source
+    # 第一百六十五轮 [15] 起等号守卫带档案改名别名解析
+    assert "submitProfile !== sendProfile" in source
+    assert "profilesAliasEqual(submitProfile, sendProfile)" in source
     # 附件完整性检查带档案过滤
     assert "/api/attachments/integrity?profile=" in source

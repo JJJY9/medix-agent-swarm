@@ -5877,6 +5877,55 @@ const DRAFT_OVERFLOW_KEY = 'medix.draftOverflow';
 //: （第一百六十二轮 [14]）
 let draftOverflowAbandoned = false;
 
+function writeDraftOverflow(overflowText) {
+  // 溢出槽带上草稿所属会话与档案：患者 A 的截断尾部不能在患者 B
+  // 的会话页复活并按 B 档案提交（第一百六十五轮 [14]）
+  try {
+    safeSessionSet(DRAFT_OVERFLOW_KEY, JSON.stringify({
+      text: String(overflowText || ''),
+      owner: pendingSessionReset ? '' : (sessionId || ''),
+      profile: draftProfileSnapshot() || '',
+    }));
+  } catch {
+    // 隐私模式忽略
+  }
+}
+
+function readDraftOverflow() {
+  // 返回 {text, owner, profile}；兼容旧格式纯文本（按无归属处理）
+  try {
+    const raw = safeSessionGet(DRAFT_OVERFLOW_KEY);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (
+        parsed && typeof parsed === 'object'
+        && typeof parsed.text === 'string'
+      ) {
+        return {
+          text: parsed.text,
+          owner: String(parsed.owner || ''),
+          profile: String(parsed.profile || ''),
+        };
+      }
+    } catch {
+      // 旧格式纯文本
+    }
+    return { text: raw, owner: '', profile: '' };
+  } catch {
+    return null;
+  }
+}
+
+function appendDraftOverflow(overflowTail) {
+  const previous = readDraftOverflow();
+  const previousText = previous && previous.text ? previous.text : '';
+  writeDraftOverflow(
+    previousText ? previousText + '\n\n' + overflowTail : overflowTail
+  );
+  draftOverflowAbandoned = false;
+}
+
 function restoreDeletedDraftTexts(drafts) {
   if (!drafts.length) return true;
   const joined = drafts.map((draft) => draft.text).join('\n\n');
@@ -5892,17 +5941,9 @@ function restoreDeletedDraftTexts(drafts) {
     // 入口可消费，不能作为唯一副本
     // （第一百五十九轮 [10]、第一百六十轮 [12][13]）
     try {
-      const previousOverflow = safeSessionGet(
-        DRAFT_OVERFLOW_KEY
-      ) || '';
-      const newTail = merged.slice(DRAFT_INPUT_MAX);
-      safeSessionSet(
-        DRAFT_OVERFLOW_KEY,
-        previousOverflow
-          ? previousOverflow + '\n\n' + newTail
-          : newTail
-      );
-      draftOverflowAbandoned = false;
+      // 追加而非覆盖，避免后一次超限静默丢弃上一次已保存的尾部；
+      // 溢出槽带会话/档案归属（第一百六十五轮 [14]）
+      appendDraftOverflow(merged.slice(DRAFT_INPUT_MAX));
     } catch {
       // 隐私模式忽略
     }
@@ -21998,6 +22039,9 @@ async function send(question, composerSubmit = false) {
       )
       && draftProfile
       && draftProfile !== currentProfile
+      // 旧名/新名是同一患者：重命名竞态不能把草稿拦死
+      // （第一百六十五轮 [15]）
+      && !profilesAliasEqual(draftProfile, currentProfile)
     ) {
       window.alert(
         `输入框内容属于档案「${draftProfile}」，`
@@ -22094,17 +22138,7 @@ async function send(question, composerSubmit = false) {
           // 截断的尾部写回溢出槽，不能静默丢失
           // （第一百六十二轮 [15]）
           try {
-            const previousOverflow = safeSessionGet(
-              DRAFT_OVERFLOW_KEY
-            ) || '';
-            const overflowTail = restoredText.slice(2000);
-            safeSessionSet(
-              DRAFT_OVERFLOW_KEY,
-              previousOverflow
-                ? previousOverflow + '\n\n' + overflowTail
-                : overflowTail
-            );
-            draftOverflowAbandoned = false;
+            appendDraftOverflow(restoredText.slice(2000));
           } catch {
             // 隐私模式忽略
           }
@@ -22168,17 +22202,7 @@ async function send(question, composerSubmit = false) {
         // 截断的尾部写回溢出槽，不能静默丢失
         // （第一百六十二轮 [15]）
         try {
-          const previousOverflow = safeSessionGet(
-            DRAFT_OVERFLOW_KEY
-          ) || '';
-          const overflowTail = restoredText.slice(2000);
-          safeSessionSet(
-            DRAFT_OVERFLOW_KEY,
-            previousOverflow
-              ? previousOverflow + '\n\n' + overflowTail
-              : overflowTail
-          );
-          draftOverflowAbandoned = false;
+          appendDraftOverflow(restoredText.slice(2000));
         } catch {
           // 隐私模式忽略
         }
@@ -22306,7 +22330,13 @@ async function send(question, composerSubmit = false) {
   // 时下拉为空而 sendProfile 走存储回退，两者本就不等，不能当成
   // 换档（第一百一十二轮 [10]）
   const selectProfileAtSend = els.profileSelect.value || '';
-  if (submitProfile && submitProfile !== sendProfile) {
+  if (
+    submitProfile
+    && submitProfile !== sendProfile
+    // 重命名竞态：旧名与新名是同一患者，不按换档中止
+    // （第一百六十五轮 [15]）
+    && !profilesAliasEqual(submitProfile, sendProfile)
+  ) {
     // 主诉是在另一患者档案下输入的，恢复出的会话绑定不同档案
     //（或未绑定档案、被清空）：不能静默改挂，按草稿冲突把主诉
     // 放回并提示确认
@@ -22409,6 +22439,9 @@ async function send(question, composerSubmit = false) {
       || (
         selectNow !== selectProfileAtSend
         && selectNow !== (sendProfile || '')
+        // 重命名竞态：下拉从旧名切到新名不是用户换档
+        // （第一百六十五轮 [15]）
+        && !profilesAliasEqual(selectNow, selectProfileAtSend)
       )
     ) {
       throw Object.assign(
@@ -23621,6 +23654,10 @@ async function renamePatientProfile() {
     // 会因档案名不符把整段主诉静默丢弃
     updateInflightQuestionProfile(name, data.name);
     updateDraftProfile(name, data.name);
+    // 重命名竞态：改名落定后旧名按新名解析（第一百六十五轮 [15]）
+    if (data.name) {
+      profileAliasPairs[name] = String(data.name);
+    }
     // 通知档案刷新使用新名字，避免「旧名字已不存在」清空表单；
     // 标记携带发起时的选择序号（第一百二十九轮 [12]、第一百三十轮 [11]）
     pendingRenamedProfile = data.name;
@@ -24232,6 +24269,11 @@ function clearDraft() {
     safeSessionRemove(DRAFT_OWNER_KEY);
     safeSessionRemove(DRAFT_PROFILE_KEY);
     safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+    // 溢出尾部属于被清掉的草稿：跨属主暂存只保留正文，不能让
+    // 患者 A 的尾部留在槽里等患者 B 的会话复活
+    // （第一百六十五轮 [14]）
+    safeSessionRemove(DRAFT_OVERFLOW_KEY);
+    draftOverflowAbandoned = false;
   } catch {
     // 忽略
   }
@@ -24432,16 +24474,7 @@ ${current}`;
     // 被截掉的尾部不能只留在这一次赋值里：写回溢出槽，之后
     // loadDraft 还能分段恢复（第一百六十一轮 [11]）
     try {
-      const previousOverflow = safeSessionGet(
-        DRAFT_OVERFLOW_KEY
-      ) || '';
-      const overflowTail = merged.slice(limit);
-      safeSessionSet(
-        DRAFT_OVERFLOW_KEY,
-        previousOverflow
-          ? previousOverflow + '\n\n' + overflowTail
-          : overflowTail
-      );
+      appendDraftOverflow(merged.slice(limit));
     } catch {
       // 隐私模式忽略
     }
@@ -24454,18 +24487,43 @@ ${current}`;
   return true;
 }
 
+//: 前端侧档案改名映射（旧名 → 新名）：重命名与在途发送竞态时，
+//: 旧档案名按新名解析，避免跨档案守卫把草稿永久卡死
+//: （第一百六十五轮 [15]）
+const profileAliasPairs = Object.create(null);
+
+function resolveProfileAliasName(name) {
+  let value = String(name || '');
+  for (let i = 0; i < 4; i += 1) {
+    const next = profileAliasPairs[value];
+    if (!next || next === value) break;
+    value = String(next);
+  }
+  return value;
+}
+
+function profilesAliasEqual(left, right) {
+  const resolvedLeft = resolveProfileAliasName(left);
+  const resolvedRight = resolveProfileAliasName(right);
+  return Boolean(resolvedLeft) && resolvedLeft === resolvedRight;
+}
+
 function preserveDraftProfile(profile, text) {
   // restoreComposer 触发的 saveDraft 会用当前档案重写草稿归属：
   // 稍后把发送时的档案写回，换档/改名后旧患者的主诉仍会被拦截
   if (!profile) return;
+  // 重命名竞态里提交快照仍是旧名：按新名写回，避免把已不存在的
+  // 旧档案名写进草稿归属、让跨档案守卫永久拦截
+  // （第一百六十五轮 [15]）
+  profile = resolveProfileAliasName(profile);
   // 合并前已有另一档案的草稿归属：输入框里混有上一位患者的文本，
   // 不能整体改挂成本轮档案，否则跨患者拦截会在下一次回车失效
   // （第九十轮 [13]）
   let existingOwner = '';
   try {
-    existingOwner = String(
+    existingOwner = resolveProfileAliasName(String(
       draftProfileMemory || safeSessionGet(DRAFT_PROFILE_KEY) || ''
-    );
+    ));
   } catch {
     existingOwner = '';
   }
@@ -25151,28 +25209,43 @@ let deferredCrossOwnerDraft = null;
 function loadDraft() {
   try {
     const draft = safeSessionGet(DRAFT_KEY);
-    const overflow = safeSessionGet(DRAFT_OVERFLOW_KEY);
+    const overflow = readDraftOverflow();
     if (
       overflow
+      && overflow.text
       && !draft
       && !els.input.value.trim()
+      // 溢出尾部只恢复给无归属或当前会话：患者 A 的截断尾部不能
+      // 在患者 B 的会话页复活并按 B 档案提交
+      // （第一百六十五轮 [14]）
+      && (!overflow.owner || overflow.owner === (sessionId || ''))
     ) {
       // 删除会话时超出 2000 字上限的尾部草稿：只注入前 2000 字，
       // 其余写回溢出槽，避免发送 422 后被 restoreComposer 截断
       // 永久丢失；按未归属草稿要求确认
       // （第一百五十九轮 [10]、第一百六十轮 [12]）
-      const overflowHead = overflow.slice(0, DRAFT_INPUT_MAX);
-      const overflowRest = overflow.slice(DRAFT_INPUT_MAX);
+      const overflowHead = overflow.text.slice(0, DRAFT_INPUT_MAX);
+      const overflowRest = overflow.text.slice(DRAFT_INPUT_MAX);
       els.input.value = overflowHead;
       autoGrow();
       if (overflowRest) {
-        safeSessionSet(DRAFT_OVERFLOW_KEY, overflowRest);
+        writeDraftOverflow(overflowRest);
       } else {
         safeSessionRemove(DRAFT_OVERFLOW_KEY);
       }
       try {
+        // 原档案与当前档案不同时按混合草稿硬拦截，而不是仅按
+        // 未归属确认（第一百六十五轮 [14]）
+        const overflowProfile = String(overflow.profile || '');
+        const currentProfile = (
+          activeProfileName || readStoredProfile() || ''
+        );
         safeSessionSet(
-          DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE
+          DRAFT_PROFILE_KEY,
+          overflowProfile && currentProfile
+            && overflowProfile !== currentProfile
+            ? '__mixed_draft__'
+            : UNASSIGNED_DRAFT_PROFILE
         );
       } catch {
         // 隐私模式忽略
