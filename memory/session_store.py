@@ -1033,6 +1033,26 @@ def _frequency_count(token: str) -> Optional[int]:
     return _CN_DIGITS.get(token)
 
 
+def _daily_times(text: str) -> float:
+    """频次文本中「每天/每日N次」的每日次数（区间取下限），缺省 1。"""
+    match = re.search(
+        r"每(?:日|天)\s*([一二两三四五六七八九十\d]+)?"
+        r"\s*(?:[-~～—–−－至到]\s*([一二两三四五六七八九十\d]+))?"
+        r"\s*次",
+        str(text or ""),
+    )
+    if match is None:
+        return 1.0
+    count = _frequency_count(match.group(1) or "")
+    if not count:
+        return 1.0
+    if match.group(2):
+        second = _frequency_count(match.group(2))
+        if second:
+            count = min(count, second)
+    return float(count)
+
+
 def _weekday_index(token: str) -> int:
     """星期字/数字转 1-7（周一到周日）；无法识别时返回 0。"""
     token = str(token or "").strip()
@@ -1130,14 +1150,7 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         if start and end and end >= start:
             # 「每周一至周五每天两次」：区间天数 × 每天次数
             # （第一百五十八轮 [11]）
-            per_day = 1
-            daily_times = re.search(
-                r"每(?:日|天)\s*([一二两三四五六七八九十\d]+)\s*次",
-                text,
-            )
-            if daily_times is not None:
-                per_day = _frequency_count(daily_times.group(1)) or 1
-            return (end - start + 1) / 7 * per_day
+            return (end - start + 1) / 7 * _daily_times(text)
     weekday_number_list = re.search(
         # 数字星期列表：每周1、3、5（第一百五十一轮 [11]）
         r"每(?:周|星期|礼拜)\s*"
@@ -1175,7 +1188,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             r"[一二三四五六日天]", weekday_concat.group(1)
         )
         if weekdays:
-            return len(set(weekdays)) / 7
+            # 「每周一三五每天两次」：星期天数 × 每天次数
+            # （第一百五十九轮 [9]）
+            return len(set(weekdays)) / 7 * _daily_times(text)
     weekday_list = re.search(
         r"每(?:周|星期|礼拜)\s*"
         r"((?:周|星期|礼拜)?\s*[一二三四五六日天](?:[\s、，,和及]+"
@@ -1190,7 +1205,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         if weekdays and (
             len(weekdays) >= 2 or not weekday_list.group(2)
         ):
-            return len(weekdays) / 7
+            # 「每周一、三、五每天两次」：星期列表 × 每天次数
+            # （第一百五十九轮 [9]）
+            return len(weekdays) / 7 * _daily_times(text)
     weekly = re.search(
         r"每(?:周|星期|礼拜)\s*([一二两三四五六七八九十\d]+)?\s*次?", text
     )
@@ -1232,14 +1249,22 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         count = _frequency_count(every_days.group(1))
         return 1 / count if count else None
     monthly = re.search(
-        r"每(?:个)?月\s*([一二两三四五六七八九十\d]+)?\s*次", text
+        # 「每月两次/每月2-3次」保留明确次数并按下限
+        # （第一百五十八轮 [11]、第一百五十九轮 [14]）
+        r"每(?:个)?月\s*([一二两三四五六七八九十\d]+)?"
+        r"\s*(?:[-~～—–−－至到]\s*([一二两三四五六七八九十\d]+))?"
+        r"\s*次",
+        text,
     )
     if re.search(r"每(?:个)?月", text):
-        # 「每月两次」按 2/30（第一百五十八轮 [11]）
         count = (
             _frequency_count(monthly.group(1) or "")
             if monthly is not None else None
         )
+        if monthly is not None and monthly.group(2):
+            second = _frequency_count(monthly.group(2))
+            if count and second:
+                count = min(count, second)
         return (count or 1) / 30
     per_day = re.search(
         r"([一二两三四五六七八九十\d]+)\s*次\s*/\s*(?:日|天)", text
@@ -1248,10 +1273,11 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         count = _frequency_count(per_day.group(1))
         return float(count) if count else None
     daily = re.search(
-        # 「每日2-3次/每日两到三次」按区间下限计（第一百五十八轮 [10]）
+        # 「每日2-3次/每日两到三次」按区间下限计；en dash/减号同样
+        # 是常见区间写法（第一百五十八轮 [10]、第一百五十九轮 [14]）
         r"(?:每(?:日|天|晚|早)|一日|一天|1日|1天)"
         r"\s*([一二两三四五六七八九十\d]+)?"
-        r"\s*(?:[-~～—－至到]\s*([一二两三四五六七八九十\d]+))?"
+        r"\s*(?:[-~～—–−－至到]\s*([一二两三四五六七八九十\d]+))?"
         r"\s*次",
         text,
     )
@@ -6506,6 +6532,13 @@ class SessionStore:
                     backup_profiles.get(other_id) or ""
                 ) != wanted:
                     continue
+                if not _other_backup_row_survives(
+                    other_id, exclude_local=candidate
+                ):
+                    # 兄弟备份行没有独立存活行：认领候选会让这条
+                    # 兄弟记录的内容永久缺失，本行按被删记录补插
+                    # （第一百五十九轮 [5]）
+                    continue
                 return True
             return False
 
@@ -9589,6 +9622,40 @@ class SessionStore:
                 # 直接认领，必须先满足档案约束
                 step1_clause = " AND " + match_where[0]
                 step1_params = tuple(match_where[1])
+            #: 主键对齐且行级来源就是本行：这行是本备份记录被本地
+            #: 编辑后的存活版本（内容/备注均可编辑）。启发式在备注
+            #: 与同秒孪生纠缠时会误判歧义并补插重复；行级来源是最强
+            #: 证据，编辑过的对齐行直接认领（第一百五十九轮 [8]）
+            for origin_local in _raw_origin_inverse().get(raw_id, ()):
+                if origin_local != raw_id:
+                    continue
+                try:
+                    aligned_row = self._conn.execute(
+                        f"SELECT id FROM {table} WHERE id = ? AND {where}",
+                        (origin_local, *values),
+                    ).fetchone()
+                except sqlite3.Error:
+                    aligned_row = None
+                if (
+                    aligned_row is None
+                    or origin_local in reserved
+                    or origin_local in moved
+                    or origin_local in matched
+                    or origin_local not in claimed
+                    or (
+                        pre_existing_ids is not None
+                        and origin_local not in pre_existing_ids
+                    )
+                    or not _candidate_edited(origin_local)
+                    # 尾签名唯一的同秒组启发式足以区分归属，沿用既有
+                    # 契约（round142/146 等）；仅当尾签名打平、启发式
+                    # 无法区分时由行级来源直认领（第一百五十九轮 [8]）
+                    or _tail_signature_unique_for_row(raw_id)
+                ):
+                    continue
+                claimed_aligned = _claim(origin_local)
+                if claimed_aligned is not None:
+                    return claimed_aligned
             for origin_local in _raw_origin_inverse().get(raw_id, ()):
                 # 行级来源记录是比启发式更强的归属证据：由本备份行
                 # 创建的本地存活行直接认领（含编辑/主键漂移后的
@@ -9607,9 +9674,8 @@ class SessionStore:
                 origin_candidate = int(origin_row["id"])
                 if origin_candidate == raw_id:
                     # 主键对齐时沿用既有启发式契约（round84/104/107/
-                    # 146/147 等）；行级来源只用于解决主键漂移后的
-                    # 归属，避免改变对齐场景的「宁重复勿丢」语义
-                    # （第一百五十二轮 [3][11]）
+                    # 146/147 等）；编辑过的对齐行已在上面按行级来源
+                    # 直接认领（第一百五十九轮 [8]）
                     continue
                 if (
                     origin_candidate in reserved
@@ -10652,8 +10718,7 @@ class SessionStore:
                     or candidate in matched
                     or candidate in reserved
                 ):
-                    continue
-                # 只处理跨档案改挂：同档案候选交给软字段/锚点分支，
+                    continue                # 只处理跨档案改挂：同档案候选交给软字段/锚点分支，
                 # 否则会把同秒不同内容的孪生编辑行误认领给本行
                 candidate_profile = str(row["profile"] or "")
                 if not row_profile or _normalize_profile_name(
@@ -10661,6 +10726,17 @@ class SessionStore:
                 ) == _normalize_profile_name(row_profile):
                     continue
                 if not _candidate_edited(candidate):
+                    continue
+                candidate_origin = _row_raw_origin(candidate)
+                if (
+                    candidate_origin is not None
+                    and candidate_origin != raw_id
+                    and candidate_origin in (backup_ids or ())
+                    and candidate_origin not in seen_raw_ids
+                ):
+                    # 候选由本备份另一条尚未处理的记录创建：它是那条
+                    # 记录改挂后的存活行，留给它自己认领
+                    # （第一百五十九轮 [5]）
                     continue
                 if _candidate_from_other_backup(candidate):
                     # 候选由另一份备份创建：它是那份备份记录的存活
