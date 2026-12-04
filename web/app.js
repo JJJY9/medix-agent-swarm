@@ -5796,6 +5796,19 @@ function clearDeletedSession(id, notice = '') {
   // 否则后续提问仍复用该编号，save_exchange 会按墓碑静默丢弃，
   // 界面却照常流式显示答案（token 照常消耗）。
   if (!id || sessionId !== id) return false;
+  // 墓碑删除同样回收本标签页的暂存草稿与溢出尾部：它们是唯一
+  // 副本，之后再无法打开该会话注入（第一百七十三轮 [15]）
+  try {
+    const overflowBefore = safeSessionGet(DRAFT_OVERFLOW_KEY);
+    const tombstoneDrafts = collectSessionDraftTexts([id]);
+    if (tombstoneDrafts.length) {
+      restoreDeletedDraftTexts(tombstoneDrafts);
+    }
+    dropSessionDraftSlots([id]);
+    releaseDeletedOverflowSlot([id], overflowBefore);
+  } catch {
+    // 隐私模式忽略
+  }
   openSessionSeq += 1;
   sessionOpenInFlight = false;
   try {
@@ -25334,7 +25347,17 @@ function loadDraft() {
       els.input.value = overflowHead;
       autoGrow();
       if (overflowRest) {
-        writeDraftOverflow(overflowRest);
+        try {
+          // 保留原溢出槽的归属与档案：跨档案硬拦截的尾部不能被
+          // 改写成当前未归属草稿（第一百七十三轮 [11]）
+          safeSessionSet(DRAFT_OVERFLOW_KEY, JSON.stringify({
+            text: overflowRest,
+            owner: String(overflow.owner || ''),
+            profile: String(overflow.profile || ''),
+          }));
+        } catch {
+          // 隐私模式忽略
+        }
       } else {
         safeSessionRemove(DRAFT_OVERFLOW_KEY);
       }

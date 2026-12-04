@@ -344,7 +344,9 @@ def test_web_overflow_restore_is_chunked():
     ]
     assert "overflow.text.slice(0, DRAFT_INPUT_MAX)" in load
     assert "overflow.text.slice(DRAFT_INPUT_MAX)" in load
-    assert "writeDraftOverflow(overflowRest)" in load
+    # 尾部回写改为保留原归属的直写（第一百七十三轮 [11]）
+    assert "owner: String(overflow.owner || '')" in load
+    assert "profile: String(overflow.profile || '')" in load
 
 
 # ---------------------------------------------------------------- [14]

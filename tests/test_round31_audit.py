@@ -288,9 +288,11 @@ def test_open_session_clears_deleted_persisted_id():
     assert "error.sessionDeleted = true" in body
     # 清理逻辑抽到 clearDeletedSession，与启动/深链恢复路径共用
     assert "clearDeletedSession(" in body
+    # clearDeletedSession 随轮次增长（墓碑草稿回收见第一百七十三轮
+    # [15]），窗口放宽到 1600 仍限于同一函数
     helper = app_js[
         app_js.index("function clearDeletedSession("):
-        app_js.index("function clearDeletedSession(") + 900
+        app_js.index("function clearDeletedSession(") + 1600
     ]
     assert "clearPersistedSessionId(id)" in helper
 
