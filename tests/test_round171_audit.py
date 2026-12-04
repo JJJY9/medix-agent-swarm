@@ -217,8 +217,7 @@ def test_web_settle_draft_cancels_debounce():
             "function settleDraftForSession(") + 10)
     ]
     branch = settle[
-        settle.index("if (inflightReadTarget"
-                     " && inflightReadTarget === target) {"):
+        settle.index("inflightReadTarget === target"):
     ]
     assert "clearTimeout(draftTimer);" in branch
     assert branch.index("safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);") < (

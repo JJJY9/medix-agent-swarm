@@ -295,7 +295,8 @@ def test_web_inflight_marker_sets_unassigned():
     # （第一百五十五轮 [10][11]）
     source = _app_js()
     settle = source[source.index("function settleDraftForSession"):]
-    block = settle[:1600]
+    # 在途分支随轮次增长（第一百七十四轮 [17]），窗口放宽到 2200
+    block = settle[:2200]
     assert "inflightReadTarget === target" in block
     assert "UNASSIGNED_DRAFT_PROFILE" in block
 
@@ -377,11 +378,12 @@ def test_web_inflight_marker_bound_to_open_target():
         source.index("async function send("):
         source.index("async function send(") + 32000
     ]
-    assert "JSON.stringify({ target: openSessionTarget || '' })" in (
-        send_block
-    )
+    assert "target: openSessionTarget || ''," in send_block
+    # 在途标记同时记录提交文本，失败后继续编辑的草稿不被改挂
+    # （第一百七十四轮 [17]）
+    assert "text: els.input.value," in send_block
     settle = source[source.index("function settleDraftForSession"):]
-    assert "inflightReadTarget === target" in settle[:1600]
+    assert "inflightReadTarget === target" in settle[:2200]
 
 
 # ---------------------------------------------------------------- [16]
