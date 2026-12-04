@@ -242,7 +242,9 @@ def test_anchor_group_uses_canonical_time(store):
         float(r["value1"]) for r in store.list_metrics("妈妈", limit=100)
         if str(r.get("measured_at") or "").startswith("2026-11-01")
     )
-    assert values == [60.0, 61.0, 161.0]
+    # 被删读数补回、编辑读数由来源侧车认领，不再复活改前副本
+    # （第一百七十五轮 [6] 更新「宁重复勿丢」口径）
+    assert values == [60.0, 161.0]
 
 
 def test_reminder_invalid_advance_days_not_in_group(store):

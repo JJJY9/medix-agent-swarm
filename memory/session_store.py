@@ -128,6 +128,16 @@ def _import_origin_raw(item: Any) -> int:
         return raw_id
     return _synthetic_backup_id(item)
 
+
+def _like_escape(value: Any) -> str:
+    """SQL LIKE 模式转义：备份来源字段不可信，不能当通配符。"""
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
 #: 会诊标题取第一轮主诉的前 40 个字符
 MAX_TITLE_LENGTH = 40
 #: 历史列表里展示的答复预览长度
@@ -1521,9 +1531,9 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         # （第一百七十二轮 [10]、第一百七十三轮 [9]）
         r"(?:每日|每天|一日|1日|1天)\s*"
         r"([一二两三四五六七八九十\d]+)\s*(?:餐|顿)\s*"
-        r"(?:饭)?\s*[前后]?\s*[，,]?\s*(?:各|每次)?\s*"
-        r"([一二两三四五六七八九十\d]+)?\s*"
-        r"((?:次|片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg|g))",
+        r"(?:饭)?\s*[前后]?\s*[，,]?\s*(?:各|每次|每餐|每顿)?\s*"
+        r"([一二两三四五六七八九十半\d]+)?\s*"
+        r"((?:次|服|片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg|g))",
         text,
     )
     if meals:
@@ -1543,10 +1553,11 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         # 分服写法必须有每日锚点：『发热时分两次服』是按需用药的
         # 条件式说明，不是每日两次（第一百七十三轮 [10]）
         split_dose = re.search(
-            # 「每日一剂，分三次服/一日量分三次服用」：分服次数即
-            # 每日次数，否则三分之一服药会显示 100% 依从
-            # （第一百七十二轮 [10]）
-            r"分\s*([一二两三四五六七八九十\d]+)\s*次\s*"
+            # 「每日一剂，分三次服/一日量分三次服/分早晚两次服/
+            # 分早中晚三次服」：分服次数即每日次数
+            # （第一百七十二轮 [10]、第一百七十五轮 [14]）
+            r"分\s*(?:早中晚|早中|早晚|中晚|晨晚)?\s*"
+            r"([一二两三四五六七八九十\d]+)\s*次\s*"
             r"(?:服|服用|吃|口服)?",
             text,
         )
@@ -1554,6 +1565,22 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         split_count = _frequency_count(split_dose.group(1))
         if split_count and 1 <= split_count <= 6:
             return float(split_count)
+    total_dose = re.search(
+        # 「每日3片，每次1片」：总量 ÷ 每次剂量 = 每日服药次数
+        # （第一百七十五轮 [14]）
+        r"(?:每日|每天|一日|1日|1天)\s*"
+        r"([一二两三四五六七八九十\d]+)\s*"
+        r"(?:片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg)"
+        r"\s*[，,、]?\s*(?:每次|各)\s*"
+        r"([一二两三四五六七八九十\d]+)\s*"
+        r"(?:片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg)",
+        text,
+    )
+    if total_dose:
+        total_count = _frequency_count(total_dose.group(1))
+        per_count = _frequency_count(total_dose.group(2))
+        if total_count and per_count and per_count > 0:
+            return total_count / per_count
     if re.search(r"每日|每天|每晚|每早|一日|睡前|晨起", text):
         return 1.0
     return None
@@ -13991,20 +14018,11 @@ class SessionStore:
                                 " JOIN health_metrics r ON s.key ="
                                 " 'import_raw_origin:health_metrics:'"
                                 " || r.id"
-                                " WHERE s.value LIKE ? LIMIT 2",
-                                (metric_origin_key,),
+                                " WHERE s.value LIKE ? ESCAPE '\\'"
+                                " LIMIT 2",
+                                (_like_escape(metric_origin_key),),
                             ).fetchall()
-                            if (
-                                len(metric_origin_hits) == 1
-                                and metric_inserted_groups.get(
-                                    (
-                                        normalized["profile"],
-                                        normalized["metric"],
-                                        created_key,
-                                    ),
-                                    0,
-                                ) == 0
-                            ):
+                            if len(metric_origin_hits) == 1:
                                 existing_metric_id = int(
                                     metric_origin_hits[0]["id"]
                                 )
@@ -14330,6 +14348,39 @@ class SessionStore:
                                 normalized["note"],
                             ),
                         ).fetchone()
+                    if not exists and created_key:
+                        # 身份匹配未认领但行级来源侧车唯一指向本行
+                        # （记录时间/严重度均被本地编辑）：认领存活
+                        # 症状，不再补插改前旧副本；LIKE 模式已转义
+                        # （第一百七十五轮 [7][11]）
+                        symptom_origin_scope = str(
+                            getattr(self, "_origin_scope", "")
+                            or (
+                                getattr(
+                                    self,
+                                    "_import_provenance",
+                                    None,
+                                ) or {}
+                            ).get("source")
+                            or ""
+                        )
+                        symptom_origin_key = (
+                            symptom_origin_scope
+                            + ":"
+                            + str(_import_raw_id(raw))
+                            if symptom_origin_scope
+                            else "%:" + str(_import_raw_id(raw))
+                        )
+                        symptom_origin_hits = self._conn.execute(
+                            "SELECT r.id FROM app_state s"
+                            " JOIN symptoms r ON s.key ="
+                            " 'import_raw_origin:symptoms:' || r.id"
+                            " WHERE s.value LIKE ? ESCAPE '\\'"
+                            " LIMIT 2",
+                            (_like_escape(symptom_origin_key),),
+                        ).fetchall()
+                        if len(symptom_origin_hits) == 1:
+                            exists = True
                     if exists:
                         continue
                     cursor = self._conn.execute(
@@ -19289,6 +19340,77 @@ class SessionStore:
                 " OR followup_appointment_id IN ("
                 "SELECT id FROM appointments WHERE status = 'cancelled'))"
             )
+
+            # 自动复诊预约副本补回后必须有待办：就诊已链接、预约待
+            # 就诊却没有任何未完成提醒时按复诊日补一条（尊重「不再
+            # 提醒」墓碑）（第一百七十五轮 [8]）
+            orphan_followups = self._conn.execute(
+                "SELECT a.id AS appt_id, a.title AS title,"
+                " a.scheduled_at AS scheduled_at,"
+                " a.department AS department, a.doctor AS doctor"
+                " FROM appointments a"
+                " JOIN visit_records v"
+                "   ON v.followup_appointment_id = a.id"
+                " WHERE a.status = 'upcoming'"
+                "   AND a.note LIKE '%由就诊记录 #%自动创建%'"
+                "   AND v.followup_reminder_id = 0"
+                "   AND NOT EXISTS (SELECT 1 FROM reminders r"
+                "     WHERE r.appointment_id = a.id AND r.done = 0)"
+            ).fetchall()
+            for follow in orphan_followups:
+                follow_id = int(follow["appt_id"])
+                tomb = self._conn.execute(
+                    "SELECT 1 FROM app_state WHERE key = ?",
+                    (f"reminder_deleted_{follow_id}",),
+                ).fetchone()
+                if tomb is not None:
+                    continue
+                follow_day = str(follow["scheduled_at"] or "")[:10]
+                if not follow_day:
+                    continue
+                follow_due = follow_day
+                try:
+                    follow_due = (
+                        datetime.strptime(
+                            follow_day, "%Y-%m-%d"
+                        ).date() - timedelta(days=1)
+                    ).strftime("%Y-%m-%d")
+                except ValueError:
+                    follow_due = follow_day
+                follow_note = " ".join(
+                    part
+                    for part in (
+                        f"复诊 {follow_day}",
+                        str(follow["department"] or "").strip(),
+                        str(follow["doctor"] or "").strip(),
+                    )
+                    if part
+                )[:300]
+                follow_cursor = self._conn.execute(
+                    "INSERT INTO reminders(title, note, due_at,"
+                    " session_id, profile, advance_days, repeat_days,"
+                    " repeat_until, repeats_from, medication_id,"
+                    " vaccination_id, appointment_id, done,"
+                    " created_at, updated_at)"
+                    " SELECT ?, ?, ?, '', profile, 0, 0, '', 0, 0, 0,"
+                    " ?, 0, ?, ? FROM appointments WHERE id = ?",
+                    (
+                        str(follow["title"] or "复诊")[:120],
+                        follow_note, follow_due, follow_id, now, now,
+                        follow_id,
+                    ),
+                )
+                # 就诊链接改指新提醒，避免仍指向旧日期共享提醒
+                if int(follow_cursor.lastrowid or 0) > 0:
+                    self._conn.execute(
+                        "UPDATE visit_records"
+                        " SET followup_reminder_id = ?"
+                        " WHERE followup_appointment_id = ?",
+                        (
+                            int(follow_cursor.lastrowid),
+                            follow_id,
+                        ),
+                    )
 
             # 同一就诊名下、与链接预约同日的多条归属自动预约只保留
             # 链接中的一条：旧备份遗留的重复预约剥离归属与标记，
