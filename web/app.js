@@ -6109,11 +6109,12 @@ function restoreDeletedDraftTexts(drafts) {
         : (targetProfile || '');
       const overflowOwner = pendingSessionReset ? '' : (sessionId || '');
       const previous = readDraftOverflow();
+      // 同属主（当前会话自己）的旧尾部一并保留：混合归属时也不能
+      // 丢掉同会话早先保存的尾部（第一百七十六轮 [13]）
       const previousText = (
         previous
         && previous.text
         && String(previous.owner || '') === overflowOwner
-        && String(previous.profile || '') === overflowProfile
       ) ? previous.text : '';
       safeSessionSet(DRAFT_OVERFLOW_KEY, JSON.stringify({
         text: previousText
@@ -6122,6 +6123,9 @@ function restoreDeletedDraftTexts(drafts) {
         owner: overflowOwner,
         profile: overflowProfile,
       }));
+      // 恢复流程写入的槽位不能继续沿用「已放弃」标记，否则
+      // pagehide 时会被当作用户放弃而删除（第一百七十六轮 [8][10]）
+      draftOverflowAbandoned = false;
     } catch {
       // 隐私模式忽略
     }
