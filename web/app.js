@@ -6037,18 +6037,12 @@ function restoreDeletedDraftTexts(drafts) {
     ? els.input.value.replace(/\s+$/, '') + '\n\n' + joined
     : joined;
   const clamped = merged.length > DRAFT_INPUT_MAX;
+  const overflowTail = clamped
+    ? merged.slice(DRAFT_INPUT_MAX)
+    : '';
   if (clamped) {
-    // 超出部分追加进可恢复的溢出槽（追加而非覆盖，避免后一次
-    // 超限静默丢弃上一次已保存的尾部）；被删会话的暂存槽没有
-    // 入口可消费，不能作为唯一副本
-    // （第一百五十九轮 [10]、第一百六十轮 [12][13]）
-    try {
-      // 追加而非覆盖，避免后一次超限静默丢弃上一次已保存的尾部；
-      // 溢出槽带会话/档案归属（第一百六十五轮 [14]）
-      appendDraftOverflow(merged.slice(DRAFT_INPUT_MAX));
-    } catch {
-      // 隐私模式忽略
-    }
+    // 超出部分稍后按解析出的档案归属写回溢出槽（第一百七十五轮
+    // [10]）：此处先截断输入框
     merged = merged.slice(0, DRAFT_INPUT_MAX);
   }
   els.input.value = merged;
@@ -6104,6 +6098,33 @@ function restoreDeletedDraftTexts(drafts) {
     }
   } catch {
     // 隐私模式忽略
+  }
+  if (clamped && overflowTail) {
+    // 溢出尾部按解析出的归属落盘：混合文本写混合哨兵，单一来源
+    // 写其真实档案，不能用当前输入框的草稿档案顶替
+    // （第一百七十五轮 [10]）
+    try {
+      const overflowProfile = mixed
+        ? '__mixed_draft__'
+        : (targetProfile || '');
+      const overflowOwner = pendingSessionReset ? '' : (sessionId || '');
+      const previous = readDraftOverflow();
+      const previousText = (
+        previous
+        && previous.text
+        && String(previous.owner || '') === overflowOwner
+        && String(previous.profile || '') === overflowProfile
+      ) ? previous.text : '';
+      safeSessionSet(DRAFT_OVERFLOW_KEY, JSON.stringify({
+        text: previousText
+          ? previousText + '\n\n' + overflowTail
+          : overflowTail,
+        owner: overflowOwner,
+        profile: overflowProfile,
+      }));
+    } catch {
+      // 隐私模式忽略
+    }
   }
   setVitals(
     'warn',

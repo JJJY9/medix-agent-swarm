@@ -364,13 +364,22 @@ def test_appointment_reminder_retargets_visit(tmp_path, monkeypatch):
             f"/api/appointments/{int(appt['id'])}/reminder"
         )
         assert resp.status_code == 200
-        assert resp.json().get("created") is True
-        new_id = int(resp.json()["reminder"]["id"])
+        # 导入收尾已为「已安排复诊却无待办」的自动预约补建提醒
+        # 并改指就诊链接（第一百七十五轮 [8]），按钮返回 created
+        # False 也算达成目标：断言就诊链接与预约待办一致
+        appointment_reminder = store._conn.execute(
+            "SELECT id FROM reminders WHERE appointment_id = ?"
+            " AND done = 0 ORDER BY id LIMIT 1",
+            (int(appt["id"]),),
+        ).fetchone()
+        assert appointment_reminder is not None
         links = store._conn.execute(
             "SELECT id, followup_reminder_id FROM visit_records"
             " ORDER BY id"
         ).fetchall()
-        assert int(links[0]["followup_reminder_id"]) == new_id
+        assert int(links[0]["followup_reminder_id"]) == int(
+            appointment_reminder["id"]
+        )
         assert int(links[1]["followup_reminder_id"]) == 1
     finally:
         store.close()

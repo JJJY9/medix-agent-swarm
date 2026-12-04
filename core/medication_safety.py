@@ -1820,7 +1820,7 @@ _RECENT_SINCE_EN = re.compile(
     r"|(?:it'?s|it\s+has)\s+been\s+(?:(?:1|2|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?))\s+"
     r"since\s+(?:i\s+|he\s+|she\s+)?"
     r"(?:stopped|discontinued|quit|ceased)"
-    r"|(?:(?:a|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?))\s+ago\s+(?:i\s+)?"
+    r"|(?:(?:a|one|two|a\s+couple\s+of|couple\s+of|a\s+few|few|several)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?))\s+ago\s+(?:i\s+)?"
     r"(?:stopped|discontinued|quit|ceased)"
     r"|(?:i'?ve\s+been|i\s+have\s+been|i\s+was|i\s+came)\s+off\s+"
     r"(?:of\s+)?(?:\w+[-']?\w*\s+){0,3}"
@@ -1868,7 +1868,7 @@ _EN_RECENT_STOP_WINDOW = re.compile(
     r"|(?:almost|nearly)\s+(?:15|fourteen|fifteen)\s+days?"
     r"|(?<![0-9])(?:1[0-4]|[1-9]|one|two|three|four|five|six|seven|"
     r"eight|nine|ten|eleven|twelve|thirteen|fourteen)\s+days?"
-    r"|(?:a|one|two)\s+weeks?"
+    r"|(?:a|one|two|a\s+couple\s+of|couple\s+of|a\s+few|few|several)\s+weeks?"
     r"|today|tonight|this\s+(?:morning|afternoon|evening)"
     r"|yesterday|last\s+night"
     # last week/weekend/星期几 算近期；last month/year 交给

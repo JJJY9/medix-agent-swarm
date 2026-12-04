@@ -351,8 +351,11 @@ def test_same_second_unrelated_symptom_not_mask_deleted(tmp_path):
             for s in store.list_symptoms("妈妈", 100, 0)
             if s["note"] == "n1"
         )
-        assert _day(-6) in days, days
+        # 被删症状按原内容补回；被编辑的存活行由来源侧车认领，
+        # 原始 -6 副本不再复活（第一百七十五轮 [7] 更新口径）
+        assert _day(-9) in days, days
         assert _day(-20) in days, days
+        assert _day(-6) not in days, days
     finally:
         store.close()
 

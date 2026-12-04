@@ -252,9 +252,10 @@ def test_web_overflow_slot_recoverable():
         source.index("function restoreDeletedDraftTexts"):
         source.index("async function deleteHistory")
     ]
-    # 第一百六十五轮 [14] 起溢出槽为带归属的 JSON，写入走
-    # appendDraftOverflow、恢复走 readDraftOverflow
-    assert "appendDraftOverflow(" in restore
+    # 第一百六十五轮 [14] 起溢出槽为带归属的 JSON；第一百七十五
+    # 轮 [10] 起恢复流程按解析出的归属直写尾部
+    assert "safeSessionSet(DRAFT_OVERFLOW_KEY" in restore
+    assert "previousText" in restore
     load = source[
         source.index("function loadDraft()"):
         source.index("function loadDraft()") + 2600

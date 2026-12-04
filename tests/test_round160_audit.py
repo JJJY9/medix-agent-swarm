@@ -328,8 +328,10 @@ def test_web_overflow_uses_session_storage_and_appends():
         source.index("function restoreDeletedDraftTexts"):
         source.index("async function deleteHistory")
     ]
-    # 第一百六十五轮 [14] 起追加写入收敛到 appendDraftOverflow
-    assert "appendDraftOverflow(" in restore
+    # 第一百七十五轮 [10] 起溢出尾部按解析出的归属直写，兼容
+    # 同归属追加语义
+    assert "safeSessionSet(DRAFT_OVERFLOW_KEY" in restore
+    assert "previousText" in restore
     assert "safeStorageSet(" not in restore
     assert "safeStorageGet(" not in restore
 
