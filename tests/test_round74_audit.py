@@ -188,10 +188,15 @@ def test_moved_and_edited_symptom_restores_deleted_cross_member(tmp_path):
     ]
     store.close()
     assert any(item[1] == "咳嗽" for item in final), final
+    # 改挂成员并修改内容的存活行由行级来源侧车认领，原成员名下不再
+    # 复活旧副本（第一百七十二轮 [12] 更新跨成员改挂口径）
     assert any(
-        item[0] == "爸爸" and item[1] == "发热"
-        and item[2].startswith("2026-05-02")
+        item[0] == "妈妈" and item[1] == "发热"
+        and item[2].startswith("2026-05-29")
         for item in final
+    ), final
+    assert not any(
+        item[0] == "爸爸" and item[1] == "发热" for item in final
     ), final
 
 

@@ -1795,12 +1795,17 @@ _RECENT_STOP_OFF_EN = re.compile(
     r"nine|ten|eleven|twelve|thirteen|fourteen|a\s+few|several)"
     r"\s+days?|(?:1|2|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?)"
     r"|yesterday|today|last\s+week"
-    # since last Monday / last Friday / as of last week 同样是
-    # 近期停药（第一百七十一轮 [6]）
-    r"|since\s+last\s+(?:monday|tuesday|wednesday|thursday|friday|"
-    r"saturday|sunday)"
+    # since (last/this) Monday / last Friday / as of last week / since
+    # this morning 同样是近期停药（第一百七十一轮 [6]、第一百七十二轮
+    # [3][6]）
+    r"|since\s+(?:last\s+|this\s+)?(?:monday|tuesday|wednesday|"
+    r"thursday|friday|saturday|sunday)"
     r"|last\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
-    r"|as\s+of\s+last\s+week)",
+    r"|as\s+of\s+last\s+week"
+    r"|since\s+this\s+(?:morning|afternoon|evening)"
+    r"|for\s+(?:a|one)\s+week"
+    r"|for\s+(?:a|one)\s+day"
+    r"|for\s+(?:a\s+)?couple\s+of\s+days)",
     re.IGNORECASE,
 )
 #: 英文 since/ago 语序的近期停药（第一百二十二轮 [9]）：
@@ -1818,10 +1823,14 @@ _RECENT_SINCE_EN = re.compile(
     r"|(?:i'?ve\s+been|i\s+have\s+been|i\s+was|i\s+came)\s+off\s+"
     r"(?:of\s+)?(?:\w+[-']?\w*\s+){0,3}"
     r"(?:since\s+)?(?:last\s+week|last\s+night|yesterday|today|"
-    r"since\s+last\s+(?:monday|tuesday|wednesday|thursday|friday|"
-    r"saturday|sunday)|"
+    r"since\s+(?:last\s+|this\s+)?(?:monday|tuesday|wednesday|"
+    r"thursday|friday|saturday|sunday)|"
     r"last\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
-    r"as\s+of\s+last\s+week)",
+    r"as\s+of\s+last\s+week|"
+    r"since\s+this\s+(?:morning|afternoon|evening)|"
+    r"for\s+(?:a|one)\s+weeks?|"
+    r"for\s+(?:a|one)\s+days?|"
+    r"for\s+(?:a\s+)?couple\s+of\s+days)",
     re.IGNORECASE,
 )
 #: 英文单次漏服（today/yesterday + didn't take）仍属当前用药
