@@ -1500,6 +1500,32 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             if count and second:
                 count = min(count, second)
         return float(count) if count else None
+    meals = re.search(
+        # 「每日3餐后各1次/每天三顿饭后各一次/每日两餐后各一次」：
+        # 餐次 × 每次次数（第一百七十二轮 [10]）
+        r"(?:每日|每天|一日|1日|1天)\s*"
+        r"([一二两三四五六七八九十\d]+)\s*(?:餐|顿)\s*"
+        r"(?:饭)?\s*后?\s*(?:各|每次)?\s*"
+        r"([一二两三四五六七八九十\d]+)?\s*次",
+        text,
+    )
+    if meals:
+        meal_count = _frequency_count(meals.group(1))
+        per_meal = _frequency_count(meals.group(2) or "") or 1
+        if meal_count and 1 <= meal_count <= 6:
+            return float(meal_count * per_meal)
+    split_dose = re.search(
+        # 「每日一剂，分三次服/一日量分三次服用」：分服次数即每日
+        # 次数，否则三分之一服药会显示 100% 依从
+        # （第一百七十二轮 [10]）
+        r"分\s*([一二两三四五六七八九十\d]+)\s*次\s*"
+        r"(?:服|服用|吃|口服)?",
+        text,
+    )
+    if split_dose:
+        split_count = _frequency_count(split_dose.group(1))
+        if split_count and 1 <= split_count <= 6:
+            return float(split_count)
     if re.search(r"每日|每天|每晚|每早|一日|睡前|晨起", text):
         return 1.0
     return None
@@ -9826,6 +9852,11 @@ class SessionStore:
                 ):
                     # 本次导入刚插入的行不是「原有存活行」
                     continue
+                if _row_raw_origin(other_id) == candidate:
+                    # 行级来源侧车证明该行由这条备份记录创建：
+                    # 即使内容被本地编辑，它仍是那条记录的存活版本
+                    # （第一百七十二轮 [4]）
+                    return True
                 if _normalize_profile_name(
                     str(other["profile"] or "")
                 ) == profile_key:
@@ -11010,6 +11041,37 @@ class SessionStore:
                 f" AND {fragment}",
                 (created_at_value, *extra),
             ).fetchall()
+            if moved_soft_where is not None:
+                # 软字段（测量/记录时间）本身可被编辑：改挂并同时
+                # 修正时间后按软字段查不到，用行级来源侧车兜底
+                # （第一百七十二轮 [12]）
+                origin_rows = self._conn.execute(
+                    f"SELECT id, profile FROM {table}"
+                    " WHERE created_at = ?",
+                    (created_at_value,),
+                ).fetchall()
+                origin_moved = []
+                for row in origin_rows:
+                    origin_id = int(row["id"])
+                    if (
+                        origin_id not in pre_existing_ids
+                        or origin_id in moved
+                        or origin_id in matched
+                        or origin_id in reserved
+                    ):
+                        continue
+                    if _row_raw_origin(origin_id) != raw_id:
+                        continue
+                    if not _candidate_edited(origin_id):
+                        continue
+                    origin_profile = str(row["profile"] or "")
+                    if not row_profile or _normalize_profile_name(
+                        origin_profile
+                    ) == _normalize_profile_name(row_profile):
+                        continue
+                    origin_moved.append(origin_id)
+                if origin_moved:
+                    return _claim(origin_moved[0], mark_moved=True)
             moved_candidates = []
             for row in moved_rows:
                 candidate = int(row["id"])
@@ -11890,6 +11952,24 @@ class SessionStore:
                             # 旧副本（第一百六十一轮 [8]）
                             return _claim(
                                 owned_fallback, mark_moved=True
+                            )
+                        origin_fallback = None
+                        for origin_candidate in sorted(candidates):
+                            if (
+                                _row_raw_origin(origin_candidate)
+                                == raw_id
+                                and not _candidate_from_other_backup(
+                                    origin_candidate
+                                )
+                            ):
+                                origin_fallback = origin_candidate
+                                break
+                        if origin_fallback is not None:
+                            # 行级来源侧车证明它由本行创建（编辑/删除
+                            # 孪生后重导）：预算分支不能为它再补插
+                            # 改前旧副本（第一百七十二轮 [8]）
+                            return _claim(
+                                origin_fallback, mark_moved=True
                             )
                         return _ambiguous()
                     sole = min(candidates)
@@ -18614,7 +18694,8 @@ class SessionStore:
                             visit_row["followup_appointment_id"] or 0
                         )
                         dup_rows = self._conn.execute(
-                            "SELECT id, note FROM appointments"
+                            "SELECT id, note, scheduled_at, owner_visit_id"
+                            " FROM appointments"
                             " WHERE id != ? AND status = 'upcoming'"
                             "   AND profile = ?"
                             "   AND (owner_visit_id = ?"
@@ -18626,6 +18707,17 @@ class SessionStore:
                                 f"%由就诊记录 #{int(visit_id)} 自动创建%",
                             ),
                         ).fetchall()
+                        target_day = ""
+                        if followup_appointment_id:
+                            target_row = self._conn.execute(
+                                "SELECT scheduled_at FROM appointments"
+                                " WHERE id = ?",
+                                (int(followup_appointment_id),),
+                            ).fetchone()
+                            if target_row is not None:
+                                target_day = str(
+                                    target_row["scheduled_at"] or ""
+                                )[:10]
                         for dup_owned in dup_rows:
                             if int(dup_owned["id"]) == old_linked:
                                 continue
@@ -18704,7 +18796,10 @@ class SessionStore:
                             # 保留提醒与引用，只剥离本就诊的归属标记
                             # （第一百一十三轮 [14]）。只改写本备份带来
                             # 的预约：本地标记扫描带入的既有预约不在
-                            # 备份中（第一百五十四轮 [14]）
+                            # 备份中（第一百五十四轮 [14]）；但同一
+                            # 就诊名下的同日遗留自动预约同样是重复项，
+                            # 必须剥离，否则两条 owned upcoming 永不
+                            # 收敛（第一百七十二轮 [9]）
                             visit_backup_appt_ids = set(
                                 imported_appointment_ids
                             ) | {
@@ -18712,7 +18807,31 @@ class SessionStore:
                                 for mapped_id in raw_appointment_id_map.values()
                                 if int(mapped_id) > 0
                             }
-                            if dup_id in visit_backup_appt_ids:
+                            dup_day = str(
+                                dup_owned["scheduled_at"] or ""
+                            )[:10]
+                            legacy_manual_reminder = bool(
+                                self._conn.execute(
+                                    "SELECT 1 FROM reminders"
+                                    " WHERE appointment_id = ? LIMIT 1",
+                                    (dup_id,),
+                                ).fetchone()
+                            )
+                            legacy_same_day = bool(
+                                target_day
+                                and dup_day == target_day
+                                and int(
+                                    dup_owned["owner_visit_id"] or 0
+                                ) == int(visit_id)
+                                # 挂着用户手工提醒的遗留预约不动：
+                                # 删除后手工提醒失去归属
+                                # （第一百五十四轮 [14] 契约）
+                                and not legacy_manual_reminder
+                            )
+                            if (
+                                dup_id in visit_backup_appt_ids
+                                or legacy_same_day
+                            ):
                                 self._conn.execute(
                                     "UPDATE appointments SET owner_visit_id = 0,"
                                     " note = ?, updated_at = ? WHERE id = ?",
@@ -27672,6 +27791,25 @@ class SessionStore:
         except sqlite3.Error:
             return None
         return self.get_reminder(reminder_id)
+
+    def retarget_visit_followup_reminder(
+        self, appointment_id: int, reminder_id: int
+    ) -> None:
+        """把仍链接该预约的就诊的复诊提醒指向新建提醒。
+
+        共享脱钩提醒无法被「提醒」按钮接管时端点会新建一条预约
+        提醒：就诊链接不能继续指向旧日期的共享提醒，否则改期只
+        平移新提醒（第一百七十二轮 [14]）。
+        """
+        try:
+            self._conn.execute(
+                "UPDATE visit_records SET followup_reminder_id = ?"
+                " WHERE followup_appointment_id = ?",
+                (int(reminder_id), int(appointment_id)),
+            )
+            self._conn.commit()
+        except sqlite3.Error:
+            pass
 
     def ensure_reminder(
         self,

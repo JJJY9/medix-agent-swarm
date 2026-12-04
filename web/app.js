@@ -5571,16 +5571,10 @@ async function openSession(id) {
     els.input.focus();
     return true;
   } catch (err) {
-    // 打开失败：最新一次尝试清掉在途草稿标记，防止残留标记跳过
-    // 之后无关会话的草稿归属结算（第一百五十四轮 [15]）；被更晚
-    // 的打开请求接替时由接替者负责（第一百五十七轮 [15]）
-    if (seq === openSessionSeq) {
-      try {
-        safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
-      } catch {
-        // 隐私模式忽略
-      }
-    }
+    // 打开失败：保留在途草稿标记——标记绑定打开目标，重试同一
+    // 目标时 settleDraftForSession 仍能按目标消费；删除后重试会
+    // 被当成属主不符，把排队主诉静默挪进旧会话暂存槽
+    // （第一百五十四轮 [15]、第一百七十二轮 [15]）
     if (seq !== openSessionSeq || busy) return false;
     closeHistory();
     const failedCurrent = id === (sessionId || '');
@@ -25344,24 +25338,27 @@ function loadDraft() {
       } else {
         safeSessionRemove(DRAFT_OVERFLOW_KEY);
       }
+      let overflowDraftProfile = UNASSIGNED_DRAFT_PROFILE;
       try {
         // 原档案与当前档案不同时按混合草稿硬拦截，而不是仅按
-        // 未归属确认（第一百六十五轮 [14]）
+        // 未归属确认（第一百六十五轮 [14]）；内存值与哨兵保持
+        // 一致，否则 draftProfileSnapshot 会遮蔽混合哨兵
+        // （第一百七十二轮 [11]）
         const overflowProfile = String(overflow.profile || '');
         const currentProfile = (
           activeProfileName || readStoredProfile() || ''
         );
-        safeSessionSet(
-          DRAFT_PROFILE_KEY,
+        overflowDraftProfile = (
           overflowProfile && currentProfile
             && overflowProfile !== currentProfile
-            ? '__mixed_draft__'
-            : UNASSIGNED_DRAFT_PROFILE
+          ? '__mixed_draft__'
+          : UNASSIGNED_DRAFT_PROFILE
         );
+        safeSessionSet(DRAFT_PROFILE_KEY, overflowDraftProfile);
       } catch {
         // 隐私模式忽略
       }
-      draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      draftProfileMemory = overflowDraftProfile;
       draftOverflowAbandoned = false;
       setVitals('warn', '已恢复超出输入上限的草稿尾部');
       return;

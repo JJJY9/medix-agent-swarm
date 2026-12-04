@@ -7096,6 +7096,13 @@ async def create_appointment_reminder(appointment_id: SafeIntPath):
                 int(appointment_id),
                 False,
             )
+            if created and reminder is not None:
+                # 共享脱钩提醒无法接管时新建了预约提醒：就诊链接
+                # 改指新提醒，避免改期后仍指向旧日期的共享提醒
+                # （第一百七十二轮 [14]）
+                store.retarget_visit_followup_reminder(
+                    int(appointment_id), int(reminder["id"])
+                )
             return "ok", reminder, created
 
     state, reminder, created = await asyncio.to_thread(_create_locked)
