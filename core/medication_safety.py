@@ -1766,7 +1766,7 @@ _RECENT_STOP_CONTEXT_EN = re.compile(
     r"eight|nine|ten|eleven|twelve|thirteen|fourteen|"
     r"few|several|many|a\s+few)\s+days?\s+ago"
     r"|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|"
-    r"1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|"
+    r"1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple(?:\s+of)?\s+weeks?|"
     r"a\s+few\s+weeks?)\s+ago"
     r"|(?:1|2|a|an|one|two)\s*weeks?\s+ago)"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
@@ -1777,10 +1777,10 @@ _RECENT_STOP_CONTEXT_EN = re.compile(
     # 与中文「停了 N 天」同口径（第一百二十七轮 [3]）
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"for\s+(?:[1-9]|1[0-4]|one|two|three|four|five|six|seven|eight|"
-    r"nine|ten|eleven|twelve|thirteen|fourteen|a|an|a\s+couple\s+of|"
-    r"couple\s+of|a\s+few|few|several)\s+days?"
+    r"nine|ten|eleven|twelve|thirteen|fourteen|a|an|a\s+couple(?:\s+of)?|"
+    r"couple(?:\s+of)?|a\s+few|few|several)\s+days?"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
-    r"for\s+(?:1|2|a|an|one|two|a\s+couple\s+of|couple\s+of|"
+    r"for\s+(?:1|2|a|an|one|two|a\s+couple(?:\s+of)?|couple(?:\s+of)?|"
     r"a\s+few|few|several)\s*weeks?"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"(?:(?:on|since)\s+)?(?:last\s+|this\s+)?(?:monday|tuesday|"
@@ -1795,7 +1795,7 @@ _RECENT_STOP_OFF_EN = re.compile(
     r"\boff\s+(?:of\s+)?(?:[\w'-]+\s+){0,3}(?:for\s+)?"
     r"(?:(?:[1-9]|1[0-4]|one|two|three|four|five|six|seven|eight|"
     r"nine|ten|eleven|twelve|thirteen|fourteen|a\s+few|several)"
-    r"\s+days?|(?:1|2|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?)"
+    r"\s+days?|(?:1|2|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple(?:\s+of)?\s+weeks?|a\s+few\s+weeks?)"
     r"|yesterday|today|last\s+week"
     # since (last/this) Monday / last Friday / as of last week / since
     # this morning 同样是近期停药（第一百七十一轮 [6]、第一百七十二轮
@@ -1807,7 +1807,7 @@ _RECENT_STOP_OFF_EN = re.compile(
     r"|since\s+this\s+(?:morning|afternoon|evening)"
     r"|for\s+(?:a|one)\s+week"
     r"|for\s+(?:a|one)\s+day"
-    r"|for\s+(?:a\s+)?couple\s+of\s+days)",
+    r"|for\s+(?:a\s+)?couple(?:\s+of)?\s+days)",
     re.IGNORECASE,
 )
 #: 英文 since/ago 语序的近期停药（第一百二十二轮 [9]）：
@@ -1817,10 +1817,10 @@ _RECENT_SINCE_EN = re.compile(
     r"(?:it'?s|it\s+has)\s+been\s+"
     r"(?:[1-9]|1[0-4])\s+days?\s+since\s+(?:i\s+|he\s+|she\s+)?"
     r"(?:stopped|discontinued|quit|ceased)"
-    r"|(?:it'?s|it\s+has)\s+been\s+(?:(?:1|2|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?))\s+"
+    r"|(?:it'?s|it\s+has)\s+been\s+(?:(?:1|2|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple(?:\s+of)?\s+weeks?|a\s+few\s+weeks?))\s+"
     r"since\s+(?:i\s+|he\s+|she\s+)?"
     r"(?:stopped|discontinued|quit|ceased)"
-    r"|(?:(?:a|one|two|a\s+couple\s+of|couple\s+of|a\s+few|few|several)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple\s+of\s+weeks?|a\s+few\s+weeks?))\s+ago\s+(?:i\s+)?"
+    r"|(?:(?:a|one|two|a\s+couple(?:\s+of)?|couple(?:\s+of)?|a\s+few|few|several)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple(?:\s+of)?\s+weeks?|a\s+few\s+weeks?))\s+ago\s+(?:i\s+)?"
     r"(?:stopped|discontinued|quit|ceased)"
     r"|(?:i'?ve\s+been|i\s+have\s+been|i\s+was|i\s+came)\s+off\s+"
     r"(?:of\s+)?(?:\w+[-']?\w*\s+){0,3}"
@@ -1832,7 +1832,7 @@ _RECENT_SINCE_EN = re.compile(
     r"since\s+this\s+(?:morning|afternoon|evening)|"
     r"for\s+(?:a|one)\s+weeks?|"
     r"for\s+(?:a|one)\s+days?|"
-    r"for\s+(?:a\s+)?couple\s+of\s+days)",
+    r"for\s+(?:a\s+)?couple(?:\s+of)?\s+days)",
     re.IGNORECASE,
 )
 #: 英文单次漏服（today/yesterday + didn't take）仍属当前用药
@@ -1860,7 +1860,7 @@ _NEGATED_USE_PREFIX_EN = re.compile(
 #: （第一百六十五轮 [4][6]）
 _EN_RECENT_STOP_WINDOW = re.compile(
     r"^[^.;!?\n]{0,30}?(?:"
-    r"(?:for\s+)?(?:(?:a\s+)?(?:couple\s+of|few|several)\s+days?"
+    r"(?:for\s+)?(?:(?:a\s+)?(?:couple(?:\s+of)?|few|several)\s+days?"
     # 前一位不能是数字：「for 15 days」不能被拆成 1|5 days
     # （第一百六十五轮 [4]）
     # almost/nearly 15 days（约 14 天）同样在近期窗口
@@ -1868,7 +1868,7 @@ _EN_RECENT_STOP_WINDOW = re.compile(
     r"|(?:almost|nearly)\s+(?:15|fourteen|fifteen)\s+days?"
     r"|(?<![0-9])(?:1[0-4]|[1-9]|one|two|three|four|five|six|seven|"
     r"eight|nine|ten|eleven|twelve|thirteen|fourteen)\s+days?"
-    r"|(?:a|one|two|a\s+couple\s+of|couple\s+of|a\s+few|few|several)\s+weeks?"
+    r"|(?:a|one|two|a\s+couple(?:\s+of)?|couple(?:\s+of)?|a\s+few|few|several)\s+weeks?"
     r"|today|tonight|this\s+(?:morning|afternoon|evening)"
     r"|yesterday|last\s+night"
     # last week/weekend/星期几 算近期；last month/year 交给
@@ -2928,6 +2928,12 @@ _FAMILY_MEDICATION_MARKERS = (
 _CHILD_SELF_MARKERS = (
     "我儿子", "我女儿", "孩子", "宝宝", "患儿", "小朋友", "我娃",
 )
+#: 「孩子爸爸/孩子他爸/孩子奶奶」是家属定语，不是患儿本人
+#: （第一百七十六轮 [11]）
+_CHILD_RELATIVE_RE = re.compile(
+    r"孩子(?:他)?(?:爸|妈)|孩子的(?:爸爸|妈妈)|"
+    r"孩子(?:爷爷|奶奶|外婆|外公|姥爷|姥姥)"
+)
 #: 紧随家属用药分句的停药/续用分句仍属于该家属
 _FAMILY_STOP_FOLLOW_RE = re.compile(
     r"^(?:"
@@ -3268,8 +3274,12 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
         if any(
             marker in lowered for marker in _FAMILY_MEDICATION_MARKERS
         ):
-            if child_patient and any(
-                marker in current for marker in _CHILD_SELF_MARKERS
+            if (
+                child_patient
+                and not _CHILD_RELATIVE_RE.search(current)
+                and any(
+                    marker in current for marker in _CHILD_SELF_MARKERS
+                )
             ):
                 # 患儿档案：孩子就是患者本人，不能当家属过滤
                 kept.append(current)

@@ -1531,7 +1531,7 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         # （第一百七十二轮 [10]、第一百七十三轮 [9]）
         r"(?:每日|每天|一日|1日|1天)\s*"
         r"([一二两三四五六七八九十\d]+)\s*(?:餐|顿)\s*"
-        r"(?:饭)?\s*[前后]?\s*[，,]?\s*(?:各|每次|每餐|每顿)?\s*"
+        r"(?:饭)?\s*[前后]?\s*[，,]?\s*(?:各|每次|每餐|每顿)(?:各)?\s*"
         r"([一二两三四五六七八九十半\d]+)?\s*"
         r"((?:次|服|片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg|g))",
         text,
@@ -1566,12 +1566,14 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         if split_count and 1 <= split_count <= 6:
             return float(split_count)
     total_dose = re.search(
-        # 「每日3片，每次1片」：总量 ÷ 每次剂量 = 每日服药次数
-        # （第一百七十五轮 [14]）
-        r"(?:每日|每天|一日|1日|1天)\s*"
+        # 「每日3片，每次1片/每日2片分早晚各1片/每日总量3片，每次1片」：
+        # 总量 ÷ 每次剂量 = 每日服药次数
+        # （第一百七十五轮 [14]、第一百七十六轮 [7]）
+        r"(?:每日|每天|一日|1日|1天)\s*(?:总量)?\s*"
         r"([一二两三四五六七八九十\d]+)\s*"
         r"(?:片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg)"
-        r"\s*[，,、]?\s*(?:每次|各)\s*"
+        r"\s*[，,、]?\s*(?:(?:分\s*)?(?:早中晚|早中|早晚|中晚|晨晚)?"
+        r"\s*各|每次)\s*"
         r"([一二两三四五六七八九十\d]+)\s*"
         r"(?:片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg)",
         text,
@@ -14238,6 +14240,9 @@ class SessionStore:
                     symptom_valid_rows,
                     IMPORT_LIST_LIMITS["symptoms"], "symptoms",
                 )
+                #: 本轮已认领的症状行：同秒孪生删一重导时，同一行不能
+                #: 同时充当两条备份行（第一百七十六轮 [5]）
+                symptom_claimed_ids: set = set()
                 for raw in self._import_rows(
                     "symptoms", raw_symptoms,
                     IMPORT_LIST_LIMITS["symptoms"],
@@ -14274,7 +14279,7 @@ class SessionStore:
                     if created_key:
                         # 严重程度/备注可编辑：身份只用档案 + 创建时间，
                         # 同身份组内用症状名与记录时间锚定
-                        exists = self._import_identity_match(
+                        claimed_symptom_id = self._import_identity_match(
                             "symptoms",
                             ("profile", "created_at"),
                             (
@@ -14332,6 +14337,11 @@ class SessionStore:
                             ),
                             note_value=normalized["note"],
                         )
+                        exists = claimed_symptom_id is not None
+                        if claimed_symptom_id is not None:
+                            symptom_claimed_ids.add(
+                                int(claimed_symptom_id)
+                            )
                     else:
                         exists = self._conn.execute(
                             """
@@ -14379,8 +14389,15 @@ class SessionStore:
                             " LIMIT 2",
                             (_like_escape(symptom_origin_key),),
                         ).fetchall()
-                        if len(symptom_origin_hits) == 1:
+                        if (
+                            len(symptom_origin_hits) == 1
+                            and int(symptom_origin_hits[0]["id"])
+                            not in symptom_claimed_ids
+                        ):
                             exists = True
+                            symptom_claimed_ids.add(
+                                int(symptom_origin_hits[0]["id"])
+                            )
                     if exists:
                         continue
                     cursor = self._conn.execute(
@@ -19375,7 +19392,9 @@ class SessionStore:
                             follow_day, "%Y-%m-%d"
                         ).date() - timedelta(days=1)
                     ).strftime("%Y-%m-%d")
-                except ValueError:
+                except (ValueError, OverflowError):
+                    # 0001-01-01 减一天溢出同样不能穿透整份导入
+                    # （第一百七十六轮 [12]）
                     follow_due = follow_day
                 follow_note = " ".join(
                     part
@@ -19473,23 +19492,27 @@ class SessionStore:
                 visit_day = str(
                     half_row["next_followup_date"] or ""
                 )[:10]
-                appt_row = self._conn.execute(
+                # 同日完成的复诊可能不止一条：逐条找日期一致的，
+                # 不能只取 id 最小的那条（第一百七十六轮 [6]）
+                appt_row = None
+                for cand in self._conn.execute(
                     "SELECT id, status, scheduled_at FROM appointments"
                     " WHERE profile = ?"
                     "   AND status = 'completed'"
                     "   AND (owner_visit_id = ?"
                     "     OR (owner_visit_id = 0 AND note LIKE ?))"
-                    " ORDER BY id LIMIT 1",
+                    " ORDER BY id",
                     (
                         str(half_row["profile"] or ""),
                         int(half_row["id"]),
                         f"%由就诊记录 #{int(half_row['id'])} 自动创建%",
                     ),
-                ).fetchone()
+                ).fetchall():
+                    cand_day = str(cand["scheduled_at"] or "")[:10]
+                    if cand_day and cand_day == visit_day:
+                        appt_row = cand
+                        break
                 if appt_row is None:
-                    continue
-                appt_day = str(appt_row["scheduled_at"] or "")[:10]
-                if not appt_day or appt_day != visit_day:
                     # 复诊计划已改期：保留提醒。不能拿提醒 due 日
                     # 兜底匹配——生产复诊提醒 due=计划日-1，会与
                     # 前一天已完成的历史预约同日而误删
