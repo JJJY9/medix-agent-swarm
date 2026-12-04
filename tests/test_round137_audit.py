@@ -449,7 +449,8 @@ def test_web_settle_keeps_real_draft_profile():
     # （第一百三十七轮 [11]）
     source = _app_js()
     start = source.index("function settleDraftForSession(")
-    body = source[start:start + 2200]
+    # 在途分支随轮次增长（第一百七十四轮 [17]），窗口放宽到 2700
+    body = source[start:start + 2700]
     assert "if (sessionProfile && !safeSessionGet(DRAFT_PROFILE_KEY))" in body
     # 采纳分支与普通分支都保留真实归属
     assert body.count("UNASSIGNED_DRAFT_PROFILE") >= 2

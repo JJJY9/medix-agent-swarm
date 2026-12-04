@@ -1100,7 +1100,7 @@ _PARTS_OF_DAY_RE = re.compile(
     r"早|中|晚|晨|晚上|早晨|早上))*)"
     r"\s*(?:饭?[前后]|餐[前后])?\s*各?\s*"
     r"([一二两三四五六七八九十\d]+)?\s*"
-    r"(?:次|服|片|粒|丸|袋|包|支|滴|毫升|mg)"
+    r"((?:次|服|片|粒|丸|袋|包|支|滴|毫升|mg))"
 )
 
 
@@ -1128,7 +1128,11 @@ def _parts_of_day_daily(text: str) -> Optional[float]:
         return None
     slots = _parts_of_day_slots(match.group(2))
     per = _frequency_count(match.group(3) or "") or 1
-    return float(slots * per)
+    # 「各2片」是每次剂量，不是每日次数（第一百七十四轮 [10][15]）
+    unit = match.group(4) or "次"
+    if unit in ("次", "服"):
+        return float(slots * per)
+    return float(slots)
 
 
 def _daily_times(text: str) -> float:
@@ -1475,7 +1479,11 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         # 按枚举计（第一百六十四轮 [4]）
         slots = _parts_of_day_slots(parts_of_day.group(2))
         per = _frequency_count(parts_of_day.group(3) or "") or 1
-        return float(slots * per)
+        # 「各2片」是每次剂量不是次数（第一百七十四轮 [10][15]）
+        unit = parts_of_day.group(4) or "次"
+        if unit in ("次", "服"):
+            return float(slots * per)
+        return float(slots)
     bare_week_days = re.search(
         # 裸「一周三天，每天两次」：每周 N 天 × 每天次数
         # （第一百六十二轮 [13]）
@@ -1515,14 +1523,18 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         r"([一二两三四五六七八九十\d]+)\s*(?:餐|顿)\s*"
         r"(?:饭)?\s*[前后]?\s*[，,]?\s*(?:各|每次)?\s*"
         r"([一二两三四五六七八九十\d]+)?\s*"
-        r"(?:次|片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg|g)",
+        r"((?:次|片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg|g))",
         text,
     )
     if meals:
         meal_count = _frequency_count(meals.group(1))
         per_meal = _frequency_count(meals.group(2) or "") or 1
+        unit = meals.group(3) or "次"
         if meal_count and 1 <= meal_count <= 6:
-            return float(meal_count * per_meal)
+            # 「每次2片」是剂量不是服药次数（第一百七十四轮 [10][15]）
+            if unit in ("次", "服"):
+                return float(meal_count * per_meal)
+            return float(meal_count)
     split_dose = None
     if re.search(
         r"每日|每天|一日|1日|1天|睡前|晨起|一剂|一日量|总剂量",
@@ -12063,6 +12075,25 @@ class SessionStore:
                     owned = _identity_group_owned_edited()
                     if owned is not None:
                         return _claim(owned, mark_moved=True)
+                    if int(local_group_size or 0) >= int(
+                        backup_group_size or 0
+                    ):
+                        origin_owned = [
+                            candidate
+                            for candidate in sorted(candidates)
+                            if _row_raw_origin(candidate) == raw_id
+                            and not _candidate_from_other_backup(
+                                candidate
+                            )
+                        ]
+                        if len(origin_owned) == 1:
+                            # 组已满且行级来源侧车唯一指向本行：
+                            # 即使内容/尾字段都被编辑也认领存活行，
+                            # 不能再补插编辑前旧副本
+                            # （第一百七十四轮 [8]）
+                            return _claim(
+                                origin_owned[0], mark_moved=True
+                            )
                     return _ambiguous()
             if not candidates:
                 # 兜底锚点未命中：可能是本地编辑了锚点字段。先回到锚点
@@ -13808,6 +13839,9 @@ class SessionStore:
                     ).values()
                     if str(value or "").strip()
                 }
+                #: 本组本轮已补插行数：组内确有缺行时保持「宁重复勿丢」，
+                #: 侧车兜底认领只用于组已齐的场景（第一百七十四轮 [8]）
+                metric_inserted_groups: Dict[tuple, int] = {}
                 for raw in self._import_rows(
                     "health_metrics", raw_metrics,
                     IMPORT_LIST_LIMITS["health_metrics"],
@@ -13924,6 +13958,56 @@ class SessionStore:
                                 (normalized["measured_at"],),
                             ),
                         )
+                        if existing_metric_id is None:
+                            # 身份匹配未认领但行级来源侧车唯一指向
+                            # 本行（内容/测量时间都被本地编辑）：直接
+                            # 认领存活读数，不再补插编辑前旧副本；
+                            # 组内本轮已有补插时保持“宁重复勿丢”
+                            # （r53 契约）；侧车匹配带来源范围，另一
+                            # 份备份的同号行不能被误认领
+                            # （第一百七十四轮 [8]、r124 契约）
+                            metric_origin_scope = str(
+                                getattr(self, "_origin_scope", "")
+                                or (
+                                    getattr(
+                                        self,
+                                        "_import_provenance",
+                                        None,
+                                    ) or {}
+                                ).get("source")
+                                or ""
+                            )
+                            metric_origin_key = "%:" + str(
+                                _import_raw_id(raw)
+                            )
+                            if metric_origin_scope:
+                                metric_origin_key = (
+                                    metric_origin_scope
+                                    + ":"
+                                    + str(_import_raw_id(raw))
+                                )
+                            metric_origin_hits = self._conn.execute(
+                                "SELECT r.id FROM app_state s"
+                                " JOIN health_metrics r ON s.key ="
+                                " 'import_raw_origin:health_metrics:'"
+                                " || r.id"
+                                " WHERE s.value LIKE ? LIMIT 2",
+                                (metric_origin_key,),
+                            ).fetchall()
+                            if (
+                                len(metric_origin_hits) == 1
+                                and metric_inserted_groups.get(
+                                    (
+                                        normalized["profile"],
+                                        normalized["metric"],
+                                        created_key,
+                                    ),
+                                    0,
+                                ) == 0
+                            ):
+                                existing_metric_id = int(
+                                    metric_origin_hits[0]["id"]
+                                )
                         if existing_metric_id is not None:
                             # 配对成功的行也要计入内容计数：
                             # 同一内容的备份行与本地行按数量对账
@@ -13987,6 +14071,14 @@ class SessionStore:
                         imported_metric_counts[metric_key] = seen + 1
                         if seen < existing_metric_counts[metric_key]:
                             continue
+                    metric_group_key = (
+                        normalized["profile"],
+                        normalized["metric"],
+                        created_key,
+                    )
+                    metric_inserted_groups[metric_group_key] = (
+                        metric_inserted_groups.get(metric_group_key, 0) + 1
+                    )
                     cursor = self._conn.execute(
                         """
                         INSERT INTO health_metrics(
@@ -18800,7 +18892,8 @@ class SessionStore:
                                             else [origin_list]
                                         )
                                         if current_source and not any(
-                                            str(entry).startswith(
+                                            str(entry) == current_source
+                                            or str(entry).startswith(
                                                 current_source + ":"
                                             )
                                             for entry in entries if entry

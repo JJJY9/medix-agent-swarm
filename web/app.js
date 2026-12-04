@@ -5586,7 +5586,22 @@ async function openSession(id) {
           renderError('该会诊已删除。');
         } else {
           // 失败目标是另一条历史会诊：错误不能插进当前会话线程，
-          // 否则会被误读成当前会诊已删除
+          // 否则会被误读成当前会诊已删除；其暂存草稿与溢出尾部
+          // 同样是唯一副本，墓碑后无法再打开注入
+          // （第一百七十四轮 [16]）
+          try {
+            const tombstoneOverflow = safeSessionGet(
+              DRAFT_OVERFLOW_KEY
+            );
+            const tombstoneDrafts = collectSessionDraftTexts([id]);
+            if (tombstoneDrafts.length) {
+              restoreDeletedDraftTexts(tombstoneDrafts);
+            }
+            dropSessionDraftSlots([id]);
+            releaseDeletedOverflowSlot([id], tombstoneOverflow);
+          } catch {
+            // 隐私模式忽略
+          }
           els.historyActionStatus.textContent =
             '该会诊已删除，已从列表移除';
           setVitals('warn', '该会诊已删除');
@@ -5796,19 +5811,6 @@ function clearDeletedSession(id, notice = '') {
   // 否则后续提问仍复用该编号，save_exchange 会按墓碑静默丢弃，
   // 界面却照常流式显示答案（token 照常消耗）。
   if (!id || sessionId !== id) return false;
-  // 墓碑删除同样回收本标签页的暂存草稿与溢出尾部：它们是唯一
-  // 副本，之后再无法打开该会话注入（第一百七十三轮 [15]）
-  try {
-    const overflowBefore = safeSessionGet(DRAFT_OVERFLOW_KEY);
-    const tombstoneDrafts = collectSessionDraftTexts([id]);
-    if (tombstoneDrafts.length) {
-      restoreDeletedDraftTexts(tombstoneDrafts);
-    }
-    dropSessionDraftSlots([id]);
-    releaseDeletedOverflowSlot([id], overflowBefore);
-  } catch {
-    // 隐私模式忽略
-  }
   openSessionSeq += 1;
   sessionOpenInFlight = false;
   try {
@@ -5823,6 +5825,21 @@ function clearDeletedSession(id, notice = '') {
   lastServerMessageId = 0;
   renderedSessionId = '';
   clearPersistedSessionId(id);
+  // 墓碑删除同样回收本标签页的暂存草稿与溢出尾部：它们是唯一
+  // 副本，之后再无法打开该会话注入（第一百七十三轮 [15]）；
+  // 回收放在 sessionId 置空之后，溢出余部不会以已删会话为属主
+  // （第一百七十四轮 [11][13]）
+  try {
+    const overflowBefore = safeSessionGet(DRAFT_OVERFLOW_KEY);
+    const tombstoneDrafts = collectSessionDraftTexts([id]);
+    if (tombstoneDrafts.length) {
+      restoreDeletedDraftTexts(tombstoneDrafts);
+    }
+    dropSessionDraftSlots([id]);
+    releaseDeletedOverflowSlot([id], overflowBefore);
+  } catch {
+    // 隐私模式忽略
+  }
   setSessionUrl(null);
   reassignDraftToCurrentSession();
   // 已删除会话的历史与悬空提问不能留在界面上，否则会与新会话混排
@@ -21869,7 +21886,10 @@ async function send(question, composerSubmit = false) {
       if (sessionOpenInFlight) {
         safeSessionSet(
           INFLIGHT_READ_DRAFT_KEY,
-          JSON.stringify({ target: openSessionTarget || '' })
+          JSON.stringify({
+            target: openSessionTarget || '',
+            text: els.input.value,
+          })
         );
       }
     } catch {
@@ -24392,17 +24412,30 @@ function settleDraftForSession(targetId, sessionProfile = '') {
   const owner = safeSessionGet(DRAFT_OWNER_KEY);
   const inflightReadRaw = safeSessionGet(INFLIGHT_READ_DRAFT_KEY);
   let inflightReadTarget = '';
+  let inflightReadText = null;
   if (inflightReadRaw) {
     try {
       const parsedInflight = JSON.parse(inflightReadRaw);
       inflightReadTarget = (
         parsedInflight && parsedInflight.target
       ) ? String(parsedInflight.target) : '';
+      if (
+        parsedInflight
+        && typeof parsedInflight.text === 'string'
+      ) {
+        inflightReadText = parsedInflight.text;
+      }
     } catch {
       inflightReadTarget = '';
     }
   }
-  if (inflightReadTarget && inflightReadTarget === target) {
+  if (
+    inflightReadTarget
+    && inflightReadTarget === target
+    // 用户在失败后继续编辑了旧会话草稿：标记已不代表当前输入，
+    // 不能把草稿改挂到重试目标（第一百七十四轮 [17]）
+    && (inflightReadText === null || els.input.value === inflightReadText)
+  ) {
     // 历史会话读取在途时输入的主诉：不属于正在打开的旧会话，
     // 保留在输入框由用户在目标会话里确认归属，不能暂存进旧
     // 患者会话（第一百五十二轮 [10]）。标记绑定打开目标，无关的
