@@ -1098,7 +1098,9 @@ _PARTS_OF_DAY_RE = re.compile(
     r"(?:\s*(?:和|与|、|及)\s*"
     r"(?:早中晚|早中|早晚|中晚|晨晚|早晨晚上|早上晚上|三餐|"
     r"早|中|晚|晨|晚上|早晨|早上))*)"
-    r"\s*(?:饭?后|餐后)?\s*各?\s*([一二两三四五六七八九十\d]+)?\s*(?:次|服)"
+    r"\s*(?:饭?[前后]|餐[前后])?\s*各?\s*"
+    r"([一二两三四五六七八九十\d]+)?\s*"
+    r"(?:次|服|片|粒|丸|袋|包|支|滴|毫升|mg)"
 )
 
 
@@ -1208,7 +1210,12 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     text = " ".join(str(frequency or "").split())
     if not text:
         return None
-    if re.search(r"必要时|按需|临时|prn", text, re.IGNORECASE):
+    if re.search(
+        r"必要时|按需|临时|prn|发热时|发烧时|疼的时候|疼痛时|"
+        r"不舒服时|需要时|发作时",
+        text,
+        re.IGNORECASE,
+    ):
         return None
     lowered = text.lower()
     for key, value in (
@@ -1501,12 +1508,14 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
                 count = min(count, second)
         return float(count) if count else None
     meals = re.search(
-        # 「每日3餐后各1次/每天三顿饭后各一次/每日两餐后各一次」：
-        # 餐次 × 每次次数（第一百七十二轮 [10]）
+        # 「每日3餐后各1次/每天三顿饭后各一次/每日两餐后各一次/
+        # 每日三餐前各一次/每日3餐，每次1片」：餐次 × 每次剂量
+        # （第一百七十二轮 [10]、第一百七十三轮 [9]）
         r"(?:每日|每天|一日|1日|1天)\s*"
         r"([一二两三四五六七八九十\d]+)\s*(?:餐|顿)\s*"
-        r"(?:饭)?\s*后?\s*(?:各|每次)?\s*"
-        r"([一二两三四五六七八九十\d]+)?\s*次",
+        r"(?:饭)?\s*[前后]?\s*[，,]?\s*(?:各|每次)?\s*"
+        r"([一二两三四五六七八九十\d]+)?\s*"
+        r"(?:次|片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg|g)",
         text,
     )
     if meals:
@@ -1514,14 +1523,21 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
         per_meal = _frequency_count(meals.group(2) or "") or 1
         if meal_count and 1 <= meal_count <= 6:
             return float(meal_count * per_meal)
-    split_dose = re.search(
-        # 「每日一剂，分三次服/一日量分三次服用」：分服次数即每日
-        # 次数，否则三分之一服药会显示 100% 依从
-        # （第一百七十二轮 [10]）
-        r"分\s*([一二两三四五六七八九十\d]+)\s*次\s*"
-        r"(?:服|服用|吃|口服)?",
+    split_dose = None
+    if re.search(
+        r"每日|每天|一日|1日|1天|睡前|晨起|一剂|一日量|总剂量",
         text,
-    )
+    ):
+        # 分服写法必须有每日锚点：『发热时分两次服』是按需用药的
+        # 条件式说明，不是每日两次（第一百七十三轮 [10]）
+        split_dose = re.search(
+            # 「每日一剂，分三次服/一日量分三次服用」：分服次数即
+            # 每日次数，否则三分之一服药会显示 100% 依从
+            # （第一百七十二轮 [10]）
+            r"分\s*([一二两三四五六七八九十\d]+)\s*次\s*"
+            r"(?:服|服用|吃|口服)?",
+            text,
+        )
     if split_dose:
         split_count = _frequency_count(split_dose.group(1))
         if split_count and 1 <= split_count <= 6:
@@ -12601,6 +12617,16 @@ class SessionStore:
                 if pool:
                     return _claim(min(pool), mark_moved=True)
             return _ambiguous()
+        origin_owned = [
+            candidate for candidate in candidates
+            if _row_raw_origin(candidate) == raw_id
+            and not _candidate_from_other_backup(candidate)
+        ]
+        if len(origin_owned) == 1:
+            # 行级来源侧车证明该候选由本行创建：无论组是否已满、
+            # 内容/尾字段是否被编辑，都是本行的存活版本，不能再
+            # 补插编辑前旧副本（第一百七十三轮 [5][6]）
+            return _claim(origin_owned[0], mark_moved=True)
         if tail_where is not None and len(candidates) > 1:
             preferred_sole = [
                 candidate for candidate in candidates
@@ -18740,21 +18766,49 @@ class SessionStore:
                                 # 另一份备份静默删除（第一百五十四轮
                                 # [14]，与第一百五十轮 [11] 同口径）
                                 try:
+                                    provenance = (
+                                        getattr(
+                                            self,
+                                            "_import_provenance",
+                                            None,
+                                        ) or {}
+                                    )
+                                    current_source = str(
+                                        provenance.get("source") or ""
+                                    )
                                     visit_origin_map = (
-                                        (
-                                            getattr(
-                                                self,
-                                                "_import_provenance",
-                                                None,
-                                            ) or {}
-                                        ).get("origins") or {}
+                                        provenance.get("origins") or {}
                                     ).get("reminders") or {}
-                                    visit_lineage_ids = {
-                                        int(origin_key)
-                                        for origin_key in visit_origin_map
-                                        if str(origin_key).isdigit()
-                                        and int(origin_key) > 0
-                                    }
+                                    # 谱系只认本备份来源创建的提醒：被他
+                                    # 份备份认领过的手工提醒不能被本份
+                                    # 导入当成谱系静默删除
+                                    # （第一百七十三轮 [7]）
+                                    visit_lineage_ids = set()
+                                    for origin_key, origin_list in (
+                                        visit_origin_map.items()
+                                    ):
+                                        if (
+                                            not str(origin_key).isdigit()
+                                            or int(origin_key) <= 0
+                                        ):
+                                            continue
+                                        entries = (
+                                            origin_list
+                                            if isinstance(
+                                                origin_list, (list, tuple)
+                                            )
+                                            else [origin_list]
+                                        )
+                                        if current_source and not any(
+                                            str(entry).startswith(
+                                                current_source + ":"
+                                            )
+                                            for entry in entries if entry
+                                        ):
+                                            continue
+                                        visit_lineage_ids.add(
+                                            int(origin_key)
+                                        )
                                 except (TypeError, ValueError):
                                     visit_lineage_ids = set()
                                 removable_ids = {
@@ -18813,7 +18867,8 @@ class SessionStore:
                             legacy_manual_reminder = bool(
                                 self._conn.execute(
                                     "SELECT 1 FROM reminders"
-                                    " WHERE appointment_id = ? LIMIT 1",
+                                    " WHERE appointment_id = ?"
+                                    " AND done = 0 LIMIT 1",
                                     (dup_id,),
                                 ).fetchone()
                             )
@@ -19141,6 +19196,42 @@ class SessionStore:
                 " OR followup_appointment_id IN ("
                 "SELECT id FROM appointments WHERE status = 'cancelled'))"
             )
+
+            # 同一就诊名下、与链接预约同日的多条归属自动预约只保留
+            # 链接中的一条：旧备份遗留的重复预约剥离归属与标记，
+            # 否则同一就诊永远挂着两条 owned upcoming
+            # （第一百七十三轮 [8]）；挂未完成手工提醒的保留
+            stale_owned = self._conn.execute(
+                "SELECT a.id AS appt_id, a.owner_visit_id AS visit_id,"
+                " a.note AS note"
+                " FROM appointments a"
+                " JOIN visit_records v ON v.id = a.owner_visit_id"
+                " JOIN appointments t"
+                "   ON t.id = v.followup_appointment_id"
+                " WHERE a.status = 'upcoming'"
+                "   AND v.followup_appointment_id != 0"
+                "   AND v.followup_appointment_id != a.id"
+                "   AND substr(a.scheduled_at, 1, 10)"
+                "       = substr(t.scheduled_at, 1, 10)"
+            ).fetchall()
+            for stale in stale_owned:
+                stale_id = int(stale["appt_id"])
+                pending_manual = self._conn.execute(
+                    "SELECT 1 FROM reminders WHERE appointment_id = ?"
+                    " AND done = 0 LIMIT 1",
+                    (stale_id,),
+                ).fetchone()
+                if pending_manual is not None:
+                    continue
+                cleaned_note = re.sub(
+                    r"由就诊记录 #\d+ 自动创建", "",
+                    str(stale["note"] or ""),
+                ).strip(" ，,;；")
+                self._conn.execute(
+                    "UPDATE appointments SET owner_visit_id = 0,"
+                    " note = ? WHERE id = ?",
+                    (cleaned_note, stale_id),
+                )
 
             # 半挂接（fa=0 但 fr 指向脱钩 pending）的就诊：同日自动
             # 复诊预约已完成时提醒失去意义（已取消的预约仍可恢复并

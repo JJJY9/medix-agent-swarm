@@ -548,9 +548,11 @@ def test_restore_session_handles_deleted_404():
     assert "detail.code === 'session_deleted'" in body
     assert "clearDeletedSession(" in body
 
+    # clearDeletedSession 随轮次增长（墓碑草稿回收见第一百七十三轮
+    # [15]），窗口放宽到 1600 仍限于同一函数
     helper = app_js[
         app_js.index("function clearDeletedSession("):
-        app_js.index("function clearDeletedSession(") + 900
+        app_js.index("function clearDeletedSession(") + 1600
     ]
     assert "clearPersistedSessionId(id)" in helper
     assert "setSessionUrl(null)" in helper

@@ -1777,12 +1777,13 @@ _RECENT_STOP_CONTEXT_EN = re.compile(
     # 与中文「停了 N 天」同口径（第一百二十七轮 [3]）
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"for\s+(?:[1-9]|1[0-4]|one|two|three|four|five|six|seven|eight|"
-    r"nine|ten|eleven|twelve|thirteen|fourteen)\s+days?"
+    r"nine|ten|eleven|twelve|thirteen|fourteen|a|an|a\s+couple\s+of|"
+    r"couple\s+of|a\s+few|few|several)\s+days?"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"for\s+(?:1|2|a|an|one|two)\s*weeks?"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
-    r"(?:on\s+)?(?:last\s+|this\s+)?(?:monday|tuesday|wednesday|"
-    r"thursday|friday|saturday|sunday)\b"
+    r"(?:(?:on|since)\s+)?(?:last\s+|this\s+)?(?:monday|tuesday|"
+    r"wednesday|thursday|friday|saturday|sunday)\b"
     r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
     r"(?:[1-9]|1[0-4]|a|one|two|three|four|five|six|seven|eight|nine|"
     r"ten|eleven|twelve|thirteen|fourteen)\s+days?\s+back",
