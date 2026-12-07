@@ -5951,14 +5951,19 @@ let draftOverflowAbandoned = false;
 //: pagehide 删掉 A 的溢出槽（第一百七十轮 [10]）
 let draftOverflowAbandonedSession = null;
 
-function writeDraftOverflow(overflowText) {
+function writeDraftOverflow(overflowText, profileOverride) {
   // 溢出槽带上草稿所属会话与档案：患者 A 的截断尾部不能在患者 B
-  // 的会话页复活并按 B 档案提交（第一百六十五轮 [14]）
+  // 的会话页复活并按 B 档案提交（第一百六十五轮 [14]）；
+  // 合并两段不同来源时必须写混合哨兵而不是当前档案
+  // （第一百七十七轮复核 [9][10]）
   try {
+    const hasOverride = typeof profileOverride === 'string';
     safeSessionSet(DRAFT_OVERFLOW_KEY, JSON.stringify({
       text: String(overflowText || ''),
       owner: pendingSessionReset ? '' : (sessionId || ''),
-      profile: draftProfileSnapshot() || '',
+      profile: hasOverride
+        ? profileOverride
+        : (draftProfileSnapshot() || ''),
     }));
   } catch {
     // 隐私模式忽略
@@ -6016,15 +6021,36 @@ function appendDraftOverflow(overflowTail) {
   const previousText = previous && previous.text ? previous.text : '';
   const currentOwner = pendingSessionReset ? '' : (sessionId || '');
   const currentProfile = draftProfileSnapshot() || "";
+  // 未知/混合归属的哨兵不是「另一位患者」：同会话续写溢出尾部时
+  // 必须保留原有内容，否则截断文本丢失（第一百七十七轮 [10]）
+  const draftProfileSentinel = (value) => (
+    value === '__mixed_draft__' || value === '__unassigned_draft__'
+  );
+  const previousProfile = String((previous && previous.profile) || '');
+  const profilesEqual = previousProfile === String(currentProfile);
+  const profileCompatible = profilesEqual
+    || !previousProfile || !currentProfile
+    || draftProfileSentinel(previousProfile)
+    || draftProfileSentinel(String(currentProfile));
   const sameOwner = Boolean(previous)
     && String(previous.owner || '') === String(currentOwner)
-    && String(previous.profile || '') === String(currentProfile);
+    && profileCompatible;
   // 不同会话/档案的溢出尾部不能拼接改挂：患者 A 的截断文本会被
   // 归属成 B 并在 B 的页面按 B 档案提交（第一百六十八轮 [8]）
   const mergedText = sameOwner && previousText
     ? previousText + '\n\n' + overflowTail
     : overflowTail;
-  writeDraftOverflow(mergedText);
+  // 两段来源不完全一致时保持混合哨兵：不能把患者甲/未知来源的
+  // 尾部按当前真实档案重写，否则后续只凭一次通用确认就会以
+  // 当前档案发送（第一百七十七轮复核 [9][10]）
+  const mergedProfile = sameOwner && !profilesEqual
+    ? '__mixed_draft__'
+    : undefined;
+  if (typeof mergedProfile === 'string') {
+    writeDraftOverflow(mergedText, mergedProfile);
+  } else {
+    writeDraftOverflow(mergedText);
+  }
   draftOverflowAbandoned = false;
 }
 

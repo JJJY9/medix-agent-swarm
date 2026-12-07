@@ -353,7 +353,10 @@ def test_web_overflow_append_owner_isolated():
     ]
     assert "const sameOwner = Boolean(previous)" in block
     assert "previous.owner || ''" in block
-    assert "previous.profile || ''" in block
+    # 档案比较经 profileCompatible 归一：哨兵/空档案视为未知归属，
+    # 真实档案不同仍隔离（第一百七十七轮 [10]）
+    assert "previousProfile === String(currentProfile)" in block
+    assert "!previousProfile || !currentProfile" in block
     assert "sameOwner && previousText" in block
 
 

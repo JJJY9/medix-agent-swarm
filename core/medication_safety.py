@@ -1759,43 +1759,55 @@ _STOPPED_USE_PREFIX_EN = re.compile(
 _RECENT_STOP_CONTEXT_EN = re.compile(
     # almost/nearly 15 days 约 14 天：仍按近期停药
     # （第一百六十八轮 [3]）
-    r"(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"(?:stopped|discontinued|quit|ceased)\s+(?!(?:\w+\s+){0,2}(?:smoking|drinking|cigarettes?|alcohol|coffee|caffeine|job|jobs|work|working|school|exercising)\b)(?:\w+\s+){0,2}"
     r"(?:almost|nearly)\s+(?:15|fourteen|fifteen)\s+days?\s+ago"
-    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?!(?:\w+\s+){0,2}(?:smoking|drinking|cigarettes?|alcohol|coffee|caffeine|job|jobs|work|working|school|exercising)\b)(?:\w+\s+){0,2}"
     r"(?:(?:[1-9]|1[0-4]|a|an|one|two|three|four|five|six|seven|"
     r"eight|nine|ten|eleven|twelve|thirteen|fourteen|"
-    r"few|several|many|a\s+few)\s+days?\s+ago"
+    r"few|several|many|a\s+few|a\s+couple(?:\s+of)?|couple(?:\s+of)?)"
+    r"\s+days?\s+ago"
     r"|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|"
     r"1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple(?:\s+of)?\s+weeks?|"
     r"a\s+few\s+weeks?)\s+ago"
     r"|(?:1|2|a|an|one|two)\s*weeks?\s+ago)"
-    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?!(?:\w+\s+){0,2}(?:smoking|drinking|cigarettes?|alcohol|coffee|caffeine|job|jobs|work|working|school|exercising)\b)(?:\w+\s+){0,2}"
     r"(?:yesterday|today|last night|last week|this week|"
     r"this morning|tonight|"
     r"the day before yesterday|a couple of days ago)"
     # stopped X for N days/1-2 weeks、on (last) Monday、N days back
     # 与中文「停了 N 天」同口径（第一百二十七轮 [3]）
-    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?!(?:\w+\s+){0,2}(?:smoking|drinking|cigarettes?|alcohol|coffee|caffeine|job|jobs|work|working|school|exercising)\b)(?:\w+\s+){0,2}"
     r"for\s+(?:[1-9]|1[0-4]|one|two|three|four|five|six|seven|eight|"
     r"nine|ten|eleven|twelve|thirteen|fourteen|a|an|a\s+couple(?:\s+of)?|"
     r"couple(?:\s+of)?|a\s+few|few|several)\s+days?"
-    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?!(?:\w+\s+){0,2}(?:smoking|drinking|cigarettes?|alcohol|coffee|caffeine|job|jobs|work|working|school|exercising)\b)(?:\w+\s+){0,2}"
     r"for\s+(?:1|2|a|an|one|two|a\s+couple(?:\s+of)?|couple(?:\s+of)?|"
     r"a\s+few|few|several)\s*weeks?"
-    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?!(?:\w+\s+){0,2}(?:smoking|drinking|cigarettes?|alcohol|coffee|caffeine|job|jobs|work|working|school|exercising)\b)(?:\w+\s+){0,2}"
     r"(?:(?:on|since)\s+)?(?:last\s+|this\s+)?(?:monday|tuesday|"
     r"wednesday|thursday|friday|saturday|sunday)\b"
-    r"|(?:stopped|discontinued|quit|ceased)\s+(?:\w+\s+){0,2}"
+    r"|(?:stopped|discontinued|quit|ceased)\s+(?!(?:\w+\s+){0,2}(?:smoking|drinking|cigarettes?|alcohol|coffee|caffeine|job|jobs|work|working|school|exercising)\b)(?:\w+\s+){0,2}"
     r"(?:[1-9]|1[0-4]|a|one|two|three|four|five|six|seven|eight|nine|"
     r"ten|eleven|twelve|thirteen|fourteen)\s+days?\s+back",
     re.IGNORECASE,
 )
 #: 英文「off X for N days/until yesterday」：近期停药仍有抗凝作用
 _RECENT_STOP_OFF_EN = re.compile(
-    r"\boff\s+(?:of\s+)?(?:[\w'-]+\s+){0,3}(?:for\s+)?"
+    r"\boff\s+(?:of\s+)?"
+    # 与停药无关的对象（off work/smoking）不能算近期停药
+    # （第一百七十七轮复核 [13][14]）
+    r"(?!(?:\w+\s+){0,2}(?:smoking|drinking|work|working|job|"
+    r"school|duty|shift)\b)"
+    r"(?:[\w'-]+\s+){0,3}(?:for\s+)?"
     r"(?:(?:[1-9]|1[0-4]|one|two|three|four|five|six|seven|eight|"
-    r"nine|ten|eleven|twelve|thirteen|fourteen|a\s+few|several)"
-    r"\s+days?|(?:1|2|one|two)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple(?:\s+of)?\s+weeks?|a\s+few\s+weeks?)"
+    r"nine|ten|eleven|twelve|thirteen|fourteen|a\s+few|several|"
+    r"a\s+couple(?:\s+of)?|couple(?:\s+of)?)"
+    r"\s+days?|(?:1|2|one|two)\s+weeks?\b"
+    # 裸 a week 前必须有停药对象（came off warfarin a week ago）：
+    # 「off a week ago / off a weekend」与停药无关
+    # （第一百七十七轮复核 [14]）
+    r"|(?:[\w'-]+\s+){1,3}a\s+weeks?\b"
+    r"|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple(?:\s+of)?\s+weeks?|a\s+few\s+weeks?)\b"
     r"|yesterday|today|last\s+week"
     # since (last/this) Monday / last Friday / as of last week / since
     # this morning 同样是近期停药（第一百七十一轮 [6]、第一百七十二轮
@@ -2378,6 +2390,10 @@ def _alias_matches(text: str, alias: str) -> bool:
             # 逗号后更深：判定与归属用固定 90 字窗口，避免截断成
             # "aspir" 导致他药被判回本药（第九十一轮 [8]）
             en_suffix = text[match.end():right + 90]
+            # off 停药必须保留药名位置：拼接窗口会把「off warfarin
+            # a week ago」压成「off a week ago」，无法与「off a week
+            # ago（休假）」区分（第一百七十七轮复核 [14]）
+            off_span = text[max(0, match.start() - 40):right + 90]
             if _NEGATED_STOP_PREFIX.search(prefix):
                 # 「没有停用」= 仍在服用
                 return True
@@ -2445,13 +2461,14 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or _RECENT_STOP_CONTEXT.search(prefix + suffix)
                 or _RECENT_NO_EAT_CONTEXT.search(prefix + suffix)
                 or _RECENT_STOP_CONTEXT_EN.search(prefix + suffix)
-                or _RECENT_STOP_OFF_EN.search(prefix + suffix)
+                or _RECENT_STOP_OFF_EN.search(off_span)
                 # 英文跨分句近期停药：I used to take warfarin,
                 # stopped yesterday 与中文「之前吃…昨天停药」同义
                 or _RECENT_STOP_CONTEXT_EN.search(far_suffix)
                 # 「1.5 weeks ago」的小数点会截断子句边界：把名称前的
                 # stopped 与远后缀拼接后再判一次（第一百三十八轮 [6]）
                 or _RECENT_STOP_CONTEXT_EN.search(prefix + far_suffix)
+                or _RECENT_STOP_OFF_EN.search(off_span)
                 or _RECENT_STOP_OFF_EN.search(far_suffix)
                 or _RECENT_SINCE_EN.search(prefix + far_suffix)
                 # 「1.5 weeks since」的小数点会截断子句边界：用更宽的左侧窗口复判（第一百三十九轮 [12]）
@@ -2934,6 +2951,19 @@ _CHILD_RELATIVE_RE = re.compile(
     r"孩子(?:他)?(?:爸|妈)|孩子的(?:爸爸|妈妈)|"
     r"孩子(?:爷爷|奶奶|外婆|外公|姥爷|姥姥)"
 )
+#: 家属分句里的「给他/喂孩子」结构：药喂给患儿本人，不能按
+#: 家属自身用药整句丢弃；否定受益与家属称谓宾语不算患儿服药
+#: （第一百七十七轮 [5]、复核 [2][12]）
+_CHILD_PATIENT_RECEIVER_RE = re.compile(
+    r"(?<!没)(?<!没有)(?<!不)(?<!别)(?<!未)"
+    r"(?:给|喂|让|叫|哄|帮)(?:他|她|孩子|宝宝|娃|患儿|"
+    r"儿子|女儿|我儿|我女)"
+    r"(?!别|不要|不能|不可以|不准|莫|勿|"
+    r"[爸妈]|他[爸妈]|爷爷|奶奶|外婆|外公|姥爷|姥姥|"
+    r"父亲|母亲|爹|娘|舅舅|舅妈|姑姑|姑父|叔叔|婶|阿姨|"
+    r"哥哥|姐姐|弟弟|妹妹|孙子|孙女|外孙|"
+    r"的?(?:爸爸|妈妈|父亲|母亲))"
+)
 #: 紧随家属用药分句的停药/续用分句仍属于该家属
 _FAMILY_STOP_FOLLOW_RE = re.compile(
     r"^(?:"
@@ -3274,6 +3304,22 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
         if any(
             marker in lowered for marker in _FAMILY_MEDICATION_MARKERS
         ):
+            receiver = (
+                _CHILD_PATIENT_RECEIVER_RE.search(current)
+                if child_patient else None
+            )
+            if (
+                child_patient
+                and receiver is not None
+                and any(
+                    marker in current for marker in _CHILD_SELF_MARKERS
+                )
+            ):
+                # 只保留受益动作之后的文本：受益动作之前的家属
+                # 自身用药不能计入患儿（第一百七十七轮 [5]、
+                # 复核 [11]）
+                kept.append(current[receiver.start():])
+                continue
             if (
                 child_patient
                 and not _CHILD_RELATIVE_RE.search(current)

@@ -1526,24 +1526,33 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
                 count = min(count, second)
         return float(count) if count else None
     meals = re.search(
-        # 「每日3餐后各1次/每天三顿饭后各一次/每日两餐后各一次/
-        # 每日三餐前各一次/每日3餐，每次1片」：餐次 × 每次剂量
-        # （第一百七十二轮 [10]、第一百七十三轮 [9]）
+        # 「每日3餐后各1次/每天三顿饭后各一次/每日3餐，每次1片」：
+        # 餐次 × 每次剂量（第一百七十二轮 [10]、第一百七十三轮 [9]）。
+        # 连接词可选：「每日3餐后1片」按每日 3 次；无连接词的显式
+        # 「次/服」是每日总次数，「服药」的服是动词不是单位
+        # （第一百七十七轮 [9]、复核 [7]）
         r"(?:每日|每天|一日|1日|1天)\s*"
         r"([一二两三四五六七八九十\d]+)\s*(?:餐|顿)\s*"
-        r"(?:饭)?\s*[前后]?\s*[，,]?\s*(?:各|每次|每餐|每顿)(?:各)?\s*"
+        r"(?:饭)?\s*[前后]?\s*[，,]?\s*"
+        r"(?P<conn>各|每次|每餐|每顿)?(?P<conn2>各)?\s*"
+        r"(?:服药|吃药|用药|口服|服|吃)?\s*"
+        r"(?:共|总共|一共)?\s*"
         r"([一二两三四五六七八九十半\d]+)?\s*"
-        r"((?:次|服|片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg|g))",
+        r"((?:次|服(?![药用])|片|粒|丸|袋|包|支|滴|ml|毫升|毫克|mg|g))",
         text,
     )
     if meals:
         meal_count = _frequency_count(meals.group(1))
-        per_meal = _frequency_count(meals.group(2) or "") or 1
-        unit = meals.group(3) or "次"
+        per_meal = _frequency_count(meals.group(4) or "") or 1
+        unit = meals.group(5) or "次"
         if meal_count and 1 <= meal_count <= 6:
             # 「每次2片」是剂量不是服药次数（第一百七十四轮 [10][15]）
             if unit in ("次", "服"):
-                return float(meal_count * per_meal)
+                if meals.group("conn") or meals.group("conn2"):
+                    # 各/每次/每餐：餐次 × 每次次数
+                    return float(meal_count * per_meal)
+                # 无连接词的显式次数是每日总次数（服药共1次）
+                return float(per_meal)
             return float(meal_count)
     split_dose = None
     if re.search(
@@ -19366,11 +19375,11 @@ class SessionStore:
                 " a.scheduled_at AS scheduled_at,"
                 " a.department AS department, a.doctor AS doctor"
                 " FROM appointments a"
-                " JOIN visit_records v"
-                "   ON v.followup_appointment_id = a.id"
                 " WHERE a.status = 'upcoming'"
                 "   AND a.note LIKE '%由就诊记录 #%自动创建%'"
-                "   AND v.followup_reminder_id = 0"
+                "   AND EXISTS (SELECT 1 FROM visit_records v"
+                "     WHERE v.followup_appointment_id = a.id"
+                "       AND v.followup_reminder_id = 0)"
                 "   AND NOT EXISTS (SELECT 1 FROM reminders r"
                 "     WHERE r.appointment_id = a.id AND r.done = 0)"
             ).fetchall()
@@ -19419,12 +19428,17 @@ class SessionStore:
                         follow_id,
                     ),
                 )
-                # 就诊链接改指新提醒，避免仍指向旧日期共享提醒
+                # 就诊链接改指新提醒，避免仍指向旧日期共享提醒；
+                # 只补空链接或悬空链接的就诊，不能覆盖另一就诊挂着的
+                # 有效独立提醒（第一百七十七轮 [8]、复核 [8]）
                 if int(follow_cursor.lastrowid or 0) > 0:
                     self._conn.execute(
                         "UPDATE visit_records"
                         " SET followup_reminder_id = ?"
-                        " WHERE followup_appointment_id = ?",
+                        " WHERE followup_appointment_id = ?"
+                        "   AND (followup_reminder_id = 0 OR"
+                        "        followup_reminder_id NOT IN"
+                        "        (SELECT id FROM reminders))",
                         (
                             int(follow_cursor.lastrowid),
                             follow_id,
