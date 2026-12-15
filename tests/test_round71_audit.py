@@ -7,6 +7,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CREATED = "2026-06-01T08:00:00"
@@ -415,14 +439,14 @@ def test_recorded_days_expand_session_messages(store):
         store._conn.execute(
             "INSERT INTO sessions(id, title, created_at, updated_at,"
             " profile, tags) VALUES (?,?,?,?,?,?)",
-            ("s-multi", "跨天", "2026-11-15T09:00:00",
-             "2026-11-16T09:00:00", "妈妈", "[]"),
+            ("s-multi", "跨天", _shift_fixed_dates("2026-11-15T09:00:00"),
+             _shift_fixed_dates("2026-11-16T09:00:00"), "妈妈", "[]"),
         )
         for mid, role, content, created in (
-            (1, "user", "问题一", "2026-11-15T09:00:00"),
-            (2, "assistant", "回答一", "2026-11-15T09:01:00"),
-            (3, "user", "问题二", "2026-11-16T09:00:00"),
-            (4, "assistant", "回答二", "2026-11-16T09:01:00"),
+            (1, "user", "问题一", _shift_fixed_dates("2026-11-15T09:00:00")),
+            (2, "assistant", "回答一", _shift_fixed_dates("2026-11-15T09:01:00")),
+            (3, "user", "问题二", _shift_fixed_dates("2026-11-16T09:00:00")),
+            (4, "assistant", "回答二", _shift_fixed_dates("2026-11-16T09:01:00")),
         ):
             store._conn.execute(
                 "INSERT INTO messages(session_id, id, role, content,"
@@ -430,10 +454,10 @@ def test_recorded_days_expand_session_messages(store):
                 ("s-multi", mid, role, content, "{}", created),
             )
     days = store.recorded_days("妈妈", 30)
-    assert "2026-11-15" in days
-    assert "2026-11-16" in days
+    assert _shift_fixed_dates("2026-11-15") in days
+    assert _shift_fixed_dates("2026-11-16") in days
     by_profile = store.recorded_days_by_profile(30)
-    assert "2026-11-15" in by_profile.get("妈妈", [])
+    assert _shift_fixed_dates("2026-11-15") in by_profile.get("妈妈", [])
 
 
 def test_weekly_previous_counts_cross_week_session(

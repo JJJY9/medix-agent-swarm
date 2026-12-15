@@ -7,6 +7,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CREATED = "2026-06-01T08:00:00"
@@ -357,19 +381,19 @@ def test_schedule_followup_does_not_steal_other_visit_appointment(
 
     store.save_profile("妈妈", {})
     visit_a = store.add_visit_record(
-        "妈妈", visit_date="2026-11-01", diagnosis="甲",
-        next_followup_date="2026-12-08",
+        "妈妈", visit_date=_shift_fixed_dates("2026-11-01"), diagnosis="甲",
+        next_followup_date=_shift_fixed_dates("2026-12-08"),
     )
     visit_b = store.add_visit_record(
-        "妈妈", visit_date="2026-11-02", diagnosis="乙",
-        next_followup_date="2026-12-20",
+        "妈妈", visit_date=_shift_fixed_dates("2026-11-02"), diagnosis="乙",
+        next_followup_date=_shift_fixed_dates("2026-12-20"),
     )
     appt = store.add_appointment(
-        "妈妈", "复诊：乙", scheduled_at="2026-12-20T09:00",
+        "妈妈", "复诊：乙", scheduled_at=_shift_fixed_dates("2026-12-20T09:00"),
         note=f"由就诊记录 #{visit_a['id']} 自动创建",
     )
     reminder = store.add_reminder(
-        "复诊提醒", "2026-12-19", profile="妈妈",
+        "复诊提醒", _shift_fixed_dates("2026-12-19"), profile="妈妈",
         appointment_id=appt["id"],
     )
     with store._lock, store._conn:
@@ -383,7 +407,7 @@ def test_schedule_followup_does_not_steal_other_visit_appointment(
     )
     result = api_server._schedule_followup_sync(store, visit_a["id"])
     kept = store.get_appointment(appt["id"])
-    assert kept["scheduled_at"].startswith("2026-12-20")
+    assert kept["scheduled_at"].startswith(_shift_fixed_dates("2026-12-20"))
     assert int(kept["owner_visit_id"] or 0) == visit_b["id"]
     a_row = store.get_visit_record(visit_a["id"])
     assert int(a_row["followup_appointment_id"] or 0) != appt["id"]

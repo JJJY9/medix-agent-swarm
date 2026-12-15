@@ -9,6 +9,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -281,8 +305,8 @@ def test_restore_backup_does_not_relink_rescheduled_visit(store):
 
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     store.update_appointment_partial(
@@ -290,7 +314,7 @@ def test_restore_backup_does_not_relink_rescheduled_visit(store):
     )
     backup = store.export_data()
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2026-10-20"
+        visit["id"], next_followup_date=_shift_fixed_dates("2026-10-20")
     )
     store.import_data(backup)
     row = store.get_visit_record(visit["id"])
@@ -302,14 +326,14 @@ def test_reopened_detached_reminder_deleted_on_reschedule(store):
 
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
     reminder_id = first["reminder"]["id"]
     extra, created = store.ensure_reminder(
-        "就诊：复诊：高血压", "2026-12-13", profile="妈妈",
+        "就诊：复诊：高血压", _shift_fixed_dates("2026-12-13"), profile="妈妈",
         appointment_id=appointment_id, match_due=False,
     )
     assert created and extra is not None
@@ -319,7 +343,7 @@ def test_reopened_detached_reminder_deleted_on_reschedule(store):
         store.get_reminder(reminder_id).get("appointment_id") or 0
     ) == 0
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2027-01-10"
+        visit["id"], next_followup_date=_shift_fixed_dates("2027-01-10")
     )
     assert store.get_reminder(reminder_id) is None
     assert store.get_reminder(extra["id"]) is None
@@ -330,15 +354,15 @@ def test_done_reminder_detached_when_appointment_dropped(store):
 
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
     reminder_id = first["reminder"]["id"]
     store.complete_reminder(reminder_id)
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2027-01-10"
+        visit["id"], next_followup_date=_shift_fixed_dates("2027-01-10")
     )
     assert store.get_appointment(appointment_id) is None
     reminder = store.get_reminder(reminder_id)

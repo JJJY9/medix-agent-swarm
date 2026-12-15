@@ -7,6 +7,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -259,8 +283,8 @@ def test_delete_visit_strips_marker_and_import_clears_dangling(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
@@ -275,7 +299,7 @@ def test_delete_visit_strips_marker_and_import_clears_dangling(store):
     try:
         source.save_profile("妈妈", {"sex": "女"})
         source.add_appointment(
-            "妈妈", "复诊：高血压", scheduled_at="2026-12-14T09:00",
+            "妈妈", "复诊：高血压", scheduled_at=_shift_fixed_dates("2026-12-14T09:00"),
             note="由就诊记录 #1 自动创建",
         )
         backup = source.export_data()
@@ -322,8 +346,8 @@ def test_restore_with_new_date_still_dedupes(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
@@ -337,7 +361,7 @@ def test_restore_with_new_date_still_dedupes(store):
     with pytest.raises(ValueError):
         store.update_appointment_partial(
             appointment_id, status="upcoming",
-            scheduled_at="2026-12-25T09:00",
+            scheduled_at=_shift_fixed_dates("2026-12-25T09:00"),
         )
     upcoming = store.list_appointments(None, "upcoming")
     assert len(upcoming) == 1
@@ -348,17 +372,17 @@ def test_reschedule_before_visit_date_degrades_appointment(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-11-11", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-11-11"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
     # 改到早于就诊日的日期：不能把 next_followup_date 写坏
     store.update_appointment_partial(
-        appointment_id, scheduled_at="2026-11-04T09:00"
+        appointment_id, scheduled_at=_shift_fixed_dates("2026-11-04T09:00")
     )
     refreshed = store.get_visit_record(visit["id"])
-    assert refreshed["next_followup_date"] == "2026-12-14"
+    assert refreshed["next_followup_date"] == _shift_fixed_dates("2026-12-14")
     appointment = store.get_appointment(appointment_id)
     assert appointment["owner_visit_id"] == 0
     assert "由就诊记录" not in (appointment.get("note") or "")

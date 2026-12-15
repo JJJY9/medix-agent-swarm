@@ -8,6 +8,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -313,8 +337,8 @@ def test_completed_followup_restore_rejects_duplicate(store):
 
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_a = first["appointment"]
@@ -324,7 +348,7 @@ def test_completed_followup_restore_rejects_duplicate(store):
     # 预约仍必须被拒绝
     other = store.add_appointment(
         "妈妈", "复诊：高血压",
-        scheduled_at="2026-12-14T09:00",
+        scheduled_at=_shift_fixed_dates("2026-12-14T09:00"),
         owner_visit_id=visit["id"],
     )
     store.set_visit_followup_links(visit["id"], other["id"], 0)
@@ -342,8 +366,8 @@ def test_completed_followup_restore_relinks_reminder(store):
 
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment = first["appointment"]
@@ -364,26 +388,26 @@ def test_schedule_followup_recreates_completed_reminder(store):
 
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     assert store.complete_reminder(first["reminder"]["id"])
     store.update_appointment_partial(
-        first["appointment"]["id"], scheduled_at="2026-12-20T09:00"
+        first["appointment"]["id"], scheduled_at=_shift_fixed_dates("2026-12-20T09:00")
     )
 
     # 改期本身就会重建待办提醒（第四十四轮）：安排复诊接口只需复用
     pending_after_reschedule = store.list_reminders(False, "妈妈")
     assert [
         item["due_at"] for item in pending_after_reschedule
-    ] == ["2026-12-19"]
+    ] == [_shift_fixed_dates("2026-12-19")]
 
     second = _schedule_followup_sync(store, visit["id"])
 
-    assert second["reminder"]["due_at"] == "2026-12-19"
+    assert second["reminder"]["due_at"] == _shift_fixed_dates("2026-12-19")
     pending = store.list_reminders(False, "妈妈")
-    assert [item["due_at"] for item in pending] == ["2026-12-19"]
+    assert [item["due_at"] for item in pending] == [_shift_fixed_dates("2026-12-19")]
 
 
 def test_delete_appointment_clears_done_reminder_and_visit_link(store):
@@ -391,8 +415,8 @@ def test_delete_appointment_clears_done_reminder_and_visit_link(store):
 
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     reminder_id = first["reminder"]["id"]
@@ -417,15 +441,15 @@ def test_import_new_visit_does_not_link_rescheduled_appointment(store):
 
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
     backup = store.export_data()
     store.update_appointment_partial(appointment_id, status="cancelled")
     store.update_appointment_partial(
-        appointment_id, scheduled_at="2026-12-25T09:00"
+        appointment_id, scheduled_at=_shift_fixed_dates("2026-12-25T09:00")
     )
     store.delete_visit_record(visit["id"])
     store.update_appointment_partial(appointment_id, status="upcoming")

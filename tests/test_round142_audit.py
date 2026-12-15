@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """第一百四十二轮审查修复的回归测试。"""
 import copy
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -398,12 +399,15 @@ def test_drift_twin_delete_edit_reimport_restores_deleted(tmp_path):
 def test_restored_parent_remaps_repeats_from_chain(tmp_path):
     # 被删父提醒恢复后，子提醒的 repeats_from 必须指向新主键
     # （第一百四十二轮 [12]）
+    # 固定日期随日历过期，改用相对未来的日期（第一百七十八轮）
+    d0 = (datetime.now() + timedelta(days=10)).strftime("%Y-%m-%d")
+    d1 = (datetime.now() + timedelta(days=17)).strftime("%Y-%m-%d")
     src = _store(tmp_path, "s12src")
     try:
         src._now = lambda: T
         src.save_profile("妈妈", {})
         parent = src.add_reminder(
-            "吃药", "2026-12-01", note="", profile="妈妈",
+            "吃药", d0, note="", profile="妈妈",
             advance_days=0, repeat_days=7,
         )
         src.complete_reminder(int(parent["id"]))
@@ -418,11 +422,11 @@ def test_restored_parent_remaps_repeats_from_chain(tmp_path):
         st.delete_reminder(1, False)
         assert st.import_data(copy.deepcopy(backup))["reminders"] == 1
         parent_row = st._conn.execute(
-            "SELECT id FROM reminders WHERE due_at = '2026-12-01'"
+            "SELECT id FROM reminders WHERE due_at = ?", (d0,)
         ).fetchone()
         parent_id = int(parent_row["id"])
         child = st._conn.execute(
-            "SELECT repeats_from FROM reminders WHERE due_at = '2026-12-08'"
+            "SELECT repeats_from FROM reminders WHERE due_at = ?", (d1,)
         ).fetchone()
         assert int(child["repeats_from"]) == parent_id
         assert st.reopen_reminder(parent_id) is True
@@ -431,11 +435,11 @@ def test_restored_parent_remaps_repeats_from_chain(tmp_path):
                 "SELECT due_at FROM reminders ORDER BY id"
             ).fetchall()
         ]
-        assert remaining == [("2026-12-01",)], remaining
+        assert remaining == [(d0,)], remaining
         result = st.complete_reminder_with_repeat(parent_id)
         assert result and result.get("next"), result
         nexts = st._conn.execute(
-            "SELECT repeats_from FROM reminders WHERE due_at = '2026-12-08'"
+            "SELECT repeats_from FROM reminders WHERE due_at = ?", (d1,)
         ).fetchall()
         assert len(nexts) == 1, [tuple(r) for r in nexts]
         assert int(nexts[0]["repeats_from"]) == parent_id

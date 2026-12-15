@@ -2,6 +2,31 @@
 import pytest
 
 from memory.session_store import SessionStore
+import re
+from datetime import datetime, timedelta
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 
 @pytest.fixture
@@ -255,14 +280,14 @@ def test_repeated_restore_with_primary_key_holes_is_idempotent(
     ids = []
     for index in range(10):
         med = store.add_medication("妈妈", f"药{index}", "1粒", "每日一次")
-        store.add_medication_log(med["id"], taken_at="2026-11-13T08:00")
+        store.add_medication_log(med["id"], taken_at=_shift_fixed_dates("2026-11-13T08:00"))
         ids.append(med["id"])
     # 创建时间各不相同（真实数据的常见形态）
     with store._lock, store._conn:
         for index, med_id in enumerate(ids):
             store._conn.execute(
                 "UPDATE medications SET created_at = ? WHERE id = ?",
-                (f"2026-11-01T08:00:{index:02d}", med_id),
+                (_shift_fixed_dates(f"2026-11-01T08:00:{index:02d}"), med_id),
             )
     assert store.delete_medication(ids[2]) is True
     backup = store.export_data()
@@ -292,13 +317,13 @@ def test_repeated_restore_with_shifted_ids_and_distinct_created(
     meds = []
     for index in range(4):
         med = store.add_medication("妈妈", f"药{index}", "1粒", "每日一次")
-        store.add_medication_log(med["id"], taken_at="2026-11-13T08:00")
+        store.add_medication_log(med["id"], taken_at=_shift_fixed_dates("2026-11-13T08:00"))
         meds.append(med)
     with store._lock, store._conn:
         for index, med in enumerate(meds):
             store._conn.execute(
                 "UPDATE medications SET created_at = ? WHERE id = ?",
-                (f"2026-11-01T09:00:{index:02d}", med["id"]),
+                (_shift_fixed_dates(f"2026-11-01T09:00:{index:02d}"), med["id"]),
             )
     backup = store.export_data()
 
@@ -361,11 +386,11 @@ def test_repeated_restore_with_shifted_ids_keeps_log_mapping(
     """目标库 id 与备份主键漂移时，重复恢复不能复制或错挂用药打卡。"""
     for name in ("药A", "药B", "药C", "药D"):
         med = store.add_medication("妈妈", name, "1粒", "每日一次")
-        store.add_medication_log(med["id"], taken_at="2026-11-13T08:00")
+        store.add_medication_log(med["id"], taken_at=_shift_fixed_dates("2026-11-13T08:00"))
     # 固定为同一秒，确定性地构造「同秒身份组」（避免跨越秒边界）
     with store._lock, store._conn:
         store._conn.execute(
-            "UPDATE medications SET created_at = '2026-11-13T08:00:00'"
+            _shift_fixed_dates("UPDATE medications SET created_at = '2026-11-13T08:00:00'")
         )
     backup = store.export_data()
 

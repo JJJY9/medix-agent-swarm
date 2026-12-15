@@ -8,6 +8,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CREATED = "2026-06-01T08:00:00"
@@ -237,8 +261,8 @@ def test_import_reminder_link_profile_matches_visit(store):
     store.save_profile("妈妈", {"sex": "女"})
     store.save_profile("爸爸", {"sex": "男"})
     visit = store.add_visit_record(
-        "爸爸", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "爸爸", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     backup = store.export_data()
@@ -258,14 +282,14 @@ def test_downgraded_appointment_not_reowned(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
     backup = store.export_data()
     store.update_appointment_partial(
-        appointment_id, scheduled_at="2026-09-01T09:00"
+        appointment_id, scheduled_at=_shift_fixed_dates("2026-09-01T09:00")
     )
     store.import_data(backup)
     appointment = store.get_appointment(appointment_id)
