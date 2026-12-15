@@ -196,7 +196,11 @@ def test_weekly_report_uses_calendar_window(client_and_store):
         "metric": "weight", "value1": 70, "measured_at": out_window,
     })
 
-    report = client.get("/api/reports/weekly", params={"days": 7}).json()
+    # 家庭范围（未传 profile）不再输出跨成员平均值（第一百七十九轮
+    # [14]）；未指定档案视图单独保留均值，日历窗口口径不变
+    report = client.get(
+        "/api/reports/weekly", params={"days": 7, "profile": ""}
+    ).json()
 
     assert report["metrics"]["count"] == 1
     assert report["metrics"]["by_metric"][0]["avg_value1"] == 60.0

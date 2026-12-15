@@ -394,7 +394,7 @@ def test_web_open_failure_keeps_inflight_marker():
     catch_start = source.index("  } catch (err) {", open_start)
     catch_block = source[
         catch_start:source.index(
-            "    if (seq !== openSessionSeq || busy) return false;",
+            "      || openProfileSeq !== profileSelectionSeq",
             catch_start,
         )
     ]

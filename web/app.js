@@ -5427,6 +5427,9 @@ async function openSession(id) {
     || safeSessionGet(DEEP_LINK_EDITED_KEY) === id
   );
   const seq = ++openSessionSeq;
+  // 第179轮 [15]：拉取期间用户切换档案（applySelectedProfile 在无会话
+  // 时只递增 profileSelectionSeq）后，晚到的历史会话响应不能覆盖新选择
+  const openProfileSeq = profileSelectionSeq;
   sessionOpenInFlight = true;
   openSessionTarget = id;
   // 上一次打开可能留下在途草稿标记：只清除不属于本次打开目标的
@@ -5470,8 +5473,13 @@ async function openSession(id) {
     }
     const data = await res.json();
     // 拉取期间用户可能已经发起了新会诊：此时不能再渲染历史，
-    // 否则会把流式输出清空并把 sessionId 改回旧会话
-    if (seq !== openSessionSeq || busy) return false;
+    // 否则会把流式输出清空并把 sessionId 改回旧会话；
+    // 用户手动换档同样作废晚到的历史会话响应（第一百七十九轮 [15]）
+    if (
+      seq !== openSessionSeq
+      || openProfileSeq !== profileSelectionSeq
+      || busy
+    ) return false;
     // 等待期间用户可能刚编辑了补充信息：与 restoreCurrentSession
     // 一致，冲突标志必须在响应返回后重新读取，不能在 await 前固化
     const draftConflictNow = deepLinkOpen && Boolean(
@@ -5583,7 +5591,11 @@ async function openSession(id) {
     // 目标时 settleDraftForSession 仍能按目标消费；删除后重试会
     // 被当成属主不符，把排队主诉静默挪进旧会话暂存槽
     // （第一百五十四轮 [15]、第一百七十二轮 [15]）
-    if (seq !== openSessionSeq || busy) return false;
+    if (
+      seq !== openSessionSeq
+      || openProfileSeq !== profileSelectionSeq
+      || busy
+    ) return false;
     closeHistory();
     const failedCurrent = id === (sessionId || '');
     if (err && err.sessionDeleted) {
@@ -15635,6 +15647,13 @@ function weeklyMetricText(row) {
   const average = row.avg_value2 === null || row.avg_value2 === undefined
     ? `${row.avg_value1}${unit}`
     : `${row.avg_value1}/${row.avg_value2}${unit}`;
+  if (row.avg_value1 === null || row.avg_value1 === undefined) {
+    // 家庭范围不提供跨成员平均，只显示次数（第一百七十九轮 [14]）
+    if (row.avg_basis === 'day' && Number(row.day_count) > 0) {
+      return `${name} ${row.day_count} 天`;
+    }
+    return `${name} ${row.count} 次`;
+  }
   let change = '';
   const previous = row.prev_avg_value1;
   if (previous !== null && previous !== undefined) {
@@ -21304,10 +21323,27 @@ async function handleLaunchAction() {
 
   if (action === 'new') {
     const launchSessionId = sessionId;
+    // 第179轮 [23]：登记 createMeta 区分新建失败与 await 期间被
+    // openSession/另一次 startNewSession 接管
+    const beforeOpenSeq = openSessionSeq;
+    const createMeta = {};
+    pendingSessionCreateMeta = createMeta;
     const created = await startNewSession();
+    if (pendingSessionCreateMeta === createMeta) {
+      pendingSessionCreateMeta = null;
+    }
     resolveLaunchNewSession(Boolean(created));
     clearActionParam();
-    if (created === false && sessionId === launchSessionId) {
+    const launchHandled = openSessionSeq !== (
+      typeof createMeta.seq === 'number'
+        ? createMeta.seq
+        : beforeOpenSeq
+    );
+    if (
+      created === false
+      && sessionId === launchSessionId
+      && !launchHandled
+    ) {
       // 新建失败：下一次提交不能落进恢复出来的上一会话——标记
       // 下次提交换新会话（第一百四十二轮 [7]）。仅当会话未被用户
       // 打开历史/手动新建接管时才标记：被接管时 startNewSession

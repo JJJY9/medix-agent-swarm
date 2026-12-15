@@ -3786,7 +3786,9 @@ async def require_access_token(request: Request, call_next):
                 # 共享键（共享桶/spoof/IPv6 /64 聚合）不是可证明的
                 # 独立客户端：不能用每来源 10 次桶做比较前硬预锁定，
                 # 否则任何一个人输错 10 次令牌就锁住整片用户；统一按
-                # 回环共享桶的高阈值计数，预锁定检查对聚合键跳过
+                # 回环共享桶的高阈值计数。聚合桶满后同样必须先前置
+                # 429 停止令牌比较，否则 /64 桶满只是把 401 换成 429，
+                # 仍可持续逐次猜解（第一百七十九轮 [12]）
                 pre_shared = bool(shared_bucket or gate_unprovable)
                 if appended_address:
                     # 代理追加地址可证明：失败计数必须落在与预锁定
@@ -3804,31 +3806,35 @@ async def require_access_token(request: Request, call_next):
                         if pre_loopback
                         else _client_ip_key(request)
                     )
-                pre_blocked, pre_retry = (
-                    (False, 0.0)
-                    if pre_aggregate
-                    else pre_limiter.is_blocked(pre_key)
-                )
+                pre_blocked, pre_retry = pre_limiter.is_blocked(pre_key)
                 if pre_blocked and pre_retry > 0:
-                    # 失败桶已满：先释放比较闸门再退避（最多 5 秒），
-                    # 错误令牌的睡眠不能占着共享锁把全家的请求拖慢；
-                    # 退避结束直接 429，不再执行令牌比较
-                    _auth_compare_exit(gate_handle)
-                    gate_handle = None
-                    await asyncio.sleep(min(pre_retry, 5.0))
-                    return add_security_headers(JSONResponse(
-                        status_code=429,
-                        content={
-                            "detail": "访问令牌错误次数过多，请稍后再试。",
-                            "code": "auth_rate_limited",
-                            "retry_after": round(pre_retry, 1),
-                        },
-                        headers={
-                            "Retry-After": str(
-                                max(1, math.ceil(pre_retry))
-                            )
-                        },
-                    ))
+                    if pre_aggregate:
+                        # 第179轮复核 [5]：IPv6 /64 聚合桶不做硬预锁定，
+                        # 否则一人输错令牌全家正确令牌被锁 429；桶满后
+                        # 每次比较前退避最多 5 秒（≈全局 60 次/5 分钟），
+                        # 既不锁死同 /64 的正确令牌，也把猜解速率压回
+                        # 设计量级（第一百七十九轮 [12]）
+                        await asyncio.sleep(min(pre_retry, 5.0))
+                    else:
+                        # 失败桶已满：先释放比较闸门再退避（最多 5 秒），
+                        # 错误令牌的睡眠不能占着共享锁把全家的请求拖慢；
+                        # 退避结束直接 429，不再执行令牌比较
+                        _auth_compare_exit(gate_handle)
+                        gate_handle = None
+                        await asyncio.sleep(min(pre_retry, 5.0))
+                        return add_security_headers(JSONResponse(
+                            status_code=429,
+                            content={
+                                "detail": "访问令牌错误次数过多，请稍后再试。",
+                                "code": "auth_rate_limited",
+                                "retry_after": round(pre_retry, 1),
+                            },
+                            headers={
+                                "Retry-After": str(
+                                    max(1, math.ceil(pre_retry))
+                                )
+                            },
+                        ))
             if (
                 not known_token
                 and _trust_proxy_headers()
@@ -8421,6 +8427,47 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
                 and current_plan_day
                 and tomb_plan_day != current_plan_day
             )
+            if not tomb_plan_day and not tomb_plan_stale:
+                # 第179轮 [10]：升级前旧墓碑缺计划日侧车键；预约在
+                # 墓碑之后改期过（或旧版改期态无时间戳）时按旧计划
+                # 墓碑处理，新计划照常创建提醒
+                try:
+                    resched_raw = str(
+                        store.get_app_state(
+                            "appointment_rescheduled_"
+                            f"{int(appointment['id'])}"
+                        ) or ""
+                    )
+                except Exception:
+                    resched_raw = ""
+                resched_last = ""
+                resched_previous = set()
+                if resched_raw and resched_raw != "1":
+                    try:
+                        resched_data = json.loads(resched_raw)
+                    except (TypeError, ValueError):
+                        resched_data = None
+                    if isinstance(resched_data, dict):
+                        resched_last = str(
+                            resched_data.get("last") or ""
+                        )
+                        resched_previous = {
+                            str(day)[:10]
+                            for day in (resched_data.get("previous") or [])
+                            if day
+                        }
+                # 只有本次改期确实跨日（改期前计划日与当前计划日不同）
+                # 才是「旧计划墓碑」：同日只改时间不能复活用户已删除
+                # 的提醒（第一百七十九轮复核 [9]）
+                plan_day_changed = any(
+                    day != current_plan_day for day in resched_previous
+                )
+                if resched_raw and plan_day_changed and (
+                    not resched_last
+                    or not deleted_marker
+                    or deleted_marker < resched_last
+                ):
+                    tomb_plan_stale = True
         if (
             reminder is None
             and orphan_reminder is not None
@@ -9888,6 +9935,18 @@ async def _weekly_report_impl(
         for entry in grouped.values()
     ]
     metric_rows.sort(key=lambda row: row["metric"])
+    if profile is None:
+        # 第179轮 [14]：家庭范围跨成员合并的平均/峰值/环比没有意义
+        # （爸爸 160/100 会被妈妈正常读数稀释），只保留计数与
+        # 成员级告警；均值类字段显式置空
+        for row in metric_rows:
+            for aggregate_key in (
+                "avg_value1", "avg_value2", "max_value1", "max_value2",
+                "lowest", "peak", "peak2", "latest", "earliest",
+                "prev_avg_value1", "prev_avg_value2",
+            ):
+                if aggregate_key in row:
+                    row[aggregate_key] = None
 
     symptom_counts: dict = {}
     severity_total = 0
@@ -9941,7 +10000,9 @@ async def _weekly_report_impl(
         for item in severe_candidates:
             if item not in ordered:
                 ordered.append(item)
-        severe_items = ordered[:3]
+        # 第179轮 [22]：家庭范围保留所有成员的重度症状，不在周报
+        # 层硬截断 3 条；展示预算由健康提示按详情长度控制
+        severe_items = ordered
     else:
         severe_items = severe_candidates[:3]
 
@@ -10315,6 +10376,9 @@ async def _weekly_report_impl(
         ]
         for metric, groups in context_groups.items()
     }
+    if profile is None:
+        # 第179轮 [14]：分情境均值同样是跨成员混算，家庭范围不提供
+        metric_contexts = {}
 
     critical_count = 0
     critical_items = []
@@ -11192,22 +11256,48 @@ def _build_health_insights(
     symptoms = report.get("symptoms") or {}
     max_severity = int(symptoms.get("max_severity") or 0)
     if max_severity >= 7:
+        severe_source = symptoms.get("severe_items") or []
+        severe_profiles = sorted({
+            str(item.get("profile") or "")
+            for item in severe_source
+            if item.get("profile")
+        })
+        if not family_scope:
+            severe_source = severe_source[:3]
+        severe_parts = [
+            (
+                f"{item.get('profile') or '未指定档案'}："
+                if family_scope else ""
+            )
+            + f"{item.get('symptom')} "
+            f"{int(item.get('severity') or 0)}/10"
+            for item in severe_source
+        ]
+        if not severe_parts:
+            severe_parts = [
+                str(item.get("symptom") or "")
+                for item in (symptoms.get("top") or [])[:3]
+            ]
+        severe_detail = "、".join(severe_parts)
+        if family_scope and len(severe_detail) > 200:
+            # 详情上限 200 字：截到最后一个完整条目并标注总人数
+            kept = []
+            used = 0
+            for part in severe_parts:
+                if used + len(part) + (1 if kept else 0) > 185:
+                    break
+                used += len(part) + (1 if kept else 0)
+                kept.append(part)
+            suffix = (
+                f" 等 {len(severe_profiles)} 位成员"
+                if len(severe_profiles) > 1 else ""
+            )
+            severe_detail = "、".join(kept) + suffix
         insights.append(_health_insight(
             "symptoms_severe",
             "warning",
             f"近 {days} 天出现重度症状（最高 {max_severity}/10）",
-            "、".join(
-                (
-                    f"{item.get('profile') or '未指定档案'}："
-                    if family_scope else ""
-                )
-                + f"{item.get('symptom')} "
-                f"{int(item.get('severity') or 0)}/10"
-                for item in (symptoms.get("severe_items") or [])[:3]
-            ) or "、".join(
-                str(item.get("symptom") or "")
-                for item in (symptoms.get("top") or [])[:3]
-            ),
+            severe_detail,
             "若症状持续或加重，请及时就医。",
             "symptom",
         ))
@@ -11763,9 +11853,35 @@ def _build_health_insights(
     insights.sort(
         key=lambda item: HEALTH_INSIGHT_LEVEL_ORDER.get(item["level"], 9)
     )
-    # 家庭范围逐成员告警数量随成员数增长：8 条会把靠后成员的目标/
-    # 血糖告警整体截掉，按成员规模放宽上限
-    limit = 8 if not family_scope else max(8, 8 * 3)
+    # 家庭范围逐成员告警数量随成员数增长：固定 24 条会把靠后成员的
+    # 目标/血糖告警整体截掉。上限按实际成员数与成员级告警总数动态
+    # 放宽，并给全局提示预留 24 条额度（第一百七十九轮 [13]）
+    if family_scope:
+        family_members = {
+            str(alert.get("profile") or "")
+            for alert in (
+                (report.get("member_metric_alerts") or [])
+                + (report.get("member_glucose_alerts") or [])
+            )
+        }
+        # 仅产生 metric_bp_single 的成员（member_bp_peaks）同样计入
+        # 家庭上限，否则成员多时末尾 warning 会被截断
+        # （第一百七十九轮复核 [11]）
+        family_members |= {
+            str(member or "")
+            for member in (report.get("member_bp_peaks") or {})
+        }
+        member_alert_total = (
+            len(report.get("member_metric_alerts") or [])
+            + len(report.get("member_glucose_alerts") or [])
+        )
+        limit = max(
+            24,
+            8 * max(len(family_members), 1) + member_alert_total,
+            member_alert_total + 24,
+        )
+    else:
+        limit = 8
     return insights[:limit]
 
 
@@ -14186,6 +14302,7 @@ async def set_metric_target(request: MetricTargetRequest):
 async def delete_metric_target(metric: str, profile: str = ""):
     """删除某档案某指标的自定义目标。"""
     from memory import get_session_store
+    from memory.session_store import _normalize_profile_name
 
     ok = await asyncio.to_thread(
         get_session_store().delete_metric_target, profile, metric
@@ -14193,10 +14310,13 @@ async def delete_metric_target(metric: str, profile: str = ""):
     if not ok:
         raise HTTPException(status_code=404, detail="目标不存在")
     store = get_session_store()
+    # 第179轮 [24]：清理前缀与存储层/审计键同用规范化档案名，
+    # 查询参数带首尾空白时旧明文审计同样要清掉
+    normalized = _normalize_profile_name(profile)
     await asyncio.to_thread(
         store.redact_audit_targets,
         ["metric_target.set", "metric_target.delete"],
-        f"{profile or '未指定'}·",
+        f"{normalized or '未指定'}·",
         metric,
     )
     await record_audit(
@@ -14280,6 +14400,14 @@ async def delete_profile(name: str):
     audit_entries = await asyncio.to_thread(
         store.list_audit_log, 100000
     )
+    # 现有其它档案名：旧名可能已被重建为独立新档案，双向遍历改名链
+    # 不能把现存档案的审计一并清理（第一百七十九轮复核 [10]）
+    other_existing_names = {
+        _normalize_profile_name(str(item.get("name") or ""))
+        for item in await asyncio.to_thread(store.list_profiles)
+        if str(item.get("name") or "")
+    }
+    other_existing_names.discard(normalized_name)
     chain_names = {normalized_name}
     growing = True
     while growing:
@@ -14289,13 +14417,21 @@ async def delete_profile(name: str):
                 continue
             target = str(entry.get("target") or "").strip()
             detail = str(entry.get("detail") or "").strip()
-            if detail in chain_names and target and (
-                target not in chain_names
+            if (
+                detail in chain_names
+                and target
+                and target not in chain_names
+                and _normalize_profile_name(target)
+                not in other_existing_names
             ):
                 chain_names.add(target)
                 growing = True
-            if target in chain_names and detail and (
-                detail not in chain_names
+            if (
+                target in chain_names
+                and detail
+                and detail not in chain_names
+                and _normalize_profile_name(detail)
+                not in other_existing_names
             ):
                 chain_names.add(detail)
                 growing = True
@@ -14337,6 +14473,7 @@ async def delete_profile(name: str):
             ["profile.rename"],
             chain_name,
             "renamed",
+            exact=True,
         )
         # 旧版本写入的 profile.save/profile.delete 明文 target 与
         # profile.rename target 同样按改名链逐一名清理，避免旧姓名
@@ -14405,25 +14542,86 @@ async def rename_profile(name: str, request: ProfileRenameRequest):
             )
     store = get_session_store()
     old_key = _profile_audit_key(name)
-    await asyncio.to_thread(
-        store.redact_audit_targets,
-        ["profile.rename"],
-        _normalize_profile_name(name),
-        old_key,
-        "renamed",
+    # 第179轮 [16]：档案名无分隔符，清理历史审计必须精确匹配，不能
+    # 按前缀误伤同前缀档案（改名「妈」不能改「妈妈」的审计行）；同时
+    # 沿旧格式改名链收集旧名，一次性清理旧名明文与其指标目标审计
+    normalized_old = _normalize_profile_name(name)
+    rename_entries = await asyncio.to_thread(
+        store.list_audit_log, 100000
     )
-    await asyncio.to_thread(
-        store.redact_audit_targets,
-        ["profile.save", "profile.delete"],
-        _normalize_profile_name(name),
-        old_key,
-    )
-    await asyncio.to_thread(
-        store.redact_audit_targets,
-        ["metric_target.set", "metric_target.delete"],
-        f"{_normalize_profile_name(name)}·",
-        "metric_target",
-    )
+    # 现有其它档案名（改名后新名字也算现存）：旧名可能已被重建为
+    # 独立新档案，双向遍历改名链不能把现存档案的审计一并清理
+    # （第一百七十九轮复核 [10]）
+    other_existing_names = {
+        _normalize_profile_name(str(item.get("name") or ""))
+        for item in await asyncio.to_thread(store.list_profiles)
+        if str(item.get("name") or "")
+    }
+    other_existing_names -= {
+        normalized_old, _normalize_profile_name(new_name)
+    }
+    rename_chain = {normalized_old, name}
+    rename_chain.discard("")
+    growing = True
+    while growing:
+        growing = False
+        for entry in rename_entries:
+            if str(entry.get("action") or "") != "profile.rename":
+                continue
+            target = str(entry.get("target") or "").strip()
+            detail = str(entry.get("detail") or "").strip()
+            if (
+                detail in rename_chain
+                and target
+                and target not in rename_chain
+                and _normalize_profile_name(target)
+                not in other_existing_names
+            ):
+                rename_chain.add(target)
+                growing = True
+            if (
+                target in rename_chain
+                and detail
+                and detail not in rename_chain
+                and _normalize_profile_name(detail)
+                not in other_existing_names
+            ):
+                rename_chain.add(detail)
+                growing = True
+    rename_chain = {
+        chain_name for chain_name in rename_chain
+        if _normalize_profile_name(chain_name)
+        not in other_existing_names
+    }
+    for chain_name in sorted(rename_chain):
+        await asyncio.to_thread(
+            store.redact_audit_targets,
+            ["metric_target.set", "metric_target.delete"],
+            f"{chain_name}·",
+            "metric_target",
+        )
+        await asyncio.to_thread(
+            store.redact_audit_details,
+            ["profile.rename"],
+            chain_name,
+            "renamed",
+            exact=True,
+        )
+        await asyncio.to_thread(
+            store.redact_audit_targets,
+            ["profile.rename"],
+            chain_name,
+            old_key,
+            "renamed",
+            exact=True,
+        )
+        await asyncio.to_thread(
+            store.redact_audit_targets,
+            ["profile.save", "profile.delete"],
+            chain_name,
+            old_key,
+            exact=True,
+        )
     await record_audit("profile.rename", _profile_audit_key(new_name))
     return {"ok": True, "old_name": name, "name": new_name}
 
@@ -15326,12 +15524,17 @@ async def family_overview(days: int = 7):
                         + f"{peak_value:g}{unit_text}"
                     )
         if max_over >= 2 or (
-            peak.get("bp_sys", 0.0) >= 160
-            or peak.get("bp_dia", 0.0) >= 100
+            (bp_show_peaks.get(member) or {}).get(
+                "sys", peak.get("bp_sys", 0.0)
+            ) >= 160
+            or (bp_show_peaks.get(member) or {}).get(
+                "dia", peak.get("bp_dia", 0.0)
+            ) >= 100
         ):
             # 与健康提示 member_metric_alerts 同口径：单指标多次超标
-            # 或重度峰值按 warning 展示，不因最新一条正常而降级
-            # （第一百六十九轮 [14]）
+            # 或重度峰值按 warning 展示，不因最新一条正常而降级；
+            # 重度峰值取全部读数（与健康提示/详情展示的峰值同源），
+            # 达标读数上的 ≥160/100 同样按 warning（第一百七十九轮 [21]）
             level = "warning"
         detail = "、".join(parts)
         if details:

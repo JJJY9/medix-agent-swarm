@@ -10019,6 +10019,146 @@ class SessionStore:
                 != _normalize_profile_name(str(values[0]))
             )
 
+        def _candidate_matches_other_backup_full(candidate: int) -> bool:
+            """候选是否与另一条同秒同档案备份行软字段+内容一致且尾字段更偏向它。
+
+            这正是既有启发式会判「孪生碰撞、宁重复勿丢」的场景。
+            """
+            soft_columns = IMPORT_SOFT_COLUMNS.get(table)
+            if not soft_columns or not backup_softs:
+                return False
+            select = ["profile"] + list(soft_columns)
+            if content_columns:
+                select += [
+                    column for column in content_columns
+                    if column not in select
+                ]
+            try:
+                row = self._conn.execute(
+                    f"SELECT {', '.join(select)} FROM {table}"
+                    " WHERE id = ?",
+                    (candidate,),
+                ).fetchone()
+            except sqlite3.Error:
+                return False
+            if row is None:
+                return False
+            soft_fp = self._db_content_fingerprint(row, soft_columns)
+            content_fp = (
+                self._db_content_fingerprint(row, content_columns)
+                if content_columns else None
+            )
+            candidate_profile = _normalize_profile_name(
+                str(row["profile"] or "")
+            )
+            created_key = str(created_at_value or "")
+            for other_id in backup_softs:
+                if other_id == raw_id:
+                    continue
+                if backup_created and backup_created.get(
+                    other_id
+                ) != created_key:
+                    continue
+                if backup_profiles and _normalize_profile_name(
+                    backup_profiles.get(other_id) or ""
+                ) != candidate_profile:
+                    continue
+                if backup_softs.get(other_id) != soft_fp:
+                    continue
+                if content_fp is not None and backup_contents and (
+                    backup_contents.get(other_id) != content_fp
+                ):
+                    continue
+                # 直接与该兄弟行的尾字段得分比较（_tail_prefers_sibling
+                # 只看与 raw_id 同内容的兄弟，会漏掉内容不同的完全孪生；
+                # 第一百七十九轮复核 [8]）
+                if tail_where is None:
+                    return False
+                return _tail_match_score(
+                    candidate, other_id
+                ) > _tail_match_score(candidate, raw_id)
+            return False
+
+        def _candidate_soft_matches_deleted_sibling(candidate: int) -> bool:
+            """候选软字段已改成另一备份行的软字段（不再等于本行备份）。"""
+            soft_columns = IMPORT_SOFT_COLUMNS.get(table)
+            if not soft_columns or not backup_softs:
+                return False
+            try:
+                row = self._conn.execute(
+                    f"SELECT {', '.join(soft_columns)} FROM {table}"
+                    " WHERE id = ?",
+                    (candidate,),
+                ).fetchone()
+            except sqlite3.Error:
+                return False
+            if row is None:
+                return False
+            fingerprint = self._db_content_fingerprint(row, soft_columns)
+            own = backup_softs.get(raw_id)
+            if own is not None and fingerprint == own:
+                return False
+            created_key = str(created_at_value or "")
+            return any(
+                other_id != raw_id
+                and values == fingerprint
+                and (
+                    not backup_created
+                    or backup_created.get(other_id) == created_key
+                )
+                for other_id, values in backup_softs.items()
+            )
+
+        # 行级来源侧车是最强归属证据：本备份行（含无 id 合成负键）
+        # 创建且已被本地编辑的存活行直接认领，避免软字段收窄/尾字段
+        # 歧义把它排除后补插改前旧副本（含跨档案改挂并改名复活旧版本）
+        # （第一百七十九轮 [3][4][7]）。
+        # 候选当前状态若正好是另一条备份行的完全孪生（编辑成同名/同内容
+        # 兄弟），或软字段被改成另一条备份行的软字段，仍按既有歧义
+        # 契约处理（round147/148/160/178 保留集/宁重复勿丢）
+        if created_at_value and pre_existing_ids:
+            try:
+                origin_pool = self._conn.execute(
+                    f"SELECT id FROM {table} WHERE created_at = ?",
+                    (str(created_at_value),),
+                ).fetchall()
+            except sqlite3.Error:
+                origin_pool = []
+            origin_owned_edited = []
+            for origin_row in origin_pool:
+                origin_id = int(origin_row["id"])
+                if (
+                    origin_id in reserved
+                    or origin_id in moved
+                    or origin_id in matched
+                    or origin_id not in pre_existing_ids
+                ):
+                    continue
+                if _row_raw_origin(origin_id) != raw_id:
+                    continue
+                if not _candidate_edited(origin_id):
+                    continue
+                if not _candidate_content_matches_backup(origin_id):
+                    # 内容列（剂量/到期日等）已被本地编辑：沿用既有
+                    # 「宁重复勿丢」契约按被删记录补回原内容，不直认领
+                    # （round37 主键空洞/round147 等）
+                    continue
+                if _candidate_from_other_backup(origin_id):
+                    continue
+                if _foreign_local_new_blocked(origin_id):
+                    continue
+                if _auto_followup_moved_copy(origin_id):
+                    # 自动复诊预约被改挂到其他档案：原档案必须补插
+                    # 恢复副本，不能吞掉改挂行（第一百七十九轮复核 [4]）
+                    continue
+                if _candidate_matches_other_backup_full(origin_id):
+                    continue
+                if _candidate_soft_matches_deleted_sibling(origin_id):
+                    continue
+                origin_owned_edited.append(origin_id)
+            if len(origin_owned_edited) == 1:
+                return _claim(origin_owned_edited[0], mark_moved=True)
+
         if raw_id > 0 and content_where:
             step1_clause = ""
             step1_params: Tuple[Any, ...] = ()
@@ -16466,6 +16606,7 @@ class SessionStore:
                                AND doctor = ? AND facility = ?
                                AND advice = ? AND prescription = ?
                                AND note = ?
+                               AND COALESCE(next_followup_date, '') = ?
                             """,
                             (
                                 normalized["profile"],
@@ -16477,6 +16618,7 @@ class SessionStore:
                                 normalized["advice"],
                                 normalized["prescription"],
                                 normalized["note"],
+                                normalized["next_followup_date"] or "",
                             ),
                         ).fetchone()
                     if duplicate is not None:
@@ -16685,6 +16827,8 @@ class SessionStore:
                              WHERE profile = ? AND name = ?
                                AND diagnosed_at = ? AND status = ?
                                AND severity = ?
+                               AND COALESCE(icd10, '') = ?
+                               AND COALESCE(note, '') = ?
                             """,
                             (
                                 normalized["profile"],
@@ -16692,6 +16836,8 @@ class SessionStore:
                                 normalized["diagnosed_at"],
                                 normalized["status"],
                                 normalized["severity"],
+                                normalized["icd10"] or "",
+                                normalized["note"] or "",
                             ),
                         ).fetchone()
                     if duplicate is not None:
@@ -22749,6 +22895,79 @@ class SessionStore:
                                         )[:10]
                                         == tomb_plan_match.group(1)
                                     )
+                                    if (
+                                        not tomb_plan_stale
+                                        and not tomb_plan_day
+                                        and tomb_plan_match is not None
+                                        and str(
+                                            normalized["scheduled_at"] or ""
+                                        )[:10]
+                                        == tomb_plan_match.group(1)
+                                    ):
+                                        # 第179轮 [9]：升级前的旧墓碑缺计划
+                                        # 日侧车键，改期记录晚于墓碑时同样
+                                        # 是旧计划墓碑，不能删掉当前计划
+                                        # 仍链接的脱钩提醒
+                                        try:
+                                            resched_raw = str(
+                                                self.get_app_state(
+                                                    "appointment_rescheduled_"
+                                                    f"{int(appointment_id)}"
+                                                ) or ""
+                                            )
+                                        except sqlite3.Error:
+                                            resched_raw = ""
+                                        resched_last = ""
+                                        resched_previous = set()
+                                        if (
+                                            resched_raw
+                                            and resched_raw != "1"
+                                        ):
+                                            try:
+                                                resched_data = json.loads(
+                                                    resched_raw
+                                                )
+                                            except (
+                                                TypeError, ValueError
+                                            ):
+                                                resched_data = None
+                                            if isinstance(
+                                                resched_data, dict
+                                            ):
+                                                resched_last = str(
+                                                    resched_data.get("last")
+                                                    or ""
+                                                )
+                                                resched_previous = {
+                                                    str(day)[:10]
+                                                    for day in (
+                                                        resched_data.get(
+                                                            "previous"
+                                                        ) or []
+                                                    )
+                                                    if day
+                                                }
+                                        current_tomb_day = (
+                                            tomb_plan_match.group(1)
+                                        )
+                                        # 只有改期确实跨日才是旧计划墓碑：
+                                        # 同日只改时间不能复活已删除提醒
+                                        # （第一百七十九轮复核 [9]）
+                                        plan_day_changed = any(
+                                            day != current_tomb_day
+                                            for day in resched_previous
+                                        )
+                                        if (
+                                            resched_raw
+                                            and plan_day_changed
+                                            and (
+                                                not resched_last
+                                                or not deleted_marker
+                                                or str(deleted_marker)
+                                                < resched_last
+                                            )
+                                        ):
+                                            tomb_plan_stale = True
                                 if (
                                     tomb_row is not None
                                     and not tomb_plan_stale
@@ -28111,29 +28330,40 @@ class SessionStore:
         actions: List[str],
         prefix: str,
         replacement: str,
+        exact: bool = False,
     ) -> int:
         """把 detail 以 prefix 开头的审计行整体替换为不可识别内容。
 
         旧版本把 profile.rename 的新档案名写在 detail 里：删除该档案
         时仅按 target 前缀清理擦不到这行，姓名会继续出现在审计、
-        审计 CSV 与 JSON 备份中。
+        审计 CSV 与 JSON 备份中。档案名等无分隔符前缀必须用
+        exact=True 精确等值匹配，否则删除「妈」会误改「妈妈」的
+        改名链（第一百七十九轮 [17]）。
         """
         actions = [str(action) for action in actions if str(action)]
         prefix = str(prefix or "")
         if not actions or not prefix:
             return 0
         placeholders = ",".join("?" for _ in actions)
+        detail_filter = (
+            "AND detail = ?"
+            if exact
+            else "AND (detail = ? OR substr(detail, 1, ?) = ?)"
+        )
+        detail_params: List[Any] = (
+            [prefix] if exact else [prefix, len(prefix), prefix]
+        )
         with self._write_and_checkpoint():
             cursor = self._conn.execute(
                 f"""
                 UPDATE audit_log
                    SET target = ?, detail = ?
                  WHERE action IN ({placeholders})
-                   AND (detail = ? OR substr(detail, 1, ?) = ?)
+                   {detail_filter}
                 """,
                 (
                     str(replacement), str(replacement),
-                    *actions, prefix, len(prefix), prefix,
+                    *actions, *detail_params,
                 ),
             )
             return cursor.rowcount
@@ -29004,6 +29234,23 @@ class SessionStore:
                     # 提醒（appointment_id 命中的）已是当前预约的提醒，
                     # 用户删除即 opt-out（第一百二十五轮 [7]）
                     day_targets = set()
+                    plan_day_overrides: Dict[int, str] = {}
+                    # 提醒当前仍链接的就诊复诊日：备注被编辑进无关日期
+                    # （化验单日期等）时仍按当前计划写墓碑
+                    # （第一百七十九轮 [11]）
+                    try:
+                        linked_visit_days = {
+                            str(row["next_followup_date"] or "")[:10]
+                            for row in self._conn.execute(
+                                "SELECT next_followup_date"
+                                " FROM visit_records"
+                                " WHERE followup_reminder_id = ?",
+                                (int(reminder_id),),
+                            ).fetchall()
+                        }
+                    except sqlite3.Error:
+                        linked_visit_days = set()
+                    linked_visit_days.discard("")
                     for target_id in marker_targets:
                         appt_row = self._conn.execute(
                             "SELECT scheduled_at, status FROM appointments"
@@ -29017,17 +29264,45 @@ class SessionStore:
                         appt_day = str(
                             appt_row["scheduled_at"] or ""
                         )[:10]
+                        visit_day = visit_plan_days.get(
+                            int(target_id), ""
+                        )
                         if appt_day == plan_day or (
                             # 半挂接遗留预约：计划日等于就诊当前复诊日
                             # 时安排复诊会改期该预约，墓碑同样有效
                             # （第一百五十一轮 [10]）
-                            visit_plan_days.get(int(target_id))
-                            == plan_day
+                            visit_day == plan_day
                         ):
                             day_targets.add(int(target_id))
+                        else:
+                            candidate_day = (
+                                appt_day
+                                if appt_day and appt_day in linked_visit_days
+                                else (
+                                    visit_day
+                                    if visit_day
+                                    and visit_day in linked_visit_days
+                                    else ""
+                                )
+                            )
+                            # 备注被编辑进无关日期（化验单日期等）时，
+                            # 备注里仍含当前计划日才按当前计划写墓碑；
+                            # 真正属于旧计划的脱钩提醒（备注日期与
+                            # 当前计划无关）仍不写（round121 [10]）
+                            if candidate_day and re.search(
+                                r"(?<!\d)" + re.escape(candidate_day)
+                                + r"(?!\d)",
+                                note_text,
+                            ):
+                                day_targets.add(int(target_id))
+                                plan_day_overrides[int(target_id)] = (
+                                    candidate_day
+                                )
                     # 计划日期不一致的遗留旧提醒删除时不为当前预约
                     # 写墓碑（第一百二十一轮 [10]）
                     marker_targets = day_targets
+                else:
+                    plan_day_overrides = {}
                 try:
                     for target_id in marker_targets:
                         self.set_app_state(
@@ -29037,7 +29312,9 @@ class SessionStore:
                         # 第178轮复核 [5]：备注无日期的脱钩提醒也要记录
                         # 墓碑计划日：按目标预约当前日程 / 就诊复诊日，
                         # 否则改期后无法识别旧计划墓碑而永久压制新计划
-                        target_plan_day = plan_day
+                        target_plan_day = plan_day_overrides.get(
+                            int(target_id), plan_day
+                        )
                         if not target_plan_day:
                             target_row = self._conn.execute(
                                 "SELECT scheduled_at FROM appointments"
