@@ -631,9 +631,12 @@ def test_frontend_round58_guards():
     assert "新建会诊仍在准备中，刚才的主诉未提交" in send
     assert "initialRestoreOk = Boolean(await restoreCurrentSession());" in send
     assert "resolveInitialSessionRestore(Boolean(ok))" in app_js
-    # 等待发送期间禁止新建会话
+    # 等待发送期间禁止新建会话（第180轮 [13] 增加重试对账锁）
     start = app_js.index("async function startNewSession()")
-    assert "if (busy || sendInFlight) {" in app_js[start:start + 400]
+    assert (
+        "if (busy || sendInFlight || retryReconcileInFlight) {"
+        in app_js[start:start + 400]
+    )
     # 草稿绑定档案
     assert "const DRAFT_PROFILE_KEY = 'medix.draft.profile';" in app_js
     assert "输入框内容属于档案" in send

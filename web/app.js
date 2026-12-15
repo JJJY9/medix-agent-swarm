@@ -770,6 +770,26 @@ let lastServerMessageId = 0;
 //: 本页展示过」的会话解绑，避免冷启动一票否决导致打开历史会话后
 //: 因瞬时网络错误静默换新会话
 let renderedSessionId = '';
+//: 第180轮 [23]：已确认可发送的空深链会话持久标记（sessionStorage）。
+//: renderedSessionId 仅存内存，刷新后 ?session= 空会话首次发送不能把
+//: 已确认存在的会话当成未知空会话解绑并改投随机新会话
+const CONFIRMED_EMPTY_SESSION_PREFIX = 'medix.confirmedEmpty.';
+function markConfirmedEmptySession(id) {
+  if (!id) return;
+  try {
+    safeSessionSet(CONFIRMED_EMPTY_SESSION_PREFIX + id, '1');
+  } catch {
+    // 隐私模式忽略
+  }
+}
+function isConfirmedEmptySession(id) {
+  if (!id) return false;
+  try {
+    return safeSessionGet(CONFIRMED_EMPTY_SESSION_PREFIX + id) === '1';
+  } catch {
+    return false;
+  }
+}
 //: 会诊中切换/清空档案后，下一轮提问前必须开启新会话
 const PENDING_RESET_KEY = 'medix.pendingSessionReset';
 // 未消费的深链：首屏恢复失败后整页刷新仍按深链处理，避免退化为
@@ -969,6 +989,10 @@ try {
 let busy = false;
 // 深链预恢复期间的发送锁：避免用户在 await 窗口内二次提交产生并发会诊
 let sendInFlight = false;
+// 第180轮 [13][14]：失败卡片「重试本次会诊」对账恢复在途期间，
+// 拦截提交/新建/切换会话，避免重试回调把旧主诉塞回正在流式输出的
+// 输入框或改挂成新会话草稿
+let retryReconcileInFlight = false;
 let activeController = null;
 let pricing = null;
 let latestUsage = null;
@@ -3197,7 +3221,8 @@ function renderAnswer(
 
   if (question) {
     actions.appendChild(makeAction('再次会诊', () => {
-      if (busy) return;
+      // 第180轮 [13]：重试对账在途期间不能插入新的并发会诊
+      if (busy || retryReconcileInFlight) return;
       if (pendingSessionReset) {
         // 档案已切换：旧患者的问题不能写进新档案的会话；
         // 同时保留提交时的档案归属，回车时由提交前检查拦截
@@ -3272,21 +3297,26 @@ function makeFailureRetry(wrap, retry, label = '重试本次会诊') {
   button.className = 'failure-action';
   button.textContent = label;
   button.addEventListener('click', async () => {
-    if (busy) return;
+    if (busy || sendInFlight || retryReconcileInFlight) return;
     button.disabled = true;
     // 恢复等待期间用户可能切换/新建/删除会话：旧问题不能发到当前会话
     const retrySession = sessionId;
     const retrySeq = openSessionSeq;
     // 传输中断不代表服务端没有保存：先核对本轮问答，已落库时恢复而不是重发
     if (sessionId) {
-      const restored = await restoreCurrentSession(
-        retry.question, Number(retry.baselineMessageId) || 0,
-        false, Number(retry.startedAt) || 0
-      );
-      if (restored) {
-        retry.askTurn?.remove();
-        wrap.remove();
-        return;
+      retryReconcileInFlight = true;
+      try {
+        const restored = await restoreCurrentSession(
+          retry.question, Number(retry.baselineMessageId) || 0,
+          false, Number(retry.startedAt) || 0
+        );
+        if (restored) {
+          retry.askTurn?.remove();
+          wrap.remove();
+          return;
+        }
+      } finally {
+        retryReconcileInFlight = false;
       }
     }
     retry.askTurn?.remove();
@@ -3299,12 +3329,41 @@ function makeFailureRetry(wrap, retry, label = '重试本次会诊') {
       return;
     }
     if (sessionId !== retrySession || openSessionSeq !== retrySeq) {
-      // 会话已切换：把问题放回输入框，而不是写进另一位患者名下
-      restoreComposer(retry.question);
+      // 会话已切换：把旧问题放回输入框，而不是写进另一位患者名下；
+      // 第180轮 [14]：用脱离态文本（同深链接管分支），saveDraft 不会
+      // 把旧会话问题写成当前会话的持久化草稿；等待期间的新输入合并
+      // 保留而不是被覆盖（第180轮复核 [9]）。原会话已被删除
+      // （sessionId 为空）时按无归属草稿落盘，刷新后仍能恢复主诉
+      const pendingDraft = String(els.input.value || '');
+      let restoredText = retry.question;
+      if (pendingDraft.trim() && pendingDraft !== retry.question) {
+        restoredText = pendingDraft.includes(retry.question)
+          ? pendingDraft
+          : `${retry.question}\n\n${pendingDraft}`;
+      }
+      if (restoredText.length > 2000) {
+        try {
+          appendDraftOverflow(restoredText.slice(2000));
+        } catch {
+          // 隐私模式忽略
+        }
+        restoredText = restoredText.slice(0, 2000);
+        setVitals('warn', '输入内容超过 2000 字，已截断，请确认后发送');
+      }
+      els.input.value = restoredText;
+      detachedComposerText = restoredText;
+      autoGrow();
+      if (!sessionId) {
+        detachInflightOwnerForDeletedSession();
+        persistDeletedTakeoverDraft(true);
+      } else {
+        saveDraft();
+      }
       preserveDraftProfile(retry.profile, retry.question);
       setVitals('warn', '会话已切换，旧问题已放回输入框');
       return;
     }
+    if (busy || sendInFlight) return;
     send(retry.question);
   });
   wrap.appendChild(button);
@@ -3466,7 +3525,7 @@ function concurrencyBlockedHint() {
 }
 
 async function startNewSession() {
-  if (busy || sendInFlight) {
+  if (busy || sendInFlight || retryReconcileInFlight) {
     // sendInFlight：排队等待首屏/深链恢复的主诉还在路上，
     // 此时新建会话会把已提交的问题挤进新会话
     window.alert(concurrencyBlockedHint());
@@ -5395,7 +5454,7 @@ let sessionOpenInFlight = false;
 let openSessionTarget = '';
 
 async function openSession(id) {
-  if (sendInFlight) {
+  if (sendInFlight || retryReconcileInFlight) {
     // 深链预恢复/提交流程仍在进行：此时切换会话会把刚放回输入框的
     // 主诉清掉（settleDraftForSession），也可能把提问发进错误会话
     window.alert('会诊正在提交，请稍候再切换会话。');
@@ -5845,6 +5904,11 @@ function clearDeletedSession(id, notice = '') {
   lastServerMessageId = 0;
   renderedSessionId = '';
   clearPersistedSessionId(id);
+  try {
+    safeSessionRemove(CONFIRMED_EMPTY_SESSION_PREFIX + id);
+  } catch {
+    // 隐私模式忽略
+  }
   // 墓碑删除同样回收本标签页的暂存草稿与溢出尾部：它们是唯一
   // 副本，之后再无法打开该会话注入（第一百七十三轮 [15]）；
   // 回收放在 sessionId 置空之后，溢出余部不会以已删会话为属主
@@ -15718,8 +15782,14 @@ function weeklySummaryLines(data) {
   const symptoms = data.symptoms;
   let symptomText = emptyText;
   if (symptoms.count) {
+    // 第180轮 [12]：家庭周报不返回跨成员平均严重度，均值缺省时只展示计数与最高分
+    const severityAvg = (
+      symptoms.avg_severity !== null && symptoms.avg_severity !== undefined
+        ? `，平均 ${symptoms.avg_severity}/10`
+        : ''
+    );
     symptomText =
-      `${symptoms.count} 条，平均 ${symptoms.avg_severity}/10`
+      `${symptoms.count} 条${severityAvg}`
       + `，最高 ${symptoms.max_severity}/10`;
     if (symptoms.top && symptoms.top.length) {
       symptomText += `；${symptoms.top
@@ -21470,6 +21540,7 @@ async function restoreCurrentSession(
           // 首问留在 ?session= 指定会话里，不能被未知空会话的解绑
           // 守卫改发新会话（第一百五十二轮 [16]）
           renderedSessionId = expectedSession;
+          markConfirmedEmptySession(expectedSession);
           deepLinkReady = true;
         } else if (!restoredInflightDraft) {
           // 深链指向空会话：清掉本标签页上一患者的草稿/档案，避免把
@@ -21483,6 +21554,7 @@ async function restoreCurrentSession(
           // 成功分支一致标记已渲染，否则重连恢复后首问补恢复失败会
           // 把已消费的深链空会话当未知空会话解绑并改投新会话
           renderedSessionId = expectedSession;
+          markConfirmedEmptySession(expectedSession);
           deepLinkReady = true;
         } else {
           // 刚恢复出在途主诉：保留同一患者的补充信息、档案与下拉
@@ -21491,6 +21563,7 @@ async function restoreCurrentSession(
           // 目标已确认为可发送的空会话：标记已渲染，首问留在
           // ?session= 指定会话（第一百五十三轮 [15]）
           renderedSessionId = expectedSession;
+          markConfirmedEmptySession(expectedSession);
           deepLinkReady = true;
           applyPatientContext(readPatientContext());
           if (els.profileSelect && !els.profileSelect.value) {
@@ -22444,6 +22517,8 @@ async function send(question, composerSubmit = false) {
       && sessionId
       && !isFreshPageSession(sessionId)
       && renderedSessionId !== sessionId
+      // 第180轮 [23]：刷新前已确认可发送的空深链会话不能当未知会话解绑
+      && !isConfirmedEmptySession(sessionId)
     ) {
       // 旧会话从未在本页展示且恢复失败：不能把问题写进未知会话，
       // 清掉残留绑定按新会话处理；已成功渲染过的会话（用户从历史
@@ -24002,9 +24077,12 @@ async function applySelectedProfile() {
     els.thread.querySelectorAll('.turn').length > 0
     || sessionRestoreInFlight
   );
+  // 第180轮 [15]：await 前应用档案上下文字段后的表单快照，用于判断
+  // 等待期间用户是否编辑过补充信息（编辑过则尾部不再重放旧快照）
+  let appliedContextSnapshot = null;
   if (sessionId && hasTurns) {
-    if (busy || sendInFlight) {
-      // 会诊/排队中的主诉尚未提交，换档根本不会开始：不弹确认、
+    if (busy || sendInFlight || retryReconcileInFlight) {
+      // 会诊/排队中的主诉尚未提交：换档根本不会开始：不弹确认、
       // 不递增 profileSelectionSeq，避免排队主诉被误判换档而丢失
       window.alert(concurrencyBlockedHint());
       els.profileSelect.value = previous;
@@ -24036,6 +24114,7 @@ async function applySelectedProfile() {
     } else {
       applyPatientContext({});
     }
+    appliedContextSnapshot = JSON.stringify(readPatientContext());
     const beforeOpenSeq = openSessionSeq;
     const createMeta = {};
     pendingSessionCreateMeta = createMeta;
@@ -24087,7 +24166,7 @@ async function applySelectedProfile() {
   } else if (sessionId) {
     // 线程为空但 sessionId 仍绑定服务端旧档案（恢复失败/尚未完成）：
     // 换档前必须断开旧会话，否则下一问会被服务端按旧档案回答并落库
-    if (busy || sendInFlight) {
+    if (busy || sendInFlight || retryReconcileInFlight) {
       window.alert(concurrencyBlockedHint());
       els.profileSelect.value = previous;
       return;
@@ -24106,6 +24185,7 @@ async function applySelectedProfile() {
     } else {
       applyPatientContext({});
     }
+    appliedContextSnapshot = JSON.stringify(readPatientContext());
     const beforeOpenSeq = openSessionSeq;
     const detachMeta = {};
     pendingSessionCreateMeta = detachMeta;
@@ -24153,9 +24233,23 @@ async function applySelectedProfile() {
 
   setActiveProfile(name);
   if (name && readProfiles()[name]) {
-    applyPatientContext(readProfiles()[name].context || {});
+    // 第180轮 [15]：等待会话创建/断开期间用户若编辑过补充信息，
+    // 不能再重放档案旧快照把编辑覆盖（并写回存储）；表单与 await
+    // 前应用内容一致时才重放
+    if (
+      appliedContextSnapshot === null
+      || JSON.stringify(readPatientContext())
+        === appliedContextSnapshot
+    ) {
+      applyPatientContext(readProfiles()[name].context || {});
+    }
     els.profileSelect.value = name;
-  } else {
+  } else if (
+    // 第180轮复核 [10]：清空档案/档案不存在分支同样遵守快照守卫，
+    // 等待期间用户新填写的补充信息不能被 await 后的清空覆盖
+    appliedContextSnapshot === null
+    || JSON.stringify(readPatientContext()) === appliedContextSnapshot
+  ) {
     applyPatientContext({});
   }
   loadHomeGlance();
@@ -25921,10 +26015,17 @@ els.input.addEventListener('keydown', (e) => {
 
 els.composer.addEventListener('submit', (e) => {
   e.preventDefault();
-  if (sendInFlight) {
+  if (sendInFlight || retryReconcileInFlight) {
     // 深链预恢复期间的再次提交：不能先清空输入框，否则第一条
     // 问题恢复失败回填时会把用户刚输入的内容覆盖掉
-    setVitals('warn', '正在打开会诊记录，请稍候');
+    // 第180轮 [13]：重试对账在途期间同样拦截，避免并发提交与
+    // 重试回调互相把旧主诉塞回输入框
+    setVitals(
+      'warn',
+      retryReconcileInFlight
+        ? '正在核对会诊记录，请稍候'
+        : '正在打开会诊记录，请稍候'
+    );
     return;
   }
   stopVoice();
@@ -27586,8 +27687,9 @@ function addCustomStarter() {
 els.starters.addEventListener('click', (e) => {
   const btn = e.target.closest('.starter');
   if (!btn) return;
-  if (sendInFlight) {
+  if (sendInFlight || retryReconcileInFlight) {
     // 深链预恢复中：常用主诉不能绕过发送锁挤掉正在恢复的问题
+    // 第180轮 [13]：重试对账在途期间同样拦截
     setVitals('warn', '正在打开会诊记录，请稍候');
     return;
   }

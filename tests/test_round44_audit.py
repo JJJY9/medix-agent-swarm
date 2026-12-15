@@ -584,7 +584,8 @@ def test_frontend_round44_guards():
         app_js.index("els.composer.addEventListener('submit'"):
         app_js.index("els.composer.addEventListener('submit'") + 500
     ]
-    assert "if (sendInFlight)" in submit_block
+    # 第180轮 [13]：重试对账在途同样拦截提交
+    assert "if (sendInFlight || retryReconcileInFlight)" in submit_block
 
     # 刷新时若待重置标记命中，共享会话指针保持失效；仅在它仍指向
     # 被放弃的会话时删除，避免误删其它标签页的指针（round131 [17]）

@@ -92,6 +92,12 @@ def _safe_db_id(value: Any) -> int:
     return parsed
 
 
+#: 导入身份键命名空间（第180轮 [19]）：把 (table, 身份列值…) 与
+#: (table, "__xxx__", …) 内部缓存键隔开；created_at 恰好等于
+#: "__claim_owner__" 等字符串时不再与内部字典/集合混用
+_IMPORT_IDENTITY_NAMESPACE = object()
+
+
 def _synthetic_backup_id(item: Any) -> int:
     """无 id/去重行的稳定合成负键：同一备份行每次导入得到同一个键。
 
@@ -6077,7 +6083,7 @@ class SessionStore:
         4. 没有可配对行时返回 None，调用方插入（还原被删记录）。
         重复导入保持幂等，删除一条后恢复按原内容补回。
         """
-        identity = (table,) + tuple(values)
+        identity = (table, _IMPORT_IDENTITY_NAMESPACE) + tuple(values)
         #: 提醒等身份列不含档案：分组计数必须与组大小口径一致，
         #: 否则其它成员同秒创建的行会把本档案孪生组提前判为末行
         scope_profile = ""
@@ -10052,6 +10058,11 @@ class SessionStore:
                 str(row["profile"] or "")
             )
             created_key = str(created_at_value or "")
+            if tail_where is None:
+                return False
+            # 第180轮 [6]：遍历全部匹配兄弟取最高尾字段得分，不能在
+            # 第一个兄弟处提前 return（结果会依赖备份数组顺序）
+            best_other_score = None
             for other_id in backup_softs:
                 if other_id == raw_id:
                     continue
@@ -10072,12 +10083,14 @@ class SessionStore:
                 # 直接与该兄弟行的尾字段得分比较（_tail_prefers_sibling
                 # 只看与 raw_id 同内容的兄弟，会漏掉内容不同的完全孪生；
                 # 第一百七十九轮复核 [8]）
-                if tail_where is None:
-                    return False
-                return _tail_match_score(
-                    candidate, other_id
-                ) > _tail_match_score(candidate, raw_id)
-            return False
+                score = _tail_match_score(candidate, other_id)
+                if best_other_score is None or score > best_other_score:
+                    best_other_score = score
+            if best_other_score is None:
+                return False
+            return best_other_score > _tail_match_score(
+                candidate, raw_id
+            )
 
         def _candidate_soft_matches_deleted_sibling(candidate: int) -> bool:
             """候选软字段已改成另一备份行的软字段（不再等于本行备份）。"""
@@ -11980,6 +11993,17 @@ class SessionStore:
                             soft_where is None
                             or _soft_matches(min(candidates))
                             or _candidate_edited(min(candidates))
+                        )
+                        # 第180轮 [5]：候选软字段不命中本行却精确属于
+                        # 另一条同秒孪生备份行时（删一改一：编辑备注
+                        # 恰好等于被删行备注），它不是本行的存活版本，
+                        # 本行必须按被删记录补插，避免首次恢复漏掉被删行
+                        and not (
+                            soft_where is not None
+                            and not _soft_matches(min(candidates))
+                            and _candidate_soft_owned_by_other(
+                                min(candidates), cross_profile=True
+                            )
                         )
                     ):
                         sole = min(candidates)
@@ -21851,6 +21875,12 @@ class SessionStore:
                         str(existing_state["value"] or "")
                         if existing_state is not None else ""
                     )
+                    # 第180轮复核 [3][7]：旧版标记「1」隐含跨日改期事实，
+                    # 写成 JSON 时必须保留（legacy_day_changed），否则
+                    # 升级后同日只改时间会把旧计划墓碑误判为当前计划；
+                    # 同时记录最近一次改期前的计划日 last_previous，
+                    # 避免累积 previous 集合里的历史跨日日期污染判定
+                    legacy_day_changed = raw_state == "1"
                     if raw_state and raw_state != "1":
                         try:
                             state_data = json.loads(raw_state)
@@ -21864,11 +21894,20 @@ class SessionStore:
                                 )
                                 if day
                             )
+                            if state_data.get("legacy_day_changed"):
+                                legacy_day_changed = True
                     previous_day = str(
                         previous["scheduled_at"] or ""
                     )[:10]
                     if previous_day:
                         previous_days.add(previous_day)
+                    reschedule_record = {
+                        "previous": sorted(previous_days),
+                        "last": now,
+                        "last_previous": previous_day,
+                    }
+                    if legacy_day_changed:
+                        reschedule_record["legacy_day_changed"] = True
                     self._conn.execute(
                         "INSERT INTO app_state(key, value) VALUES (?, ?)"
                         " ON CONFLICT(key) DO UPDATE SET value ="
@@ -21876,10 +21915,7 @@ class SessionStore:
                         (
                             reschedule_key,
                             json.dumps(
-                                {
-                                    "previous": sorted(previous_days),
-                                    "last": now,
-                                },
+                                reschedule_record,
                                 ensure_ascii=False,
                             ),
                         ),
@@ -22919,6 +22955,7 @@ class SessionStore:
                                             resched_raw = ""
                                         resched_last = ""
                                         resched_previous = set()
+                                        resched_last_previous = ""
                                         if (
                                             resched_raw
                                             and resched_raw != "1"
@@ -22947,16 +22984,29 @@ class SessionStore:
                                                     )
                                                     if day
                                                 }
+                                                resched_last_previous = str(
+                                                    resched_data.get(
+                                                        "last_previous"
+                                                    ) or ""
+                                                )[:10]
                                         current_tomb_day = (
                                             tomb_plan_match.group(1)
                                         )
                                         # 只有改期确实跨日才是旧计划墓碑：
                                         # 同日只改时间不能复活已删除提醒
-                                        # （第一百七十九轮复核 [9]）
-                                        plan_day_changed = any(
-                                            day != current_tomb_day
-                                            for day in resched_previous
-                                        )
+                                        # （第一百七十九轮复核 [9]）。
+                                        # 第180轮复核 [7]：优先看最近一次
+                                        # 改期前的计划日，避免累积历史日期
+                                        if resched_last_previous:
+                                            plan_day_changed = (
+                                                resched_last_previous
+                                                != current_tomb_day
+                                            )
+                                        else:
+                                            plan_day_changed = any(
+                                                day != current_tomb_day
+                                                for day in resched_previous
+                                            )
                                         if (
                                             resched_raw
                                             and plan_day_changed
@@ -23045,6 +23095,9 @@ class SessionStore:
                                 except sqlite3.Error:
                                     resched_raw = ""
                                 resched_last = ""
+                                resched_previous = set()
+                                resched_last_previous = ""
+                                resched_legacy = False
                                 if resched_raw and resched_raw != "1":
                                     try:
                                         resched_data = json.loads(
@@ -23056,11 +23109,57 @@ class SessionStore:
                                         resched_last = str(
                                             resched_data.get("last") or ""
                                         )
+                                        resched_previous = {
+                                            str(day)[:10]
+                                            for day in (
+                                                resched_data.get(
+                                                    "previous"
+                                                ) or []
+                                            )
+                                            if day
+                                        }
+                                        resched_last_previous = str(
+                                            resched_data.get(
+                                                "last_previous"
+                                            ) or ""
+                                        )[:10]
+                                        resched_legacy = bool(
+                                            resched_data.get(
+                                                "legacy_day_changed"
+                                            )
+                                        )
+                                # 第180轮 [7]：只有最近一次改期确实跨日
+                                # 才是旧计划墓碑；同日只改时间（last_previous
+                                # 等于当前计划日）不能复活用户删除的提醒。
+                                # 第180轮复核 [3][7]：旧版「1」及其迁移后
+                                # 的 legacy_day_changed 保留跨日改期事实；
+                                # 历史 JSON 无 last_previous 时回退旧判定
+                                if resched_raw == "1" or resched_legacy:
+                                    plan_day_changed = True
+                                elif resched_last_previous:
+                                    plan_day_changed = (
+                                        resched_last_previous
+                                        != current_plan_day
+                                    )
+                                else:
+                                    plan_day_changed = (
+                                        not resched_previous
+                                        or any(
+                                            day != current_plan_day
+                                            for day in resched_previous
+                                        )
+                                    )
                                 tomb_time = str(deleted_marker or "")
-                                if resched_raw and (
-                                    not resched_last
-                                    or not tomb_time
-                                    or tomb_time < resched_last
+                                if (
+                                    resched_raw
+                                    and (resched_raw == "1"
+                                         or resched_previous)
+                                    and plan_day_changed
+                                    and (
+                                        not resched_last
+                                        or not tomb_time
+                                        or tomb_time < resched_last
+                                    )
                                 ):
                                     tomb_plan_stale = True
                                     tomb_needs_create = True
@@ -25678,6 +25777,15 @@ class SessionStore:
                         normalized,
                         old_appointment_id=old_row["followup_appointment_id"],
                     )
+                if len(kept_extra_ids) > 1:
+                    # 第180轮 [20]：同一就诊遗留多条同日自动预约时只
+                    # 回挂第一条；其余仍按旧复诊安排清理（预约删除
+                    # 墓碑 + 挂接待办提醒），避免同日两条复诊预约与
+                    # 两条 pending 提醒并存
+                    for extra_id in kept_extra_ids[1:]:
+                        self._drop_visit_followup_locked(
+                            int(visit_id), extra_id, 0
+                        )
                 kept = self._drop_visit_followup_locked(
                     int(visit_id),
                     old_row["followup_appointment_id"],
@@ -28385,7 +28493,7 @@ class SessionStore:
         """
         try:
             appt = self._conn.execute(
-                "SELECT owner_visit_id, profile, scheduled_at"
+                "SELECT owner_visit_id, profile, scheduled_at, note"
                 " FROM appointments WHERE id = ?",
                 (int(appointment_id),),
             ).fetchone()
@@ -28395,6 +28503,16 @@ class SessionStore:
             return None
         owner_visit_id = int(appt["owner_visit_id"] or 0)
         profile = profile or str(appt["profile"] or "")
+        if not owner_visit_id:
+            # 第180轮 [8]：标记型遗留自动预约（owner_visit_id=0，备注含
+            # 「由就诊记录 #N 自动创建」）同样解析归属就诊，否则「提醒」
+            # 按钮漏接管脱钩提醒而产生第二条同日 pending 提醒
+            owner_visit_id = self._appointment_owner_visit(
+                appt["note"],
+                0,
+                _normalize_profile_name(profile),
+                str(appt["scheduled_at"] or ""),
+            )
         if not owner_visit_id:
             return None
         try:
