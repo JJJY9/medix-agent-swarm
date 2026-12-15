@@ -530,7 +530,12 @@ def test_resumed_medication_ignores_old_course_logs(tmp_path):
 # ---------------------------------------------------------------- [17][18][19][20]
 def test_family_insight_limit_and_frontend_guards():
     api_source = (ROOT / "api_server.py").read_text(encoding="utf-8")
-    assert "limit = 8 if not family_scope else max(8, 8 * 3)" in api_source
+    # 第一百七十九轮 [13]：家庭提示上限改为按成员数与成员级告警数
+    # 动态放宽，不再写死 24 条
+    assert (
+        "8 * max(len(family_members), 1) + member_alert_total"
+        in api_source
+    )
     app_source = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
     assert "clearInflightForCurrentSession()" in app_source
     assert app_source.count("clearInflightForCurrentSession();") >= 2

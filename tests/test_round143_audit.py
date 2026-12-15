@@ -367,7 +367,10 @@ def test_web_launch_takeover_not_marked_pending_reset():
     start = source.index("async function handleLaunchAction()")
     block = source[start:start + 1600]
     assert "const launchSessionId = sessionId;" in block
-    assert "created === false && sessionId === launchSessionId" in block
+    # 第一百七十九轮 [23] 改为分行条件并追加 !launchHandled 接管判定
+    assert "created === false" in block
+    assert "&& sessionId === launchSessionId" in block
+    assert "&& !launchHandled" in block
 
 
 def test_web_submit_snapshots_inflight_before_confirmation():

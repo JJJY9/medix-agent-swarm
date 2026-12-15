@@ -1029,11 +1029,18 @@ _DISCHARGE_WINDOW = (
 #: 不是分泌物颜色（第一百七十八轮 [8]、复核 [1]）。只用于擦拭分支，
 #: 不能放到共享的 _DISCHARGE_WINDOW：窗口可跨逗号，「白带多，肚子
 #: 不舒服，有点粉色」里的独立症状小句不能被部位词截断
+#: 擦拭可能涉及的身体部位词（第一百七十九轮 [2][18]）：窗口排除、
+#: 补语排除与 pre_site 共用同一张表，避免三处漂移；末尾「伤」覆盖
+#: 「擦伤的地方有点红」
+_WIPE_SITE_WORDS = (
+    r"肚皮|手臂|胳膊|脖子|手腕|手掌|手指|后背|背部|头发|肚子|胸口|"
+    r"肩膀|膝盖|口腔|牙龈|鼻子|耳朵|皮肤|外阴|阴道口|尿道口|眼睛|"
+    r"嗓子|肛门|口角|嘴唇|脸颊|脸上|嘴角|腿|脚|腰|额头|下巴|下颌|"
+    r"破皮|擦破|伤口|伤(?!心)|眼角|耳垂|手背|嘴巴|颧骨|太阳穴|"
+    r"鼻梁|眉骨|头皮|指甲|脚踝|脚背|脚趾|后跟|臀部|锁骨|肋骨"
+)
 _WIPE_DISCHARGE_WINDOW = (
-    r"(?:(?!外阴|阴道口|皮肤|尿道口|眼睛|嗓子|肛门|口角|嘴唇|脸颊|"
-    r"脸上|嘴角|腰|额头|下巴|下颌|破皮|擦破|伤口|眼角|耳垂|手背|"
-    r"嘴巴|口腔|牙龈|鼻子|耳朵|肚皮|手臂|胳膊|脖子|手腕|手掌|"
-    r"手指|膝盖|肚子|胸口|肩膀|大腿|小腿|腿|脚)[^。；;！!？?\n]){0,12}"
+    r"(?:(?!" + _WIPE_SITE_WORDS + r")[^。；;！!？?\n]){0,12}"
 )
 
 #: 本次主诉自身的出血结构（颜色与分泌物/白带/擦纸内裤同现）：
@@ -1052,12 +1059,46 @@ _COMPLAINT_DISCHARGE_RE = re.compile(
     r"发红|偏红|微红|有点粉|有点红|发粉|带点红|带了点红|红了|"
     r"红(?!糖|枣|豆|薯|烧|肿|斑|疹|酒|包))(?:的)?"
     r"(?=$|[，。；;、！!？?\s]|分泌物|白带|血丝)"
-    r"|(?:擦|纸|内裤|护垫|卫生巾)" + _DISCHARGE_WINDOW +
+    r"|(?:擦|纸|内裤|护垫|卫生巾)" + _WIPE_DISCHARGE_WINDOW +
     r"(?:粉色|粉红色|褐色|咖啡色|暗红色|鲜红色|淡粉色|淡红色|红色|"
     r"发红|有点红|有点粉|带点红|红了|红(?!糖|枣|豆|薯|烧|肿|斑|疹|"
     r"酒|包|旗|茶|牛|霉|花|景))"
     r"(?:的)?(?=$|[，。；;、！!？?\s]|分泌物|白带|血丝|了)"
 )
+
+
+def _wipe_pre_site_excluded(text: str, start: int, span: str) -> bool:
+    """擦拭/擦伤同分句前缀含身体部位词时不算分泌物颜色。
+
+    锚点本身是「擦」时始终按部位排除（肚皮擦到发红）；锚点是纸/
+    内裤/护垫等时，仅当同分句前缀还含擦/伤/破/创动作词（擦伤手臂后
+    纸上有点粉色）才排除，避免「腰酸内裤有点粉色」被独立症状词
+    截断（第一百七十九轮 [2] 及复核 [7]）。
+    """
+    pre_site = re.split(
+        r"[，。；;,.!?！？\n]",
+        text[max(0, start - 8):start],
+    )[-1]
+    if not re.search(_WIPE_SITE_WORDS, pre_site):
+        return False
+    return span.startswith("擦") or bool(
+        re.search(r"擦|伤|破|创", pre_site)
+    )
+
+
+def _complaint_discharge_positive(text: str) -> bool:
+    """本次主诉是否真的描述颜色分泌物（第一百七十九轮 [19]）。
+
+    擦拭分支与 _has_pregnancy_bleeding 同口径：锚点为「擦」时，
+    同分句前缀里的身体部位词（额头/腰部…）说明是擦伤发红而不是
+    分泌物颜色。
+    """
+    for match in _COMPLAINT_DISCHARGE_RE.finditer(text or ""):
+        span = match.group(0)
+        if _wipe_pre_site_excluded(text, match.start(), span):
+            continue
+        return True
+    return False
 
 #: 口语出血表述：「阴道流了一点血」「有少量血」「内裤上有点血」
 #: 「擦到血」「血丝」；排除血常规/血压/血糖等非出血词
@@ -1259,21 +1300,11 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                 span = match.group(0)
                 # 部位词在擦拭动词之前（肚皮擦到发红/手臂擦出粉色）
                 # 不是分泌物颜色（第一百七十七轮复核 [3]）；只看
-                # 同分句前缀，避免前一分句的部位词误伤
-                pre_site = re.split(
-                    r"[，。；;,.!?！？\n]",
-                    text[max(0, match.start() - 8):match.start()],
-                )[-1]
-                if re.search(
-                    r"肚皮|手臂|胳膊|脖子|手腕|手掌|手指|后背|背部|"
-                    r"肚子|胸口|肩膀|膝盖|头发|口腔|牙龈|鼻子|耳朵|"
-                    r"皮肤|外阴|阴道口|尿道口|眼睛|嗓子|肛门|口角|"
-                    r"嘴唇|脸颊|脸上|嘴角|"
-                    r"腰|额头|下巴|下颌|破皮|擦破|伤口|眼角|耳垂|"
-                    r"手背|嘴巴|颧骨|太阳穴|鼻梁|眉骨|头皮|指甲|"
-                    r"脚踝|脚背|脚趾|后跟|臀部|锁骨|肋骨|腿|脚",
-                    pre_site,
-                ):
+                # 同分句前缀，避免前一分句的部位词误伤。
+                # 只在擦拭/擦伤动作语境下按部位排除（第一百七十九轮
+                # [2]、复核 [7]）：「腰酸内裤有点粉色」里「腰酸」是独立
+                # 症状词，不是擦拭对象，不能被部位表截断
+                if _wipe_pre_site_excluded(text, match.start(), span):
                     continue
                 # 否定只作用于颜色谓语本身：「没有血，但有点粉色」是
                 # 阳性；「有没有粉色」是不确定阳性；「不是/没有粉色」
@@ -1439,8 +1470,9 @@ def _non_pregnancy_bleeding_site(
             str(context or ""),
         )
         # 停经口语含「妈」字，先归一为月经再判定
-        # （与 _active_medical_text 同口径，第一百七十一轮 [2]）
-        source = re.sub(r"没(?:有)?来(?:大姨妈|姨妈)", "没来月经", source)
+        # （与 _active_medical_text 同口径，第一百七十一轮 [2]、
+        # 第一百七十九轮 [1]）
+        source = _normalize_menstrual_nicknames(source)
         obstetric = bool(
             PREGNANCY_WEEK_PATTERN.search(source)
             or any(
@@ -1601,21 +1633,46 @@ def _pregnancy_stopped_bleeding_positive(text: str) -> bool:
         if any(word in prefix_tail for word in _GUM_BLEEDING_WORDS):
             # 牙龈/鼻子/嘴巴/皮肤/嗓子等非妊娠部位不报
             continue
-        # 前一分句是牙刷牙龈等部位出血（刷牙时出血了，现在已经不
-        # 出血了）同样不是孕产期出血
-        clauses_before = re.split(
-            r"[，。；;,.!?！？\n]", text[:match.start()]
-        )
-        previous_clause = (
-            clauses_before[-2] if len(clauses_before) >= 2 else ""
-        )
-        if (
-            previous_clause
-            and any(
-                word in previous_clause for word in _GUM_BLEEDING_WORDS
+        # 前方的出血部位语境：沿同一句向前扫描，跳过「漱了口」这类
+        # 中间非出血短分句；遇到最近一条含出血字样的分句，若是牙龈/
+        # 鼻腔等非妊娠部位则不报（第一百七十九轮 [6]）
+        sentence_start = 0
+        for ch in "。；;.!?！？\n":
+            sentence_start = max(
+                sentence_start, text.rfind(ch, 0, match.start()) + 1
             )
-            and re.search(r"出血|流血|见红|血", previous_clause)
-        ):
+        prior_clauses = re.split(
+            r"[，,、]", text[sentence_start:match.start()]
+        )[:-1]
+        skip_gum = False
+        found_prior_bleeding = False
+        for previous_clause in reversed(prior_clauses):
+            if not re.search(r"出血|流血|见红|血", previous_clause):
+                continue
+            found_prior_bleeding = True
+            if any(
+                word in previous_clause
+                for word in _GUM_BLEEDING_WORDS
+            ):
+                skip_gum = True
+            break
+        if not found_prior_bleeding and sentence_start > 0:
+            # 上一句的牙龈出血语境同样有效（「牙龈出血。现在已经不
+            # 出血了」，第一百七十九轮复核 [12]）
+            earlier_clauses = re.split(
+                r"[，,、。；;.!?！？\n]",
+                text[:sentence_start],
+            )
+            for previous_clause in reversed(earlier_clauses):
+                if not re.search(r"出血|流血|见红|血", previous_clause):
+                    continue
+                if any(
+                    word in previous_clause
+                    for word in _GUM_BLEEDING_WORDS
+                ):
+                    skip_gum = True
+                break
+        if skip_gum:
             continue
         if _non_pregnancy_bleeding_site(term, prefix, text):
             continue
@@ -3716,18 +3773,47 @@ _CONTINUOUS_SYMPTOM_CUES = (
 )
 
 
+def _normalize_menstrual_nicknames(text: str) -> str:
+    """把含家属称谓「妈」的月经口语归一为「月经」。
+
+    「大姨妈期间/姨妈推迟/没来姨妈」以及动词前置的「来姨妈了/
+    来大姨妈了」、单字「姨妈期」都含「妈」；不归一会命中家属
+    称谓分支被整句丢弃（第一百一十三至一百七十八轮）。亲戚义
+    （姨妈在化疗/没来我家/来姨妈家）保持原词（第一百七十九轮
+    [1]）。
+    """
+    raw = str(text or "")
+    # 动词前置「来(大)姨妈了」→「来月经了」；亲属住所义排除；
+    # 「原来/后来/本来/未来」里的「来姨妈」不是动词短语，需排除
+    # （第一百七十九轮复核 [3]）
+    raw = re.sub(
+        r"(?<![原后本未从起过将再])来(?:大)?姨妈"
+        r"(?!家|这儿|这里|那儿|那边|的|们)",
+        "来月经",
+        raw,
+    )
+    # 单字「姨妈期」紧邻写法；带修饰的「定期/近期」不能误归一
+    # （第一百七十九轮复核 [1]）
+    raw = re.sub(r"(?:大)?姨妈期(?!待|望)", "月经期", raw)
+    return re.sub(
+        r"(?:大姨妈|(?<!大)姨妈)(?=[^，。；;,.!?！？\n]{0,8}?"
+        r"(?:期间|前后|那几天|刚走|刚完|这几天|"
+        r"(?:刚|已经)?结束(?:了)?(?=[，。；;,.!?！？\s]|$)|"
+        r"(?:没(?:有)?来|未至)(?!\s*(?:"
+        + _AMENORRHEA_RELATIVE_OBJECTS
+        + r"))|推迟|推后|晚了|迟了|来了))",
+        "月经",
+        raw,
+    )
+
+
 def _normalize_menstrual_nickname(text: str) -> str:
     """「大姨妈+期间/前后/刚走…」等月经线索归一为「月经」。
 
     避免家属称谓「妈」把整句当家属语境丢弃；只在明确的月经
     线索下归一（第一百一十三/一百一十四轮）。
     """
-    return re.sub(
-        r"大姨妈(?=[^，。；;,.!?！？\n]{0,8}?(?:期间|前后|那几天|刚走|"
-        r"刚完|这几天|没(?:有)?来|未至|推迟|推后|晚了|迟了|来了))",
-        "月经",
-        str(text or ""),
-    )
+    return _normalize_menstrual_nicknames(text)
 
 
 def _severity_follow_clause(text_follow: str) -> bool:
@@ -7086,32 +7172,11 @@ def _active_medical_text(
             medication_context_text(context).lower(),
         ) if part
     )
-    # 「大姨妈」含家属称谓子串「妈」，会被家属分支整句丢弃；它是
-    # 月经的口语说法，归一后再做停经/孕产判断（第一百零六轮 [2]）。
-    # 只在后接月经线索时归一：「大姨妈在化疗/在吃华法林」是家属，
-    # 必须保留原词让家属分句过滤生效（第一百零七轮 [16]）
-    raw = re.sub(
-        r"大姨妈(?=[^，。；;,.!?！？\n]{0,8}?"
-        r"(?:期间|前后|那几天|刚走|刚完|这几天|"
-        r"没(?:有)?来|未至|推迟|推后|晚了|迟了|来了))",
-        "月经",
-        raw,
-    )
-    # 前置语序「没来大姨妈/没来姨妈」同样含家属称谓「妈」，
-    # 先归一为月经再做家属分句过滤（第一百七十轮 [11]）
-    raw = re.sub(r"没(?:有)?来(?:大姨妈|姨妈)", "没来月经", raw)
-    # 裸「姨妈」在病史路径同样会被家属分支整句丢弃：只在后接
-    # 月经线索时归一，亲戚义（姨妈没来吃饭/我家/打牌、在化疗）
-    # 保持原词（第一百七十七轮 [2]、复核 [6]、第一百七十八轮 [20]）
-    raw = re.sub(
-        r"(?<!大)姨妈(?=[^，。；;,.!?！？\n]{0,8}?"
-        r"(?:期间|前后|那几天|刚走|刚完|这几天|"
-        r"(?:没(?:有)?来|未至)(?!\s*(?:"
-        + _AMENORRHEA_RELATIVE_OBJECTS
-        + r"))|推迟|推后|晚了|迟了|来了))",
-        "月经",
-        raw,
-    )
+    # 「大姨妈/姨妈」含家属称谓子串「妈」，会被家属分支整句丢弃；
+    # 只在明确的月经线索下归一，亲戚义（姨妈在化疗/没来我家/打牌）
+    # 保持原词让家属分句过滤生效（第一百零六/一百零七轮、第一百七十七
+    # 轮 [2]、第一百七十八轮 [20]、第一百七十九轮 [1]）
+    raw = _normalize_menstrual_nicknames(raw)
     # 小数剂量（2.5mg）里的句点不是分句边界：切断后剂量续用
     # 识别不到单位，会把当前用药误判为既往（第八十九轮）
     clauses = re.split(r"[，。；;,!?！？\n]|(?<!\d)\.|\.(?!\d)", raw)
@@ -7133,7 +7198,7 @@ def _active_medical_text(
             continue
         if any(marker in clause for marker in _FAMILY_HISTORY_MARKERS):
             receiver = (
-                _CHILD_PATIENT_RECEIVER_RE.search(clause)
+                _search_child_patient_receiver(clause)
                 if child_patient else None
             )
             if (
@@ -8015,6 +8080,31 @@ _CHILD_PATIENT_RECEIVER_RE = re.compile(
     r"哥哥|姐姐|弟弟|妹妹|孙子|孙女|外孙|"
     r"的?(?:爸爸|妈妈|父亲|母亲))"
 )
+#: 受益动词之前的否定短语（兼顾情态/短修饰插入）：不能/不要/不应该/
+#: 不建议/没必要/没敢/不同意…（第一百七十九轮 [5][20]）。
+#: 「不」「没」「别」只与闭集搭配：不能把「不小心/好不容易/不停地/
+#: 不得已/特别」误当否定（第一百七十九轮复核 [2]）
+_CHILD_RECEIVER_NEG_PREFIX_RE = re.compile(
+    r"(?:"
+    r"不(?:能|要|可(?:以)?|准|许|应(?:该|当)?|该|必(?:要|须)?|"
+    r"用|需|会|肯|愿|同意|建议|适(?:宜|合)|让|给|喂|叫|哄|帮|"
+    r"打算|准备|愿意|敢|想)?"
+    r"|没(?:有|必?要|法|敢|让|给|喂|叫|哄|帮|想|打算|准备|用)?"
+    r"|(?<!特)别|勿|未|莫|禁止|拒绝|无法|没法|无须|无需|忘记|"
+    r"忘了|懒得|舍不得|请勿|不必"
+    r")"
+    r"(?:(?:随便|赶紧|马上|立刻|急着|着急|轻易|擅自|私自|直接|"
+    r"强行|硬要|自己|愿意|准备|打算|乱|再|先)){0,2}$"
+)
+
+
+def _search_child_patient_receiver(text: str):
+    """找到患儿受益动词，且其前没有整段否定短语。"""
+    for match in _CHILD_PATIENT_RECEIVER_RE.finditer(text):
+        if _CHILD_RECEIVER_NEG_PREFIX_RE.search(text[:match.start()]):
+            continue
+        return match
+    return None
 
 
 def _has_patient_subject(clause: str) -> bool:
@@ -8511,7 +8601,7 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
             or (
                 _has_pregnancy_bleeding(pregnancy_text)
                 and (
-                    _COMPLAINT_DISCHARGE_RE.search(text) is not None
+                    _complaint_discharge_positive(text)
                     # 「见红」本身就是产科出血词：停经写病史时
                     # 「小便后见红」同样是孕产期出血
                     # （第一百七十轮 [11]）

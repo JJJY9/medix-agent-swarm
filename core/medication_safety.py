@@ -2972,6 +2972,31 @@ _CHILD_PATIENT_RECEIVER_RE = re.compile(
     r"哥哥|姐姐|弟弟|妹妹|孙子|孙女|外孙|"
     r"的?(?:爸爸|妈妈|父亲|母亲))"
 )
+#: 受益动词之前的否定短语（兼顾情态/短修饰插入）：不能/不要/不应该/
+#: 不建议/没必要/没敢/不同意…（第一百七十九轮 [5][20]）。
+#: 「不」「没」「别」只与闭集搭配：不能把「不小心/好不容易/不停地/
+#: 不得已/特别」误当否定（第一百七十九轮复核 [2]）
+_CHILD_RECEIVER_NEG_PREFIX_RE = re.compile(
+    r"(?:"
+    r"不(?:能|要|可(?:以)?|准|许|应(?:该|当)?|该|必(?:要|须)?|"
+    r"用|需|会|肯|愿|同意|建议|适(?:宜|合)|让|给|喂|叫|哄|帮|"
+    r"打算|准备|愿意|敢|想)?"
+    r"|没(?:有|必?要|法|敢|让|给|喂|叫|哄|帮|想|打算|准备|用)?"
+    r"|(?<!特)别|勿|未|莫|禁止|拒绝|无法|没法|无须|无需|忘记|"
+    r"忘了|懒得|舍不得|请勿|不必"
+    r")"
+    r"(?:(?:随便|赶紧|马上|立刻|急着|着急|轻易|擅自|私自|直接|"
+    r"强行|硬要|自己|愿意|准备|打算|乱|再|先)){0,2}$"
+)
+
+
+def _search_child_patient_receiver(text: str):
+    """找到患儿受益动词，且其前没有整段否定短语。"""
+    for match in _CHILD_PATIENT_RECEIVER_RE.finditer(text):
+        if _CHILD_RECEIVER_NEG_PREFIX_RE.search(text[:match.start()]):
+            continue
+        return match
+    return None
 #: 紧随家属用药分句的停药/续用分句仍属于该家属
 _FAMILY_STOP_FOLLOW_RE = re.compile(
     r"^(?:"
@@ -3295,18 +3320,12 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
     的用药；「我和我爸都吃华法林」与患儿档案下的「我儿子在吃」同样
     算患者本人。
     """
-    # 「大姨妈期间/前后/刚走」里的「妈」是月经线索而不是家属称谓：
-    # 只在明确月经语境下归一为「月经」，避免整句被家属过滤丢弃
-    # （第一百一十三轮 [2]）。裸「姨妈」同口径归一（第一百七十八轮
-    # [2]），且「没来/未至」后接亲戚义宾语（我家/打牌…）不归一
-    source_text = re.sub(
-        r"(?:大姨妈|(?<!大)姨妈)(?=[^，。；;,.!?！？\n]{0,8}?"
-        r"(?:期间|前后|那几天|刚走|刚完|这几天|"
-        r"(?:没(?:有)?来|未至)(?!\s*(?:" + _MENSTRUAL_RELATIVE_TAIL + r"))|"
-        r"推迟|推后|晚了|迟了|来了))",
-        "月经",
-        str(text or ""),
-    )
+    # 「大姨妈期间/姨妈推迟/来姨妈了/姨妈期」里的「妈」是月经线索
+    # 而不是家属称谓：复用 triage 同一归一化函数，避免两处口径漂移
+    # （第一百七十三至一百七十八轮、第一百七十九轮 [1] 及复核 [1][3]）
+    from core.triage import _normalize_menstrual_nicknames
+
+    source_text = _normalize_menstrual_nicknames(text)
     # ASCII 句点同样是分句边界（小数除外）：英文家属分句只丢
     # 自身一句，不能吞掉后面的患者提问（第一百三十三轮 [4]）
     clauses = re.split(
@@ -3328,7 +3347,7 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
             marker in lowered for marker in _FAMILY_MEDICATION_MARKERS
         ):
             receiver = (
-                _CHILD_PATIENT_RECEIVER_RE.search(current)
+                _search_child_patient_receiver(current)
                 if child_patient else None
             )
             if (
