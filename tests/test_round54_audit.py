@@ -4,7 +4,7 @@ IPv6 /64 预锁定、删除档案会话归属、月历风险、换档回滚、�
 在途主诉档案、深链草稿、导入提醒校验/降级预约、批量删除、改名链。"""
 import asyncio
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -278,10 +278,12 @@ def test_cancelled_then_completed_relinks_visit(store):
     from api_server import _schedule_followup_sync
 
     store.save_profile("妈妈", {"sex": "女"})
+    # 第六十六轮：排程锁内拒绝已过期的复诊日期；固定日期会随日历
+    # 过期，改为相对未来日期（第一百七十七轮）
+    future = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
     visit = store.add_visit_record(
         "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        # 第六十六轮：排程锁内拒绝已过期的复诊日期，改用未来日期
-        next_followup_date="2026-12-05",
+        next_followup_date=future,
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
@@ -295,16 +297,23 @@ def test_import_stale_appointment_detaches_done_reminder(store):
     from api_server import _schedule_followup_sync
 
     store.save_profile("妈妈", {"sex": "女"})
+    # 相对未来日期，避免随日历过期（第一百七十七轮）
+    first_future = (datetime.now() + timedelta(days=40)).strftime(
+        "%Y-%m-%d"
+    )
+    second_future = (datetime.now() + timedelta(days=80)).strftime(
+        "%Y-%m-%d"
+    )
     visit = store.add_visit_record(
         "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        next_followup_date=first_future,
     )
     first = _schedule_followup_sync(store, visit["id"])
     store.complete_reminder(first["reminder"]["id"])
     backup = store.export_data()
     store.delete_reminder(first["reminder"]["id"])
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2027-01-10"
+        visit["id"], next_followup_date=second_future
     )
     store.import_data(backup)
     done = [

@@ -409,7 +409,10 @@ def test_web_overflow_slot_owner_binding():
         source.index("function appendDraftOverflow(")
     ]
     assert "owner: pendingSessionReset" in write_helper
-    assert "profile: draftProfileSnapshot()" in write_helper
+    # 合并两段不同来源时写混合哨兵（第一百七十七轮复核 [9][10]），
+    # 其余情况按当前档案快照
+    assert "profileOverride" in write_helper
+    assert "draftProfileSnapshot() || ''" in write_helper
     read_helper = source[
         source.index("function readDraftOverflow("):
         source.index("function appendDraftOverflow(")

@@ -198,35 +198,45 @@ def test_export_rejects_payload_over_byte_cap(store, monkeypatch):
 
 # ---------------------------------------------------------------- 就诊提醒同步
 def test_update_appointment_syncs_generated_reminder(store):
+    # 固定日期会随日历过期（提醒提前一天/过期后改期会被夹到今天），
+    # 改为相对未来日期（第一百七十七轮）
+    from datetime import datetime, timedelta
+
+    base = datetime.now() + timedelta(days=20)
+    first_day = base.strftime("%Y-%m-%d")
+    first_due = (base - timedelta(days=1)).strftime("%Y-%m-%d")
+    second_day = (base + timedelta(days=4)).strftime("%Y-%m-%d")
+    second_due = (base + timedelta(days=3)).strftime("%Y-%m-%d")
+    third_day = (base + timedelta(days=5)).strftime("%Y-%m-%d")
     appointment = store.add_appointment(
         "妈妈", "牙科复诊",
         department="口腔科", doctor="张医生", location="一号楼",
-        scheduled_at="2026-12-01T09:00",
+        scheduled_at=f"{first_day}T09:00",
     )
     reminder, _created = store.ensure_reminder(
-        "就诊：牙科复诊", "2026-11-30",
-        "2026-12-01 09:00 口腔科 张医生 一号楼", "", "妈妈",
+        "就诊：牙科复诊", first_due,
+        f"{first_day} 09:00 口腔科 张医生 一号楼", "", "妈妈",
         0, 0, 0, appointment["id"],
     )
 
     assert store.update_appointment(
         appointment["id"], "妈妈", "口腔检查",
         department="口腔颌面外科", doctor="李医生", location="一号楼",
-        scheduled_at="2026-12-05T15:00", status="upcoming",
+        scheduled_at=f"{second_day}T15:00", status="upcoming",
     )
 
     updated = store.get_reminder(reminder["id"])
     assert updated["title"] == "就诊：口腔检查"
-    assert "2026-12-05 15:00" in updated["note"]
+    assert f"{second_day} 15:00" in updated["note"]
     assert "口腔颌面外科" in updated["note"]
-    assert updated["due_at"] == "2026-12-04"
+    assert updated["due_at"] == second_due
 
     # 用户手改过的备注不能被后续改期覆盖
     store.update_reminder(reminder["id"], note="手改备注")
     assert store.update_appointment(
         appointment["id"], "妈妈", "复诊二号",
         department="口腔颌面外科", doctor="李医生", location="一号楼",
-        scheduled_at="2026-12-06T15:00", status="upcoming",
+        scheduled_at=f"{third_day}T15:00", status="upcoming",
     )
     updated = store.get_reminder(reminder["id"])
     assert updated["title"] == "就诊：复诊二号"
