@@ -3476,6 +3476,11 @@ async function startNewSession() {
   if (!closeKb()) return false;
   // 作废仍在途的历史会话请求，也用于作废自己的晚到响应
   const seq = ++openSessionSeq;
+  // 第178轮 [17]：取走调用方登记的 meta 并回填序号，用于区分「自己的
+  // 创建失败」与「await 期间被另一次 startNewSession 接管」
+  const createMeta = pendingSessionCreateMeta;
+  pendingSessionCreateMeta = null;
+  if (createMeta && typeof createMeta === 'object') createMeta.seq = seq;
   // 接管后旧的打开请求已作废：在途标志必须同步清除，否则提交
   // 会被永久拒绝（第一百四十六轮 [3]）
   sessionOpenInFlight = false;
@@ -5379,6 +5384,9 @@ function renderStoredMessages(messages, activeSessionId = sessionId, profile = '
 }
 
 let openSessionSeq = 0;
+//: 第178轮 [17]：调用方在调用 startNewSession 前登记的 meta，分配序号
+//: 后回填 seq，用于识别 await 期间被另一次 startNewSession 接管
+let pendingSessionCreateMeta = null;
 //: 历史会话消息读取在途：提交入口必须拒绝，否则问题会按旧会话
 //: 的 sessionId/档案落库（第一百四十五轮 [10]）
 let sessionOpenInFlight = false;
@@ -6142,12 +6150,22 @@ function restoreDeletedDraftTexts(drafts) {
         && previous.text
         && String(previous.owner || '') === overflowOwner
       ) ? previous.text : '';
+      // 第178轮 [21]：沿用同属主旧尾部时不能丢掉档案差异：
+      // 旧槽属于另一档案或已是混合哨兵时，合并文本必须继续写
+      // __mixed_draft__，不能按当前档案重标后绕过硬拦截
+      const previousOverflowProfile = String(
+        (previous && previous.profile) || ''
+      );
+      const writtenOverflowProfile = (
+        previousText
+        && previousOverflowProfile !== String(overflowProfile || '')
+      ) ? '__mixed_draft__' : overflowProfile;
       safeSessionSet(DRAFT_OVERFLOW_KEY, JSON.stringify({
         text: previousText
           ? previousText + '\n\n' + overflowTail
           : overflowTail,
         owner: overflowOwner,
-        profile: overflowProfile,
+        profile: writtenOverflowProfile,
       }));
       // 恢复流程写入的槽位不能继续沿用「已放弃」标记，否则
       // pagehide 时会被当作用户放弃而删除（第一百七十六轮 [8][10]）
@@ -21425,7 +21443,10 @@ async function restoreCurrentSession(
           setActiveProfile(data.profile || '');
           // 深链会话已成功消费、上下文已清理：这是可发送的空会话，
           // 首问应留在 ?session= 指定会话里，不能按「未知空会话」
-          // 解绑（第一百四十五轮 [18]）
+          // 解绑（第一百四十五轮 [18]）。第178轮 [24]：与另外两个
+          // 成功分支一致标记已渲染，否则重连恢复后首问补恢复失败会
+          // 把已消费的深链空会话当未知空会话解绑并改投新会话
+          renderedSessionId = expectedSession;
           deepLinkReady = true;
         } else {
           // 刚恢复出在途主诉：保留同一患者的补充信息、档案与下拉
@@ -23735,6 +23756,13 @@ function refreshProfileOptions(selected = undefined) {
     applyPatientContext({});
     markContextCleared();
     setVitals('warn', '所选档案已不存在，已清空补充信息，请重新选择档案');
+    if (sessionId && !pendingSessionReset && !deepLinkedSession) {
+      // 第178轮 [6]：外部删除档案后刷新/重连同样要脱离旧会话，
+      // 否则下一问会续写已删患者的历史会话（与本地删除同口径）。
+      // 未消费的显式 ?session= 深链优先：启动/重连时不能提前新建
+      // 会话并 consumeDeepLink 劫持深链目标（第178轮复核 [7]）
+      void detachSessionForProfileChange();
+    }
   }
   setActiveProfile(profiles[current] ? current : '');
   refreshHistoryProfileOptions();
@@ -23972,7 +24000,13 @@ async function applySelectedProfile() {
     } else {
       applyPatientContext({});
     }
+    const beforeOpenSeq = openSessionSeq;
+    const createMeta = {};
+    pendingSessionCreateMeta = createMeta;
     const created = await startNewSession();
+    if (pendingSessionCreateMeta === createMeta) {
+      pendingSessionCreateMeta = null;
+    }
     if (profileSelectionSeq !== myProfileSeq) {
       // 已有更新的换档调用接管：旧调用的回滚/重建不能覆盖用户
       // 的新选择（否则新会话按新档案创建、首个问题却落进旧档案）
@@ -23985,8 +24019,16 @@ async function applySelectedProfile() {
       // creatingSessionPromise，回滚会清掉 pendingSessionReset 并把
       // 已确认的换档还原，排队主诉随后以「档案已切换」中止
       // （第一百零九轮 [12]）
+      // 第178轮 [17]：等待期间用户再点「新建会诊」会递增
+      // openSessionSeq 并顶替 creatingSessionPromise；此时同样按
+      // 被接管处理，不能把已确认的新档案回滚成旧患者
       const takenOver = Boolean(
         busy || sendInFlight || sessionId !== attemptSession
+        || openSessionSeq !== (
+          typeof createMeta.seq === 'number'
+            ? createMeta.seq
+            : beforeOpenSeq
+        )
       );
       if (takenOver) {
         // send/openSession 已接管：保留用户选择的新档案与当前会话，
@@ -24028,7 +24070,13 @@ async function applySelectedProfile() {
     } else {
       applyPatientContext({});
     }
+    const beforeOpenSeq = openSessionSeq;
+    const detachMeta = {};
+    pendingSessionCreateMeta = detachMeta;
     const ok = await detachSessionForProfileChange();
+    if (pendingSessionCreateMeta === detachMeta) {
+      pendingSessionCreateMeta = null;
+    }
     if (profileSelectionSeq !== myProfileSeq) {
       // 更新的换档调用已接管：旧调用不得回滚档案与表单
       return;
@@ -24037,8 +24085,15 @@ async function applySelectedProfile() {
     // 接管」：只有失败时 sessionId 变化才说明别的流程改写了当前会话；
     // 排队中的 send（sendInFlight）同样会按 pendingSessionReset
     // 新建会话发送，不能被回滚（第一百一十三轮 [11]）
+    // 第178轮 [17]：等待期间被另一次 startNewSession（新建会诊）
+    // 接管时，openSessionSeq 已前进到别人的序号，同样不能回滚
     const takenOver = Boolean(
       busy || sendInFlight || (!ok && sessionId !== attemptSession)
+      || openSessionSeq !== (
+        typeof detachMeta.seq === 'number'
+          ? detachMeta.seq
+          : beforeOpenSeq
+      )
     );
     if (takenOver) {
       // send/openSession 已接管：保留新档案与当前会话，不能回滚
@@ -24819,6 +24874,22 @@ function updateDraftProfile(oldName, newName) {
   // 会被误判为旧档案（已不存在）并持续拦截发送。删除时写哨兵值：
   // 直接移除会让下一次选档案把旧患者主诉改记成新档案草稿
   updateDeferredDraftProfiles(oldName, newName);
+  // 第178轮 [18]：溢出草稿槽的 profile 同样随改名/删除同步；
+  // 否则改名后旧档案名的尾部在刷新时被判成跨患者混合草稿，追加
+  // 时又会因档案名不等而丢弃已保存的旧尾部
+  try {
+    const overflow = readDraftOverflow();
+    if (oldName && overflow && overflow.profile === oldName) {
+      const overflowReplacement = newName || DELETED_DRAFT_PROFILE;
+      safeSessionSet(DRAFT_OVERFLOW_KEY, JSON.stringify({
+        text: overflow.text,
+        owner: overflow.owner,
+        profile: overflowReplacement,
+      }));
+    }
+  } catch {
+    // 隐私模式忽略
+  }
   try {
     const stored = safeSessionGet(DRAFT_PROFILE_KEY);
     const memoryMatches = draftProfileMemory === oldName;

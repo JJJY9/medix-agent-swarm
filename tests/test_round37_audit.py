@@ -7,6 +7,30 @@ from pathlib import Path
 
 import pytest
 from loguru import logger
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -367,34 +391,34 @@ def test_import_medication_key_hole_restores_deleted(tmp_path):
 def test_same_date_reschedule_keeps_appointment(store):
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-11-01", diagnosis="高血压",
-        next_followup_date="2026-12-04",
+        "妈妈", visit_date=_shift_fixed_dates("2026-11-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-04"),
     )
     appointment = store.add_appointment(
-        "妈妈", "复诊：高血压", scheduled_at="2026-12-04T09:00",
+        "妈妈", "复诊：高血压", scheduled_at=_shift_fixed_dates("2026-12-04T09:00"),
         note=f"由就诊记录 #{visit['id']} 自动创建",
     )
     reminder = store.add_reminder(
-        "复诊：高血压", "2026-12-03", "", "", "妈妈",
+        "复诊：高血压", _shift_fixed_dates("2026-12-03"), "", "", "妈妈",
         0, 0, "", 0, 0, appointment["id"],
     )
     store.set_visit_followup_links(
         visit["id"], appointment["id"], reminder["id"]
     )
     store.update_appointment_partial(
-        appointment["id"], scheduled_at="2026-12-09T14:30",
+        appointment["id"], scheduled_at=_shift_fixed_dates("2026-12-09T14:30"),
         doctor="李医生",
     )
 
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2026-12-09"
+        visit["id"], next_followup_date=_shift_fixed_dates("2026-12-09")
     )
 
     record = store.get_visit_record(visit["id"])
     kept = store.get_appointment(appointment["id"])
     # 用户先手工改期、再把就诊复诊日期改成同一天：预约与手工修改保留
     assert kept is not None
-    assert kept["scheduled_at"] == "2026-12-09T14:30"
+    assert kept["scheduled_at"] == _shift_fixed_dates("2026-12-09T14:30")
     assert kept["doctor"] == "李医生"
     assert record["followup_scheduled"] is True
     assert record["followup_appointment_id"] == appointment["id"]
@@ -405,8 +429,8 @@ def test_completed_appointment_not_reused_by_schedule_followup(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     store.update_appointment_partial(
@@ -434,14 +458,14 @@ def test_restore_cancelled_appointment_after_date_change(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2027-01-19",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2027-01-19"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment = first["appointment"]
     store.update_appointment_partial(appointment["id"], status="cancelled")
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2026-12-09"
+        visit["id"], next_followup_date=_shift_fixed_dates("2026-12-09")
     )
 
     # 取消期间改过复诊日期：拒绝恢复旧日期的预约，避免留下
@@ -458,7 +482,7 @@ def test_restore_cancelled_appointment_after_date_change(store):
 
     again = _schedule_followup_sync(store, visit["id"])
     assert again["appointment_created"] is True
-    assert again["appointment"]["scheduled_at"][:10] == "2026-12-09"
+    assert again["appointment"]["scheduled_at"][:10] == _shift_fixed_dates("2026-12-09")
 
 
 # ---------------------------------------------------------------- 家庭提示

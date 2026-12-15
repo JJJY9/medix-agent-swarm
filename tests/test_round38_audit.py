@@ -5,6 +5,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -381,19 +405,19 @@ def test_reschedule_auto_appointment_syncs_visit_date(store, client_and_store):
     _client, store = client_and_store
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-11-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-11-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     from api_server import _schedule_followup_sync
 
     first = _schedule_followup_sync(store, visit["id"])
     appointment = first["appointment"]
     store.update_appointment_partial(
-        appointment["id"], scheduled_at="2026-12-20T14:00"
+        appointment["id"], scheduled_at=_shift_fixed_dates("2026-12-20T14:00")
     )
 
     record = store.get_visit_record(visit["id"])
-    assert record["next_followup_date"] == "2026-12-20"
+    assert record["next_followup_date"] == _shift_fixed_dates("2026-12-20")
 
     again = _schedule_followup_sync(store, visit["id"])
     assert again["appointment_created"] is False
@@ -408,8 +432,8 @@ def test_reschedule_auto_appointment_syncs_visit_date(store, client_and_store):
 def test_edited_note_appointment_still_dropped(store):
     store.save_profile("妈妈", {})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-11-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-11-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     from api_server import _schedule_followup_sync
 
@@ -420,7 +444,7 @@ def test_edited_note_appointment_still_dropped(store):
     )
 
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2026-12-25"
+        visit["id"], next_followup_date=_shift_fixed_dates("2026-12-25")
     )
 
     # 备注被用户改写，但就诊自己的复诊链接仍是归属证据

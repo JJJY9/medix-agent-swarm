@@ -9,6 +9,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -228,8 +252,8 @@ def test_completed_appointment_clears_visit_reminder_link(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     store.update_appointment_partial(
@@ -239,9 +263,9 @@ def test_completed_appointment_clears_visit_reminder_link(store):
     assert int(linked.get("followup_reminder_id") or 0) == 0
     # 完成时待办提醒已删除；提醒主键可能被下一条提醒复用，
     # 就诊记录上残留的旧链接会让之后的就诊编辑误删无关提醒
-    fresh = store.add_reminder("自备药", "2026-12-20", profile="妈妈")
+    fresh = store.add_reminder("自备药", _shift_fixed_dates("2026-12-20"), profile="妈妈")
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2026-12-21"
+        visit["id"], next_followup_date=_shift_fixed_dates("2026-12-21")
     )
     assert store.get_reminder(fresh["id"]) is not None
 

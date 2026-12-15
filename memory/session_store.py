@@ -3735,12 +3735,29 @@ class SessionStore:
                 )
                 # 裁剪丢失了仍存活行的来源：之后缺 origin 的行必须按
                 # 外来行处理，不能在合并备份时被本地行顶替
-                # （第一百二十二轮 [5]）
+                # （第一百二十二轮 [5]）。裁剪标记一旦置 1 不能被后续
+                # 未再裁剪的导入清回 0：丢失的来源条目不会自动补回，
+                # 否则缺 origin 的存活行会被另一份备份认领吞掉
+                # （第一百七十八轮 [11]）
                 flag = f"import_origin_truncated:{table}"[:80]
+                try:
+                    previous_flag_row = self._conn.execute(
+                        "SELECT value FROM app_state WHERE key = ?",
+                        (flag,),
+                    ).fetchone()
+                    previous_truncated = (
+                        previous_flag_row is not None
+                        and str(previous_flag_row["value"] or "") == "1"
+                    )
+                except sqlite3.Error:
+                    previous_truncated = False
                 self._conn.execute(
                     "INSERT INTO app_state(key, value) VALUES (?, ?)"
                     " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (flag, "1" if truncated else "0"),
+                    (
+                        flag,
+                        "1" if (truncated or previous_truncated) else "0",
+                    ),
                 )
         except sqlite3.Error:
             # 来源记录失败只影响合并备份的归属判断，不能阻断导入
@@ -6203,7 +6220,10 @@ class SessionStore:
         #: 本次导入已处理过的备份原始主键：同名同秒的另一条备份记录
         #: 若已处理完，其本地存活行不再被它占用
         seen_raw_ids = state.setdefault((table, "__seen_raw__"), set())
-        if raw_id > 0:
+        if raw_id != 0:
+            # 正主键与合成负键（无 id/去重行）都是备份原始键：无 id
+            # 孪生已处理的兄弟行同样要进入 seen，否则 _claim 的兄弟
+            # 归属守卫对合成来源永远严格（第一百七十八轮复核 [4]）
             seen_raw_ids.add(raw_id)
         where = " AND ".join(f"{column} = ?" for column in columns)
 
@@ -6213,6 +6233,15 @@ class SessionStore:
                 # 保留候选：返回 None 让当前备份行按被删记录补插
                 return None
             origin_raw = _row_raw_origin(candidate)
+            # 内容完全相同的同秒孪生互为可替代副本（如三条相同提醒
+            # 删一改二后重导）：兄弟行未处理时仍允许按内容认领
+            same_content_twin = bool(
+                backup_contents
+                and origin_raw in backup_contents
+                and raw_id in backup_contents
+                and backup_contents.get(origin_raw)
+                == backup_contents.get(raw_id)
+            )
             if (
                 origin_raw is not None
                 and origin_raw != raw_id
@@ -6220,7 +6249,18 @@ class SessionStore:
                 # 恢复重插后漂移的旧备份 raw id 不在此集合
                 # （第一百五十八轮 [9]）
                 and origin_raw in (backup_ids or ())
-                and not _tail_matches(candidate)
+                and (
+                    # 兄弟已处理时保留原口径：尾字段不符仍不能认领
+                    not _tail_matches(candidate)
+                    # 兄弟备份行尚未处理且内容不同：按行级来源严格
+                    # 归属，同秒孪生尾字段全等也不豁免，否则改一删一
+                    # 后另一条备份行会抢走兄弟行并复活旧内容
+                    # （第一百七十八轮 [3]）
+                    or (
+                        origin_raw not in seen_raw_ids
+                        and not same_content_twin
+                    )
+                )
             ):
                 # 行级来源指向另一条备份行：这是那条记录的存活行，
                 # 任何认领路径都不能吞掉（第一百五十二轮 [3][11]）
@@ -11384,9 +11424,14 @@ class SessionStore:
                         _tail_matches(candidate)
                         and not _note_owned_by_other(candidate)
                     ):
-                        # note 尾字段精确属于兄弟备份行的候选不认领
-                        # （第一百三十一轮 [7][15]）
-                        return _claim(candidate)
+                        # 候选被 _claim 拒绝（行级来源指向本备份另一条
+                        # 记录）时继续尝试本行自己的存活行/改挂分支，
+                        # 不能直接返回 None 让调用方补插重复
+                        # （第一百七十八轮 [3]）
+                        claimed_candidate = _claim(candidate)
+                        if claimed_candidate is not None:
+                            return claimed_candidate
+                        continue
                     if deferred_candidate is None:
                         deferred_candidate = candidate
                     continue
@@ -13485,6 +13530,30 @@ class SessionStore:
                         else:
                             seen_ids.add(item_id)
                 cleaned_items.append(dedupe_item)
+            # 第178轮 [12]：重复主键去重行/无 id 行里内容完全相同的
+            # 多份副本不能共享同一内容哈希合成键，否则 _import_backup_meta
+            # 按 raw_id 覆盖、侧车兜底把同批插入行当已存在导致丢行；
+            # 为第 2 份起的等价副本附上稳定出现序号（同一备份每次导入
+            # 顺序一致，合成键仍跨次稳定，首份哈希保持不变）
+            synthetic_seen: Dict[str, int] = {}
+            for dedupe_index, dedupe_item in enumerate(cleaned_items):
+                if not isinstance(dedupe_item, dict):
+                    continue
+                if _safe_db_id(dedupe_item.get("id")) > 0:
+                    continue
+                try:
+                    payload_key = json.dumps(
+                        dedupe_item, sort_keys=True,
+                        ensure_ascii=False, default=str,
+                    )
+                except (TypeError, ValueError):
+                    continue
+                occurrence = synthetic_seen.get(payload_key, 0)
+                synthetic_seen[payload_key] = occurrence + 1
+                if occurrence:
+                    dedupe_item = dict(dedupe_item)
+                    dedupe_item["_dedupe_seq"] = occurrence + 1
+                    cleaned_items[dedupe_index] = dedupe_item
             data[dedupe_key] = cleaned_items
         #: 导入来源：合并多份备份进同一库时，按「该行由哪份备份创建」
         #: 阻断跨备份的编辑行认领（第一百零九轮 [3][8]）
@@ -14024,15 +14093,19 @@ class SessionStore:
                                     + ":"
                                     + str(_import_raw_id(raw))
                                 )
-                            metric_origin_hits = self._conn.execute(
-                                "SELECT r.id FROM app_state s"
-                                " JOIN health_metrics r ON s.key ="
-                                " 'import_raw_origin:health_metrics:'"
-                                " || r.id"
-                                " WHERE s.value LIKE ? ESCAPE '\\'"
-                                " LIMIT 2",
-                                (_like_escape(metric_origin_key),),
-                            ).fetchall()
+                            metric_origin_hits = [
+                                hit for hit in self._conn.execute(
+                                    "SELECT r.id FROM app_state s"
+                                    " JOIN health_metrics r ON s.key ="
+                                    " 'import_raw_origin:health_metrics:'"
+                                    " || r.id"
+                                    " WHERE s.value LIKE ? ESCAPE '\\'",
+                                    (_like_escape(metric_origin_key),),
+                                ).fetchall()
+                                # 第178轮 [12]：侧车兜底只认导入前已存在
+                                # 的行，不能命中本轮同批刚插入的重复行
+                                if int(hit["id"]) in metric_pre_ids
+                            ]
                             if len(metric_origin_hits) == 1:
                                 existing_metric_id = int(
                                     metric_origin_hits[0]["id"]
@@ -14390,14 +14463,17 @@ class SessionStore:
                             if symptom_origin_scope
                             else "%:" + str(_import_raw_id(raw))
                         )
-                        symptom_origin_hits = self._conn.execute(
-                            "SELECT r.id FROM app_state s"
-                            " JOIN symptoms r ON s.key ="
-                            " 'import_raw_origin:symptoms:' || r.id"
-                            " WHERE s.value LIKE ? ESCAPE '\\'"
-                            " LIMIT 2",
-                            (_like_escape(symptom_origin_key),),
-                        ).fetchall()
+                        symptom_origin_hits = [
+                            hit for hit in self._conn.execute(
+                                "SELECT r.id FROM app_state s"
+                                " JOIN symptoms r ON s.key ="
+                                " 'import_raw_origin:symptoms:' || r.id"
+                                " WHERE s.value LIKE ? ESCAPE '\\'",
+                                (_like_escape(symptom_origin_key),),
+                            ).fetchall()
+                            # 第178轮 [12]：侧车兜底只认导入前已存在的行
+                            if int(hit["id"]) in symptom_pre_ids
+                        ]
                         if (
                             len(symptom_origin_hits) == 1
                             and int(symptom_origin_hits[0]["id"])
@@ -21654,7 +21730,10 @@ class SessionStore:
                         (
                             reschedule_key,
                             json.dumps(
-                                {"previous": sorted(previous_days)},
+                                {
+                                    "previous": sorted(previous_days),
+                                    "last": now,
+                                },
                                 ensure_ascii=False,
                             ),
                         ),
@@ -22617,6 +22696,10 @@ class SessionStore:
                         # （第八十八轮）
                         restored_reminder_id = 0
                         tomb_plan_stale = False
+                        # 第178轮 [13]：tomb_reminder 在无就诊链接时为 0，
+                        # 旧计划墓碑仍需按计划日比较后决定是否压制新计划
+                        tomb_reminder = 0
+                        tomb_needs_create = False
                         if visit_owner:
                             linked_row = self._conn.execute(
                                 "SELECT followup_reminder_id"
@@ -22704,6 +22787,64 @@ class SessionStore:
                                             " WHERE followup_reminder_id = ?",
                                             (tomb_reminder,),
                                         )
+                        if not tomb_reminder:
+                            # 取消流程已把就诊链接清 0 时没有脱钩提醒
+                            # 可读：仍需比较墓碑计划日与当前预约日期，
+                            # 旧计划墓碑（D1）不能压制新计划（D2）的
+                            # 提醒创建（第一百七十八轮 [13]）
+                            try:
+                                stale_plan_day = str(
+                                    self.get_app_state(
+                                        "reminder_deleted_plan_"
+                                        f"{int(appointment_id)}"
+                                    ) or ""
+                                )[:10]
+                            except sqlite3.Error:
+                                stale_plan_day = ""
+                            current_plan_day = str(
+                                normalized["scheduled_at"] or ""
+                            )[:10]
+                            if (
+                                stale_plan_day
+                                and current_plan_day
+                                and stale_plan_day != current_plan_day
+                            ):
+                                tomb_plan_stale = True
+                                tomb_needs_create = True
+                            elif not stale_plan_day:
+                                # 第178轮复核 [5]：升级前的旧墓碑可能缺
+                                # 计划日侧车键；若该预约改期记录晚于墓碑
+                                # 写入（或旧版改期态无时间戳），旧计划
+                                # 墓碑不能压制改期后的新计划
+                                try:
+                                    resched_raw = str(
+                                        self.get_app_state(
+                                            "appointment_rescheduled_"
+                                            f"{int(appointment_id)}"
+                                        ) or ""
+                                    )
+                                except sqlite3.Error:
+                                    resched_raw = ""
+                                resched_last = ""
+                                if resched_raw and resched_raw != "1":
+                                    try:
+                                        resched_data = json.loads(
+                                            resched_raw
+                                        )
+                                    except (TypeError, ValueError):
+                                        resched_data = None
+                                    if isinstance(resched_data, dict):
+                                        resched_last = str(
+                                            resched_data.get("last") or ""
+                                        )
+                                tomb_time = str(deleted_marker or "")
+                                if resched_raw and (
+                                    not resched_last
+                                    or not tomb_time
+                                    or tomb_time < resched_last
+                                ):
+                                    tomb_plan_stale = True
+                                    tomb_needs_create = True
                         if tomb_plan_stale:
                             # 旧计划墓碑不适用于当前计划：保留就诊的
                             # 脱钩提醒并作为恢复后预约的提醒，避免
@@ -22726,7 +22867,7 @@ class SessionStore:
                                     )
                                 except sqlite3.Error:
                                     pass
-                    else:
+                    if not deleted_marker or tomb_needs_create:
                         restored_reminder_id = 0
                         # 导入的「仅提醒链接」脱钩待办：接管它，否则
                         # 会再建一条同名提醒、删就诊后留下幽灵
@@ -27922,6 +28063,7 @@ class SessionStore:
         replacement: str,
         detail: Optional[str] = None,
         match_all: bool = False,
+        exact: bool = False,
     ) -> int:
         """把以 prefix 开头的审计 target 替换为不可识别内容。
 
@@ -27941,7 +28083,15 @@ class SessionStore:
             params.append(str(detail)[:500])
         params.extend(actions)
         target_filter = ""
-        if not match_all:
+        if match_all:
+            pass
+        elif exact:
+            # 精确匹配：档案名等无分隔符前缀不能做 substr 匹配，
+            # 否则「妈」会误改另一档案「妈妈」的审计行
+            # （第一百七十八轮复核 [6]）
+            target_filter = "AND target = ?"
+            params.append(prefix)
+        else:
             target_filter = "AND (target = ? OR substr(target, 1, ?) = ?)"
             params.extend([prefix, len(prefix), prefix])
         with self._write_and_checkpoint():
@@ -28351,6 +28501,12 @@ class SessionStore:
                 self._conn.execute(
                     "DELETE FROM app_state WHERE key = ?",
                     (f"reminder_deleted_{int(appointment_id)}",),
+                )
+                # 墓碑计划日侧车键同步清理：残留旧计划日会让下一次
+                # 改期/恢复误判为旧计划墓碑（第一百七十八轮 [4]）
+                self._conn.execute(
+                    "DELETE FROM app_state WHERE key = ?",
+                    (f"reminder_deleted_plan_{int(appointment_id)}",),
                 )
         return {
             "id": reminder_id,
@@ -28782,6 +28938,19 @@ class SessionStore:
                 )
                 if doomed_appointment:
                     marker_targets.add(doomed_appointment)
+                    # 附着提醒的 opt-out 属于预约当前计划：计划日以预约
+                    # 自己的日程为准，不能用可能被用户编辑过的备注日期
+                    # （第一百七十八轮复核 [4] / 第一百二十五轮 [7]）
+                    appt_schedule_row = self._conn.execute(
+                        "SELECT scheduled_at FROM appointments WHERE id = ?",
+                        (int(doomed_appointment),),
+                    ).fetchone()
+                    if appt_schedule_row is not None:
+                        appt_plan_day = str(
+                            appt_schedule_row["scheduled_at"] or ""
+                        )[:10]
+                        if appt_plan_day:
+                            plan_day = appt_plan_day
                 else:
                     linked_targets = self._conn.execute(
                         "SELECT DISTINCT followup_appointment_id"
@@ -28865,14 +29034,32 @@ class SessionStore:
                             f"reminder_deleted_{int(target_id)}",
                             self._now(),
                         )
-                        if plan_day:
+                        # 第178轮复核 [5]：备注无日期的脱钩提醒也要记录
+                        # 墓碑计划日：按目标预约当前日程 / 就诊复诊日，
+                        # 否则改期后无法识别旧计划墓碑而永久压制新计划
+                        target_plan_day = plan_day
+                        if not target_plan_day:
+                            target_row = self._conn.execute(
+                                "SELECT scheduled_at FROM appointments"
+                                " WHERE id = ?",
+                                (int(target_id),),
+                            ).fetchone()
+                            if target_row is not None:
+                                target_plan_day = str(
+                                    target_row["scheduled_at"] or ""
+                                )[:10]
+                            if not target_plan_day:
+                                target_plan_day = visit_plan_days.get(
+                                    int(target_id), ""
+                                )
+                        if target_plan_day:
                             # 墓碑对应的计划日（侧车键）：安排复诊复用
                             # 遗留预约时只有同日计划的脱钩提醒才按
                             # opt-out 删除（第一百四十七轮 [8]）
                             self.set_app_state(
                                 "reminder_deleted_plan_"
                                 f"{int(target_id)}",
-                                plan_day,
+                                target_plan_day,
                             )
                 except sqlite3.Error:
                     pass

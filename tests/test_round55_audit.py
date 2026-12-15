@@ -7,6 +7,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CREATED = "2026-06-01T08:00:00"
@@ -261,17 +285,17 @@ def test_cancelled_backup_owner_not_restored_on_new_visit(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
     store.update_appointment_partial(appointment_id, status="cancelled")
     store.update_appointment_partial(
-        appointment_id, scheduled_at="2026-12-20T09:00"
+        appointment_id, scheduled_at=_shift_fixed_dates("2026-12-20T09:00")
     )
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2027-01-10"
+        visit["id"], next_followup_date=_shift_fixed_dates("2027-01-10")
     )
     backup = store.export_data()
     store.delete_visit_record(visit["id"])
@@ -282,10 +306,10 @@ def test_cancelled_backup_owner_not_restored_on_new_visit(store):
     assert "由就诊记录" not in str(appointment.get("note") or "")
     restored_visit = store.list_visit_records(None, 0, "", 10)[0]
     store.update_appointment_partial(
-        appointment_id, scheduled_at="2027-02-01T09:00"
+        appointment_id, scheduled_at=_shift_fixed_dates("2027-02-01T09:00")
     )
     refreshed = store.get_visit_record(restored_visit["id"])
-    assert refreshed["next_followup_date"][:10] == "2027-01-10"
+    assert refreshed["next_followup_date"][:10] == _shift_fixed_dates("2027-01-10")
 
 
 def test_empty_visit_date_restore_then_schedule_reuses(store):
@@ -293,8 +317,8 @@ def test_empty_visit_date_restore_then_schedule_reuses(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
@@ -308,13 +332,13 @@ def test_empty_visit_date_restore_then_schedule_reuses(store):
     assert int(appointment.get("owner_visit_id") or 0) == 0
     # 补回同一天的复诊日期再安排：应接管这条无主预约，不生成重复
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2026-12-14"
+        visit["id"], next_followup_date=_shift_fixed_dates("2026-12-14")
     )
     _schedule_followup_sync(store, visit["id"])
     rows = [
         item for item in store.list_appointments("妈妈", "upcoming")
         if item["title"] == "复诊：高血压"
-        and str(item["scheduled_at"] or "")[:10] == "2026-12-14"
+        and str(item["scheduled_at"] or "")[:10] == _shift_fixed_dates("2026-12-14")
     ]
     assert len(rows) == 1
     reminders = [

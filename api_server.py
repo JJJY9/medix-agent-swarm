@@ -2961,12 +2961,17 @@ def _bucket_address(address: str) -> str:
         parsed = ipaddress.ip_address(address)
     except ValueError:
         return address
+    if parsed.is_loopback:
+        # IPv4 127.0.0.0/8 与 IPv6 ::1 双栈回环统一聚合到同一键：
+        # 回环别名/双栈来源不能各自获得独立共享桶、比较闸门与轮换
+        # 预算（第一百七十八轮 [14]、复核 [8]）
+        return "127.0.0.1"
     if parsed.version == 6:
         mapped = parsed.ipv4_mapped
         if mapped is not None:
             # ::ffff:a.b.c.d 是 IPv4 客户端：按真实 IPv4 分开计数，
             # 否则所有 IPv4 客户端会落进同一个 ::/64 桶
-            return str(mapped)
+            return _bucket_address(str(mapped))
         # NAT64 well-known 前缀（64:ff9b::/96）跨用户：按单地址计数，
         # 避免一人输错令牌锁死所有 NAT64 用户；链路本地地址仍按 /64
         # 聚合（同一链路可任意轮换 fe80 地址，按单地址会被绕过）
@@ -3063,6 +3068,22 @@ def _client_ip_key(request: Request) -> str:
         # 轮换限流桶，统一落 fail-closed 桶
         return "ip:untrusted-proxy"
     return f"ip:{_bucket_address(peer or 'unknown')}"
+
+
+def _proxy_appended_rotation_key(request: Request) -> str:
+    """受信本机代理追加地址的跨地址轮换预算键（第一百七十八轮 [5]）。
+
+    只有 TCP 对端是回环地址（或 Unix 套接字）的本机代理，才可能被
+    同机非特权进程/透明隧道直连并伪造 X-Forwarded-For 逐请求轮换
+    追加地址；非本机受信代理（MEDIX_TRUSTED_PROXY_ADDRS）的追加项
+    由代理自身写入，客户端无法伪造。返回空串表示不启用轮换预算。
+    """
+    if not _trust_proxy_headers():
+        return ""
+    peer = request.client.host if request.client else ""
+    if peer and not _is_loopback_address(_peer_key(peer)):
+        return ""
+    return f"proxy-rotate:ip:{_bucket_address(peer or '127.0.0.1')}"
 
 
 def _shared_failure_auth_key(request: Request, peer_host: str) -> str:
@@ -3580,6 +3601,29 @@ async def require_access_token(request: Request, call_next):
         elif appended_address:
             # 受信代理追加写入的真实客户端地址：预锁定其自身桶，
             # 命中后不再逐次比较令牌，在线猜解被真正降速
+            rotation_key = _proxy_appended_rotation_key(request)
+            if rotation_key and not known_token:
+                # 本机代理可被同机进程/隧道伪造地址头：追加地址轮换
+                # 必须受按代理对端聚合的总失败预算约束，否则每次换
+                # 一个伪造 IPv4 就能获得新的 10 次额度（第一百七十八轮
+                # [5]）
+                rotation_blocked, rotation_retry = (
+                    auth_failure_limiter_loopback.is_blocked(rotation_key)
+                )
+                if rotation_blocked:
+                    return add_security_headers(JSONResponse(
+                        status_code=429,
+                        content={
+                            "detail": "访问令牌错误次数过多，请稍后再试。",
+                            "code": "auth_rate_limited",
+                            "retry_after": round(rotation_retry, 1),
+                        },
+                        headers={
+                            "Retry-After": str(
+                                max(1, math.ceil(rotation_retry))
+                            )
+                        },
+                    ))
             prelock_key = f"ip:{_bucket_address(appended_address)}"
             if _is_ipv6_aggregate_key(prelock_key):
                 global_blocked, global_retry = (
@@ -3977,6 +4021,16 @@ async def require_access_token(request: Request, call_next):
                                 )
                             },
                         ))
+                if appended_address:
+                    rotation_budget_key = _proxy_appended_rotation_key(
+                        request
+                    )
+                    if rotation_budget_key:
+                        # 第178轮 [5]：本机代理追加地址的跨地址总失败预算
+                        # （100 次/5 分钟）；轮换伪造 XFF 不能无限开新桶
+                        auth_failure_limiter_loopback.check(
+                            rotation_budget_key
+                        )
                 return add_security_headers(JSONResponse(
                     status_code=401,
                     content={"detail": "需要访问令牌", "code": "auth_required"},
@@ -8410,9 +8464,11 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
                     owner_visit_id=visit_id,
                 ):
                     reminder = store.get_reminder(orphan_id)
-        if reminder is None and deleted_marker:
+        if reminder is None and deleted_marker and not tomb_plan_stale:
             # 用户主动删除过该预约的提醒：再次安排复诊不能绕过墓碑
-            # 复活（与改期重建的墓碑口径一致），只恢复预约链接
+            # 复活（与改期重建的墓碑口径一致），只恢复预约链接；
+            # 旧计划墓碑已失效（tomb_plan_stale）时必须走新建分支，
+            # 否则新计划会永久缺少待办提醒（第一百七十八轮 [4]）
             pass
         elif reminder is None:
             today = datetime.now().date()
@@ -9263,7 +9319,10 @@ async def _weekly_report_impl(
         if int(item.get("message_count") or 0) > 0
         # 上一周期归属：创建于上期的会话计入上期；创建更早、仅在
         # 上期内续聊过的会话同样计入（按本次取数窗口的活动时间），
-        # 否则续聊会被算作凭空新增，环比结论失真
+        # 否则续聊会被算作凭空新增，环比结论失真。
+        # include_previous=False 时不读取上一周期数据，续聊会话
+        # 不能因 created_at 在上期而被计入 prev_count
+        # （第一百七十八轮 [23]）
         and (
             prev_start <= str(
                 item.get("created_at") or item.get("updated_at") or ""
@@ -9275,7 +9334,7 @@ async def _weekly_report_impl(
                 )[:10] < start
             )
         )
-    ]
+    ] if include_previous else []
     if include_previous:
         # 上一周期真实会诊活动还可能是「创建更早的会话在本期续聊过」：
         # updated_at 被刷新到本期后 created/updated 判断看不到上期消息，
@@ -9612,10 +9671,23 @@ async def _weekly_report_impl(
         if entry["latest"] is None:
             entry["latest"] = item
         measured_at = str(item.get("measured_at") or "")
-        if entry["earliest"] is None or (
+        earliest_current = entry["earliest"]
+        earliest_at = (
+            str(earliest_current.get("measured_at") or "")
+            if earliest_current is not None else ""
+        )
+        if earliest_current is None or (
             measured_at
-            and measured_at < str(
-                entry["earliest"].get("measured_at") or ""
+            and (
+                measured_at < earliest_at
+                or (
+                    # 同分钟多条记录：按自增 id 取较早一条，避免
+                    # measured_at 严格小于判断把最新一条留作 earliest
+                    # （第一百七十八轮 [16]）
+                    measured_at == earliest_at
+                    and int(item.get("id") or 0)
+                    < int(earliest_current.get("id") or 0)
+                )
             )
         ):
             entry["earliest"] = item
@@ -14242,12 +14314,14 @@ async def delete_profile(name: str):
         normalized_name,
         audit_key,
         "renamed",
+        exact=True,
     )
     await asyncio.to_thread(
         store.redact_audit_targets,
         ["profile.save", "profile.delete"],
         normalized_name,
         audit_key,
+        exact=True,
     )
     # 旧版本把指标目标写成「档案名·指标」，且 rename 的新名字存在
     # detail 里：删除档案时一并清理，避免审计/备份继续残留姓名
@@ -14263,6 +14337,24 @@ async def delete_profile(name: str):
             ["profile.rename"],
             chain_name,
             "renamed",
+        )
+        # 旧版本写入的 profile.save/profile.delete 明文 target 与
+        # profile.rename target 同样按改名链逐一名清理，避免旧姓名
+        # 经审计/CSV/备份外泄（第一百七十八轮 [19]）
+        await asyncio.to_thread(
+            store.redact_audit_targets,
+            ["profile.save", "profile.delete"],
+            chain_name,
+            audit_key,
+            exact=True,
+        )
+        await asyncio.to_thread(
+            store.redact_audit_targets,
+            ["profile.rename"],
+            chain_name,
+            audit_key,
+            "renamed",
+            exact=True,
         )
     await record_audit("profile.delete", audit_key)
     return {"ok": True, "name": name}
@@ -14855,7 +14947,7 @@ async def family_overview(days: int = 7):
         for item in latest_metrics
         if str(item.get("metric") or "") in DAILY_ACCUMULATING_METRICS
         and str(item.get("measured_at") or "")[:10]
-        and str(item.get("measured_at") or "")[:10] >= cutoff
+        and str(item.get("measured_at") or "")[:10] >= grade_cutoff
         and str(item.get("measured_at") or "")[:10] != today_key
     }
     for day_key in sorted(extra_days):
@@ -15104,10 +15196,12 @@ async def family_overview(days: int = 7):
             )
 
     # 未设置目标时的血压分级：与健康提示 _bp_peak_reading 同阈值
-    # （≥160/100 warning、≥140/90 info），家庭关注与健康提示同口径
+    # （≥160/100 warning、≥140/90 info），家庭关注与健康提示同口径。
+    # 分级只看近 max(days,30) 天读数（grade_metrics）：180 天新鲜期内
+    # 的旧超标读数不能抵消近期正常读数（第一百七十八轮 [15]）
     bp_alert_by_profile: Dict[str, Dict[str, str]] = {}
     bp_peaks: Dict[str, List[float]] = {}
-    for item in attention_metrics:
+    for item in grade_metrics:
         if item.get("metric") != "bp":
             continue
         if (item.get("profile") or "", "bp") in target_map:

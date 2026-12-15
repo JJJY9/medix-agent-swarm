@@ -1797,7 +1797,7 @@ _RECENT_STOP_OFF_EN = re.compile(
     # 与停药无关的对象（off work/smoking）不能算近期停药
     # （第一百七十七轮复核 [13][14]）
     r"(?!(?:\w+\s+){0,2}(?:smoking|drinking|work|working|job|"
-    r"school|duty|shift)\b)"
+    r"school|duty|shift|sick|leave)\b)"
     r"(?:[\w'-]+\s+){0,3}(?:for\s+)?"
     r"(?:(?:[1-9]|1[0-4]|one|two|three|four|five|six|seven|eight|"
     r"nine|ten|eleven|twelve|thirteen|fourteen|a\s+few|several|"
@@ -1835,7 +1835,11 @@ _RECENT_SINCE_EN = re.compile(
     r"|(?:(?:a|one|two|a\s+couple(?:\s+of)?|couple(?:\s+of)?|a\s+few|few|several)\s+weeks?|(?:a\s+week\s+and\s+a\s+half|one\s+and\s+a\s+half\s+weeks?|1\.5\s*weeks?|two\s+and\s+a\s+half\s+weeks?|a\s+couple(?:\s+of)?\s+weeks?|a\s+few\s+weeks?))\s+ago\s+(?:i\s+)?"
     r"(?:stopped|discontinued|quit|ceased)"
     r"|(?:i'?ve\s+been|i\s+have\s+been|i\s+was|i\s+came)\s+off\s+"
-    r"(?:of\s+)?(?:\w+[-']?\w*\s+){0,3}"
+    # off 后接工作/上学/病假/烟酒等非药物对象不算近期停药
+    # （第一百七十八轮 [9]）
+    r"(?:of\s+)?(?!(?:work|working|job|jobs|school|sick|leave|"
+    r"duty|shift|smoking|drinking|alcohol|cigarettes?|coffee|"
+    r"caffeine|exercising)\b)(?:\w+[-']?\w*\s+){0,3}"
     r"(?:since\s+)?(?:last\s+week|last\s+night|yesterday|today|"
     r"since\s+(?:last\s+|this\s+)?(?:monday|tuesday|wednesday|"
     r"thursday|friday|saturday|sunday)|"
@@ -2956,6 +2960,10 @@ _CHILD_RELATIVE_RE = re.compile(
 #: （第一百七十七轮 [5]、复核 [2][12]）
 _CHILD_PATIENT_RECEIVER_RE = re.compile(
     r"(?<!没)(?<!没有)(?<!不)(?<!别)(?<!未)"
+    # 两字及以上否定前缀同样是「否定受益」（第一百七十八轮 [7][10]）
+    r"(?<!不能)(?<!不要)(?<!不可)(?<!不可以)(?<!不准)(?<!不许)"
+    r"(?<!禁止)(?<!拒绝)(?<!没法)(?<!无法)(?<!不会)(?<!不肯)"
+    r"(?<!不愿)(?<!无须)(?<!不用)(?<!不需要)"
     r"(?:给|喂|让|叫|哄|帮)(?:他|她|孩子|宝宝|娃|患儿|"
     r"儿子|女儿|我儿|我女)"
     r"(?!别|不要|不能|不可以|不准|莫|勿|"
@@ -3266,6 +3274,18 @@ def _child_patient_context(context: Any) -> bool:
         return True
 
 
+#: 「姨妈没来/未至」后的亲戚义宾语：与 triage 同口径，亲戚义不
+#: 归一为月经（第一百七十八轮 [2][20]）
+_MENSTRUAL_RELATIVE_TAIL = (
+    r"复查|复诊|上班|上学|上课|考试|加班|出差|"
+    r"回来|回家|回去|公司|学校|单位|医院|开会|"
+    r"电话|手机|短信|消息|微信|视频|吃饭|早饭|午饭|"
+    r"晚饭|吃酒|吃席|家里|家吃饭|串门|过来|看我|接我|"
+    r"送我|聚会|过节|旅游|出门|我家|我们家|我这儿|"
+    r"来玩|打牌|逛街|做客|参加|玩"
+)
+
+
 def _patient_medication_text(text: str, context: Any = None) -> str:
     """去掉家属本人的用药/停药/过敏分句，只保留患者本人描述。
 
@@ -3277,10 +3297,13 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
     """
     # 「大姨妈期间/前后/刚走」里的「妈」是月经线索而不是家属称谓：
     # 只在明确月经语境下归一为「月经」，避免整句被家属过滤丢弃
-    # （第一百一十三轮 [2]）
+    # （第一百一十三轮 [2]）。裸「姨妈」同口径归一（第一百七十八轮
+    # [2]），且「没来/未至」后接亲戚义宾语（我家/打牌…）不归一
     source_text = re.sub(
-        r"大姨妈(?=[^，。；;,.!?！？\n]{0,8}?(?:期间|前后|那几天|"
-        r"刚走|刚完|这几天|没(?:有)?来|未至|推迟|推后|晚了|迟了|来了))",
+        r"(?:大姨妈|(?<!大)姨妈)(?=[^，。；;,.!?！？\n]{0,8}?"
+        r"(?:期间|前后|那几天|刚走|刚完|这几天|"
+        r"(?:没(?:有)?来|未至)(?!\s*(?:" + _MENSTRUAL_RELATIVE_TAIL + r"))|"
+        r"推迟|推后|晚了|迟了|来了))",
         "月经",
         str(text or ""),
     )

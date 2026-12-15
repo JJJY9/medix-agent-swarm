@@ -6,6 +6,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -242,8 +266,8 @@ def test_import_remaps_note_without_followup_link(store, tmp_path):
     try:
         source.save_profile("妈妈", {"sex": "女"})
         visit = source.add_visit_record(
-            "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-            next_followup_date="2026-12-14",
+            "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+            next_followup_date=_shift_fixed_dates("2026-12-14"),
         )
         first = _schedule_followup_sync(source, visit["id"])
         source.update_appointment_partial(
@@ -264,8 +288,8 @@ def test_import_remaps_note_without_followup_link(store, tmp_path):
     try:
         target.save_profile("妈妈", {"sex": "女"})
         unrelated = target.add_visit_record(
-            "妈妈", visit_date="2026-09-01", diagnosis="体检",
-            next_followup_date="2027-03-03",
+            "妈妈", visit_date=_shift_fixed_dates("2026-09-01"), diagnosis="体检",
+            next_followup_date=_shift_fixed_dates("2027-03-03"),
         )
         target.import_data(backup)
         imported_appointment = target.list_appointments(None)[0]
@@ -274,10 +298,10 @@ def test_import_remaps_note_without_followup_link(store, tmp_path):
         # 改期导入的预约不能覆盖目标库同号无关就诊的复诊日期
         target.update_appointment_partial(
             imported_appointment["id"],
-            scheduled_at="2027-02-02T09:00",
+            scheduled_at=_shift_fixed_dates("2027-02-02T09:00"),
         )
         refreshed = target.get_visit_record(unrelated["id"])
-        assert refreshed["next_followup_date"][:10] == "2027-03-03"
+        assert refreshed["next_followup_date"][:10] == _shift_fixed_dates("2027-03-03")
     finally:
         target.close()
 
@@ -320,8 +344,8 @@ def test_reschedule_ignores_foreign_visit_link(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     store.update_appointment_partial(
@@ -338,14 +362,14 @@ def test_reschedule_ignores_foreign_visit_link(store):
     assert int(appointment.get("owner_visit_id") or 0) == 0
 
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2027-01-10"
+        visit["id"], next_followup_date=_shift_fixed_dates("2027-01-10")
     )
     _schedule_followup_sync(store, visit["id"])
     store.update_appointment_partial(
-        first["appointment"]["id"], scheduled_at="2027-01-20T09:00"
+        first["appointment"]["id"], scheduled_at=_shift_fixed_dates("2027-01-20T09:00")
     )
     refreshed = store.get_visit_record(visit["id"])
-    assert refreshed["next_followup_date"][:10] == "2027-01-10"
+    assert refreshed["next_followup_date"][:10] == _shift_fixed_dates("2027-01-10")
 
 
 def test_reopen_beside_rebuilt_reminder_degrades_to_standalone(store):
@@ -353,13 +377,13 @@ def test_reopen_beside_rebuilt_reminder_degrades_to_standalone(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     assert store.complete_reminder(first["reminder"]["id"])
     store.update_appointment_partial(
-        first["appointment"]["id"], scheduled_at="2026-12-20T09:00"
+        first["appointment"]["id"], scheduled_at=_shift_fixed_dates("2026-12-20T09:00")
     )
     assert store.reopen_reminder(first["reminder"]["id"])
 
@@ -370,7 +394,7 @@ def test_reopen_beside_rebuilt_reminder_degrades_to_standalone(store):
         if item["appointment_id"]
     ]
     assert len(pending) == 1
-    assert pending[0]["due_at"] == "2026-12-19"
+    assert pending[0]["due_at"] == _shift_fixed_dates("2026-12-19")
 
 
 # ---------------------------------------------------------------- 代理

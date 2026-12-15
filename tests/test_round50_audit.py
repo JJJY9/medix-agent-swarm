@@ -8,6 +8,30 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import re
+
+
+def _shift_fixed_dates(text: str) -> str:
+    """把过期固定日期整体平移到相对今天（第一百七十八轮防过期）。
+
+    以 2026-12-01 为锚映射到「今天 + 5 天」，保持日期之间的相对间隔
+    不变，过去/未来与相差天数的测试语义与原固定日期一致。
+    """
+    shift = (
+        datetime.now().date() + timedelta(days=5)
+    ) - datetime(2026, 12, 1).date()
+
+    def _replace(match):
+        raw = match.group(0)
+        try:
+            day = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return raw
+        return (day + shift).strftime("%Y-%m-%d")
+
+    return re.sub(r"\d{4}-\d{2}-\d{2}", _replace, text)
+
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -217,15 +241,15 @@ def test_completed_followup_link_restored_without_same_date(store):
 
     store.save_profile("妈妈", {"sex": "女"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
     # 实际复诊日期与计划日期不同，预约已完成
     store.update_appointment_partial(
         appointment_id, status="completed",
-        scheduled_at="2026-12-20T09:00",
+        scheduled_at=_shift_fixed_dates("2026-12-20T09:00"),
     )
     backup = store.export_data()
     target = SessionStore(str(store.db_path) + ".dst")
@@ -244,8 +268,8 @@ def test_reminder_moved_after_reopen_detaches_visit_link(store):
     store.save_profile("妈妈", {"sex": "女"})
     store.save_profile("爸爸", {"sex": "男"})
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-14",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"), diagnosis="高血压",
+        next_followup_date=_shift_fixed_dates("2026-12-14"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     reminder_id = first["reminder"]["id"]
@@ -261,7 +285,7 @@ def test_reminder_moved_after_reopen_detaches_visit_link(store):
     assert refreshed["followup_reminder_id"] == 0
     # 编辑就诊复诊日期不能删掉另一位成员的待办
     store.update_visit_record_partial(
-        visit["id"], next_followup_date="2026-12-25"
+        visit["id"], next_followup_date=_shift_fixed_dates("2026-12-25")
     )
     assert store.get_reminder(reminder_id) is not None
 
