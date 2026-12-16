@@ -104,8 +104,17 @@ def _synthetic_backup_id(item: Any) -> int:
     与导入顺序无关，来源侧车与身份匹配用同一键，重复导入才能
     认领上次补插的副本（第一百六十六轮 [7]）。
     """
+    normalized = item
+    if isinstance(item, dict) and "_import_alias_profile" in item:
+        # 第184轮 [11]：档案名经别名重映射的行仍按重映射前的原始载荷
+        # 计算合成键，改名后重导与首次导入写入的来源侧车保持一致
+        normalized = {
+            key: value for key, value in item.items()
+            if key != "_import_alias_profile"
+        }
+        normalized["profile"] = item["_import_alias_profile"]
     payload = json.dumps(
-        item if isinstance(item, dict) else {},
+        normalized if isinstance(normalized, dict) else {},
         sort_keys=True, ensure_ascii=False, default=str,
     )
     digest = hashlib.blake2b(
@@ -822,6 +831,16 @@ def _normalize_profile_name(value: Any, strict: bool = False) -> str:
     # 恢复历史备份时必须放行升级前合法存在的同名档案
     # （第一百四十轮 [5]）
     return text[:MAX_PROFILE_NAME_LENGTH]
+
+
+def _is_archived_profile_name(name: Any) -> bool:
+    """第184轮复核 [8][12]：归档标识后缀保留给同名重建被迁移的旧数据，
+    不能作为真实档案名占用（否则新档案继承旧患者记录）。"""
+    text = str(name or "").strip()
+    return (
+        text.endswith("（已删除）")
+        or re.search(r"（已删除 \d+）$", text) is not None
+    )
 
 
 def _profile_deletion_key(profile: Any) -> str:
@@ -6367,6 +6386,10 @@ class SessionStore:
             if candidate in reserved:
                 # 保留候选：返回 None 让当前备份行按被删记录补插
                 return None
+            if _terminal_conflict_blocks_claim(candidate):
+                # 第184轮复核 [4]：无论哪条认领路径，备份行本身已终态且
+                # 终态列取值冲突时都不能吞掉备份记录
+                return None
             origin_raw = _row_raw_origin(candidate)
             # 内容完全相同的同秒孪生互为可替代副本（如三条相同提醒
             # 删一改二后重导）：兄弟行未处理时仍允许按内容认领
@@ -9036,6 +9059,74 @@ class SessionStore:
                 return False
             return False
 
+        def _backup_is_terminal() -> bool:
+            """备份行本身是否已终态（停药/已完成/已取消）。"""
+            if tail_where is None or not backup_tails:
+                return False
+            expected = backup_tails.get(raw_id)
+            if expected is None:
+                return False
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table) or ()
+            try:
+                if table == "medications" and "active" in tail_columns:
+                    # 缺省字段（""）按未提供处理，不能当终态
+                    return expected[tail_columns.index("active")] == "0"
+                if table == "reminders" and "done" in tail_columns:
+                    return expected[tail_columns.index("done")] == "1"
+                if table == "appointments" and "status" in tail_columns:
+                    return expected[tail_columns.index("status")] in (
+                        "completed", "cancelled",
+                    )
+            except (IndexError, TypeError):
+                return False
+            return False
+
+        def _terminal_conflict_blocks_claim(candidate: int) -> bool:
+            """第184轮 [9]：备份行本身已终态且候选终态列取值冲突
+            （不同停药日期/原因、完成 vs 取消）时，不得按「本地已编辑
+            存活行」吞掉备份记录，应按被删记录补插。"""
+            if not _backup_is_terminal():
+                return False
+            # 第184轮复核 [3]：备份终态 → 本地非终态（重新启用/重开/
+            # 恢复待就诊）是合法本地演进，放行认领
+            if not _candidate_local_terminal(candidate):
+                return False
+            # 行级来源证明是同一记录被本地更正停药信息：保持幂等
+            if _row_raw_origin(candidate) == raw_id:
+                return False
+            # 第184轮复核三 [6]：本机导出→本地修改停药信息→恢复本机
+            # 备份，主键对齐且同源证据成立时同样属同一记录
+            if (
+                candidate == raw_id
+                and _same_backup_origin()
+                and _import_from_own_source()
+            ):
+                return False
+            if tail_where is None or not backup_tails:
+                return False
+            expected = backup_tails.get(raw_id)
+            if expected is None:
+                return False
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table) or ()
+            skip = _TERMINAL_TAIL_COLUMNS.get(table, set())
+            try:
+                row = self._conn.execute(
+                    f"SELECT * FROM {table} WHERE id = ?",
+                    (candidate,),
+                ).fetchone()
+            except sqlite3.Error:
+                return False
+            if row is None:
+                return False
+            for index, column in enumerate(tail_columns):
+                expr = re.match(r"IFNULL\(\s*(\w+)", column)
+                name = expr.group(1) if expr else column
+                if name not in skip:
+                    continue
+                if self._tail_value_key(row[name]) != expected[index]:
+                    return True
+            return False
+
         def _backup_expects_open_terminal() -> bool:
             """备份行本身是否为非终态（待办/在用/待就诊）。
 
@@ -9774,8 +9865,10 @@ class SessionStore:
                 # 第182轮 [19]：兄弟备份行若已另有独立本地存活行（排除
                 # 候选本身，兼容无 id 合成负键候选就是兄弟存活行的情形），
                 # 候选（改名为存活标题）仍属于本行，不能判为兄弟所有物
-                and not _other_backup_row_survives(
-                    other_id, count_own_claims=True, exclude_local=candidate
+                # 第184轮 [12]：改用兄弟专用判定，主键对齐的本地存活行
+                # 不再被 id != candidate 排除
+                and not _sibling_backup_row_survives(
+                    other_id, exclude_local=candidate
                 )
                 for other_id, values in backup_softs.items()
             )
@@ -10053,7 +10146,7 @@ class SessionStore:
 
         def _other_backup_row_survives(
             candidate: int, count_own_claims: bool = False,
-            exclude_local: int = 0,
+            exclude_local: int = 0, include_primary_id: bool = False,
         ) -> bool:
             """备份中 raw id == candidate 的那条记录是否另有本地存活行。
 
@@ -10072,15 +10165,19 @@ class SessionStore:
             select_columns = "id, profile"
             if backup_contents and content_columns:
                 select_columns += ", " + ", ".join(content_columns)
-            exclude_clause = " AND id != ?" if exclude_local else ""
-            exclude_params: Tuple[Any, ...] = (
-                (int(exclude_local),) if exclude_local else ()
-            )
+            sql_conditions = ["created_at = ?"]
+            sql_params: List[Any] = [created_key]
+            if not include_primary_id:
+                sql_conditions.append("id != ?")
+                sql_params.append(candidate)
+            if exclude_local:
+                sql_conditions.append("id != ?")
+                sql_params.append(int(exclude_local))
             try:
                 rows = self._conn.execute(
                     f"SELECT {select_columns} FROM {table}"
-                    f" WHERE created_at = ? AND id != ?{exclude_clause}",
-                    (created_key, candidate, *exclude_params),
+                    " WHERE " + " AND ".join(sql_conditions),
+                    tuple(sql_params),
                 ).fetchall()
             except sqlite3.Error:
                 return False
@@ -10096,10 +10193,18 @@ class SessionStore:
                         and claim_owner.get(other_id) == candidate
                     ):
                         continue
-                if backup_ids and other_id in backup_ids:
+                if (
+                    backup_ids
+                    and other_id in backup_ids
+                    and not (
+                        include_primary_id and other_id == candidate
+                    )
+                ):
                     # 只有该兄弟行确实对应备份里另一条「同档案同秒」
                     # 记录时才不能当作本备份记录的存活行证据；
-                    # 数值相等可能只是本地自增 id 与备份主键的巧合
+                    # 数值相等可能只是本地自增 id 与备份主键的巧合；
+                    # 复核 [9]：include_primary_id 时 id == raw_other 的
+                    # 主键对齐行正是该备份兄弟行的存活行，不按撞号跳过
                     other_profile = (
                         backup_profiles.get(other_id)
                         if backup_profiles else None
@@ -10162,6 +10267,22 @@ class SessionStore:
                             continue
                     return True
             return False
+        def _sibling_backup_row_survives(
+            raw_other: int, exclude_local: int
+        ) -> bool:
+            """第184轮 [12]：备份兄弟行 raw_other 是否另有本地存活行。
+
+            第184轮复核 [9]：复用 _other_backup_row_survives 的 moved/
+            matched/claim 排除、来源侧车优先与主键撞号保护，仅额外允许
+            id == raw_other 的主键对齐行计入存活。
+            """
+            return _other_backup_row_survives(
+                raw_other,
+                count_own_claims=True,
+                exclude_local=exclude_local,
+                include_primary_id=True,
+            )
+
         content_where = " AND ".join(
             f"{column} = ?" for column in content_columns
         )
@@ -10289,8 +10410,9 @@ class SessionStore:
                 )
                 # 第182轮 [19]：兄弟备份行已另有独立存活行（排除候选本身）
                 # 时，本行改名为兄弟标题的存活行仍属于本行
-                and not _other_backup_row_survives(
-                    other_id, count_own_claims=True, exclude_local=candidate
+                # 第184轮 [12]：改用兄弟专用判定
+                and not _sibling_backup_row_survives(
+                    other_id, exclude_local=candidate
                 )
                 for other_id, values in backup_softs.items()
             )
@@ -11136,11 +11258,19 @@ class SessionStore:
                         # 候选备注属于（更强前缀关系上）兄弟备份行时
                         # 不认领（第一百三十三轮 [2][7]）
                         and not _note_owned_by_other(sole)
+                        # 第184轮 [9]：备份行本身已终态且终态列冲突时
+                        # 不能按已编辑存活行吞掉备份记录
+                        and not _terminal_conflict_blocks_claim(sole)
                     ):
                         # 唯一候选被本地编辑且归属证据严格偏向本行：
                         # 直接认领，不再被只适用于「未编辑/无法归属」
                         # 候选的歧义守卫拦下（第一百三十二轮 [4]）
-                        return _claim(sole, mark_moved=True)
+                        # 第184轮 [4]：_claim 因行级来源守卫拒绝（None）
+                        # 时必须继续后续路径，不能直接把 None 当未匹配
+                        # 让调用方补插旧副本
+                        claimed_sole = _claim(sole, mark_moved=True)
+                        if claimed_sole is not None:
+                            return claimed_sole
                     if (
                         not _tail_matches(sole)
                         and _backup_soft_shared_with_sibling()
@@ -11466,6 +11596,10 @@ class SessionStore:
                         if _foreign_local_new_blocked(sole):
                             # 外来源备份：本地新建行不能兜底认领，
                             # 本行按被删记录补插（第一百四十八轮 [5]）
+                            return _ambiguous()
+                        if _terminal_conflict_blocks_claim(sole):
+                            # 第184轮 [9]：备份行已终态且终态列冲突 →
+                            # 按被删记录补插，不能按编辑存活行吞掉
                             return _ambiguous()
                         claimed_sole = _claim(sole, mark_moved=True)
                         if claimed_sole is not None:
@@ -12217,6 +12351,7 @@ class SessionStore:
                             not _foreign_claim_blocked(sole)
                             and not _content_owned_by_other(sole)
                             and not _candidate_foreign_backup_row(sole)
+                            and not _terminal_conflict_blocks_claim(sole)
                             and not (
                                 _tail_prefers_sibling(sole)
                                 and not _tail_matches(sole)
@@ -12499,6 +12634,8 @@ class SessionStore:
                             _tail_prefers_sibling(sole)
                             and not _tail_matches(sole)
                         )
+                        # 第184轮 [9]：备份行已终态且终态列冲突 → 补插
+                        and not _terminal_conflict_blocks_claim(sole)
                         and (
                             soft_where is None
                             or _soft_matches(sole)
@@ -12621,6 +12758,8 @@ class SessionStore:
                             _same_backup_origin()
                             or _candidate_edited(sole)
                         )
+                        # 第184轮 [9]：终态列冲突时不得吞掉备份行
+                        and not _terminal_conflict_blocks_claim(sole)
                     ):
                         return _claim(sole)
                     if (
@@ -13200,6 +13339,8 @@ class SessionStore:
             and _candidate_edited(sole)
             and _candidate_content_matches_backup(sole)
             and _owns_edited_candidate(sole)
+            # 第184轮 [9]：备份行已终态且终态列冲突 → 补插
+            and not _terminal_conflict_blocks_claim(sole)
             # 内容与同秒孪生完全相同（如两条同药同剂量的过敏记录）时
             # 尾字段亲和不足以判定归属：必须按被删记录补回
             # （第一百四十一轮 [8]，与第八十七轮放宽契约一致）
@@ -13402,6 +13543,9 @@ class SessionStore:
         ):
             # 跨档案同内容兄弟的尾字段更偏向对方：候选是那条记录的
             # 改挂存活行，本行按被删记录补插（第一百六十五轮 [10]）
+            return _ambiguous()
+        if _terminal_conflict_blocks_claim(sole):
+            # 第184轮 [9]：末位兜底同样不能吞掉终态列冲突的备份行
             return _ambiguous()
         return _claim(sole)
 
@@ -13780,7 +13924,16 @@ class SessionStore:
                 if isinstance(item, dict) and item.get("profile"):
                     replacement = mapped(item.get("profile"))
                     if replacement != item.get("profile"):
-                        item = {**item, "profile": replacement}
+                        new_item = {**item, "profile": replacement}
+                        if "_import_alias_profile" not in new_item:
+                            # 第184轮 [11]：合成负键（无 id 行与去重行）需按
+                            # 重映射前的档案名计算，改名后重导才能对上
+                            # 来源侧车；复核 [7]：去重行在 remap 时仍是正
+                            # id，必须同样记录原始档案名
+                            new_item["_import_alias_profile"] = item.get(
+                                "profile"
+                            )
+                        item = new_item
                         changed = True
                 new_items.append(item)
             result[key] = new_items
@@ -14219,7 +14372,7 @@ class SessionStore:
                     except ValueError:
                         invalid += 1
                         continue
-                    if not name:
+                    if not name or _is_archived_profile_name(name):
                         invalid += 1
                         continue
                     cleaned = _normalize_profile_context(raw.get("context"))
@@ -14232,6 +14385,9 @@ class SessionStore:
                     ).fetchone()
                     if exists:
                         continue
+                    # 第184轮复核 [12]：备份导入重建同名档案同样不能继承
+                    # 墓碑名下旧患者数据，先归档隔离
+                    self._archive_retained_profile_data_locked(name)
                     created_at = str(raw.get("created_at") or now)[:40]
                     updated_at = str(raw.get("updated_at") or created_at)[:40]
                     self._conn.execute(
@@ -19679,47 +19835,53 @@ class SessionStore:
                             visit_id,
                         ),
                     )
-                if followup_appointment_id and raw_visit_id:
-                    # 归属标记里是旧库就诊 id：无论链接是否写回都要
-                    # 重映射备注，否则陈旧 #N 会让恢复/改期挂到错误的
-                    # 就诊并产生重复预约
-                    appointment_row = self._conn.execute(
-                        "SELECT note, owner_visit_id FROM appointments"
-                        " WHERE id = ?",
-                        (int(followup_appointment_id),),
-                    ).fetchone()
-                    if appointment_row is not None:
-                        owner_visit = int(
-                            appointment_row["owner_visit_id"] or 0
-                        )
-                        if owner_visit and owner_visit != int(visit_id):
-                            # 预约已归属另一条（本地未编辑的）就诊：
-                            # 不能把备注标记改指到本次补插的重复就诊，
-                            # 否则编辑/删除该就诊会级联删除原预约与
-                            # 提醒
-                            note_text = ""
-                        else:
-                            note_text = str(
-                                appointment_row["note"] or ""
+                if followup_appointment_id and (
+                    raw_visit_id or int(visit_id or 0)
+                ):
+                    # 第184轮 [14]：无 id 就诊仍须回写 owner_visit_id，
+                    # 否则无 id 就诊链接写回后预约 owner 仍为 0，安排复诊
+                    # 触发 404；备注标记重映射只有旧库就诊 id 时才能做
+                    if raw_visit_id:
+                        # 归属标记里是旧库就诊 id：无论链接是否写回都要
+                        # 重映射备注，否则陈旧 #N 会让恢复/改期挂到错误的
+                        # 就诊并产生重复预约
+                        appointment_row = self._conn.execute(
+                            "SELECT note, owner_visit_id FROM appointments"
+                            " WHERE id = ?",
+                            (int(followup_appointment_id),),
+                        ).fetchone()
+                        if appointment_row is not None:
+                            owner_visit = int(
+                                appointment_row["owner_visit_id"] or 0
                             )
-                        old_marker = (
-                            f"由就诊记录 #{int(raw_visit_id)} 自动创建"
-                        )
-                        new_marker = (
-                            f"由就诊记录 #{int(visit_id)} 自动创建"
-                        )
-                        if old_marker in note_text:
-                            self._conn.execute(
-                                "UPDATE appointments SET note = ?,"
-                                " updated_at = ? WHERE id = ?",
-                                (
-                                    note_text.replace(
-                                        old_marker, new_marker
+                            if owner_visit and owner_visit != int(visit_id):
+                                # 预约已归属另一条（本地未编辑的）就诊：
+                                # 不能把备注标记改指到本次补插的重复就诊，
+                                # 否则编辑/删除该就诊会级联删除原预约与
+                                # 提醒
+                                note_text = ""
+                            else:
+                                note_text = str(
+                                    appointment_row["note"] or ""
+                                )
+                            old_marker = (
+                                f"由就诊记录 #{int(raw_visit_id)} 自动创建"
+                            )
+                            new_marker = (
+                                f"由就诊记录 #{int(visit_id)} 自动创建"
+                            )
+                            if old_marker in note_text:
+                                self._conn.execute(
+                                    "UPDATE appointments SET note = ?,"
+                                    " updated_at = ? WHERE id = ?",
+                                    (
+                                        note_text.replace(
+                                            old_marker, new_marker
+                                        ),
+                                        now,
+                                        int(followup_appointment_id),
                                     ),
-                                    now,
-                                    int(followup_appointment_id),
-                                ),
-                            )
+                                )
                     if apply_links:
                         # 链接写回成功才宣称归属：拒绝链接时改写
                         # owner_visit_id 会让改期静默覆盖就诊复诊日期
@@ -20861,6 +21023,62 @@ class SessionStore:
             profiles.append(item)
         return profiles
 
+    def _archive_retained_profile_data_locked(self, name: str) -> str:
+        """第184轮 [8]：同名重建前把墓碑名下旧患者数据迁到归档标识。
+
+        归档键按 MAX_PROFILE_NAME_LENGTH 预留后缀长度截断基础名，
+        保证读路径 _normalize_profile_name 后仍能精确匹配；复核 [8][11]
+        修复长档案名归档键超过 40 字被截断/串到新档案。
+        """
+        tombstone = self._conn.execute(
+            "SELECT 1 FROM profile_deletions"
+            " WHERE profile_hash = ? LIMIT 1",
+            (_profile_deletion_key(name),),
+        ).fetchone()
+        if tombstone is None:
+            return ""
+        max_len = MAX_PROFILE_NAME_LENGTH
+        index = 1
+        while True:
+            suffix = "（已删除）" if index == 1 else f"（已删除 {index}）"
+            base = str(name)[: max(0, max_len - len(suffix))]
+            archive_key = f"{base}{suffix}"
+            used = False
+            for check_table, check_col in (
+                tuple(self._PROFILE_NAME_TABLES)
+                + (("metric_targets", "profile"),)
+            ):
+                hit = self._conn.execute(
+                    f"SELECT 1 FROM {check_table}"
+                    f" WHERE {check_col} = ? LIMIT 1",
+                    (archive_key,),
+                ).fetchone()
+                if hit is not None:
+                    used = True
+                    break
+            if not used:
+                break
+            index += 1
+        for archive_table, archive_col in self._PROFILE_NAME_TABLES:
+            if archive_table in ("patient_profiles", "sessions"):
+                continue
+            self._conn.execute(
+                f"UPDATE {archive_table} SET {archive_col} = ?"
+                f" WHERE {archive_col} = ?",
+                (archive_key, name),
+            )
+        # 第184轮复核 [14]：指标目标同样属于档案配置，重建同名档案时
+        # 不能继承墓碑期旧目标（冲突的归档目标按覆盖处理）
+        self._conn.execute(
+            "UPDATE OR IGNORE metric_targets SET profile = ?"
+            " WHERE profile = ?",
+            (archive_key, name),
+        )
+        self._conn.execute(
+            "DELETE FROM metric_targets WHERE profile = ?", (name,),
+        )
+        return archive_key
+
     def save_profile(
         self, name: str, context: Any
     ) -> Optional[Dict[str, Any]]:
@@ -20870,7 +21088,7 @@ class SessionStore:
         except ValueError:
             return None
         cleaned = _normalize_profile_context(context)
-        if not name or cleaned is None:
+        if not name or cleaned is None or _is_archived_profile_name(name):
             return None
 
         now = self._now()
@@ -20895,6 +21113,11 @@ class SessionStore:
                     (context_json, now, name),
                 )
             else:
+                # 第184轮 [8]：同名重建的新档案不能继承已删除患者的健康
+                # 记录与附件：把墓碑名下保留的旧数据迁移到「（已删除）」
+                # 归档档案标识，旧记录仍可在已删除筛选中查看，但新患者
+                # 的急救卡/病历/会诊上下文只读取重建后的数据
+                self._archive_retained_profile_data_locked(name)
                 self._conn.execute(
                     """
                     INSERT INTO patient_profiles(name, context, created_at, updated_at)
@@ -20992,8 +21215,19 @@ class SessionStore:
         # 与写入边界同一规则：含不可打印字符（零宽连接符等）的新名字
         # 会让该档案此后所有写入被 strict 规范化拒绝（第七十三轮审查）
         new_name = _normalize_profile_name(new_name, strict=True)
+        if _is_archived_profile_name(old_name) or _is_archived_profile_name(
+            new_name
+        ):
+            # 第184轮复核三 [7]：归档标识不能参与改名
+            raise ValueError("归档档案标识不能用于改名")
 
         with self._lock, self._conn:
+            if self.profile_tombstone_exists(
+                old_name
+            ) and not self.profile_created_at(old_name):
+                # 第184轮复核三 [7]：已删除档案的保留数据不能再改名
+                # 成新名字后由 save_profile 重建继承
+                raise ValueError("档案已删除，不能再改名")
             def _profile_rows(name: str) -> bool:
                 """档案是否在档案表或任一业务表中存在（数据-only 档案也可重命名）。"""
                 for table, column in (
@@ -23638,8 +23872,8 @@ class SessionStore:
                 if completed_sync_visit:
                     sync_row = self._conn.execute(
                         "SELECT followup_appointment_id, visit_date,"
-                        " next_followup_date FROM visit_records"
-                        " WHERE id = ?",
+                        " next_followup_date, followup_reminder_id"
+                        " FROM visit_records WHERE id = ?",
                         (int(completed_sync_visit),),
                     ).fetchone()
                     other_sync_link = self._conn.execute(
@@ -23679,6 +23913,16 @@ class SessionStore:
                             and prev_day
                             and visit_due == prev_day
                         ):
+                            # 第184轮 [13]：清零提醒链接前先清理只被本就诊
+                            # 引用的脱钩待办，避免旧日期幽灵复诊提醒
+                            stale_sync_reminder = int(
+                                sync_row["followup_reminder_id"] or 0
+                            )
+                            if stale_sync_reminder:
+                                self._clean_unlinked_detached_reminder(
+                                    stale_sync_reminder,
+                                    int(completed_sync_visit),
+                                )
                             self._conn.execute(
                                 "UPDATE visit_records SET"
                                 " next_followup_date = ?,"

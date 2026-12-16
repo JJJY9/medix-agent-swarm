@@ -361,6 +361,17 @@ def _validate_profile_name_value(value: str) -> str:
     return name
 
 
+def _validate_new_profile_name_value(value: str) -> str:
+    """新建/改名真实档案入口：额外保留归档命名空间后缀。"""
+    name = _validate_profile_name_value(value)
+    if name.endswith("（已删除）") or re.search(r"（已删除 \d+）$", name):
+        # 第184轮复核 [8][12]：该后缀是已删除档案旧数据的归档标识，
+        # 真实档案占用会继承旧患者健康记录；复核三 [8][11]：
+        # 只限档案命名入口，记录编辑仍可保留既有归档 profile
+        raise ValueError("该名称属于已删除档案的归档标识，请换一个名称")
+    return name
+
+
 class ProfileScopedRequestModel(StrictRequestModel):
     """带 profile 字段的记录请求体。
 
@@ -388,7 +399,7 @@ class ProfileRequest(StrictRequestModel):
     @field_validator("name")
     @classmethod
     def _check_name(cls, value: str) -> str:
-        return _validate_profile_name_value(value)
+        return _validate_new_profile_name_value(value)
 
 
 class ProfileRenameRequest(StrictRequestModel):
@@ -397,7 +408,7 @@ class ProfileRenameRequest(StrictRequestModel):
     @field_validator("new_name")
     @classmethod
     def _check_new_name(cls, value: str) -> str:
-        return _validate_profile_name_value(value)
+        return _validate_new_profile_name_value(value)
 
 
 class ReminderRequest(ProfileScopedRequestModel):
@@ -2527,6 +2538,53 @@ def _rate_limit_key(request: Request) -> str:
     return _provable_client_key(request)
 
 
+def _ipv6_prefix_budget_key(client_key: str) -> str:
+    """第184轮 [22]：IPv6 端点限流的次级 /48 聚合预算键。
+
+    端点限流按 /64 分桶，同一委派前缀（/56、/48 等）内轮换 /64 可
+    成倍获得会诊/自检/知识库/附件额度：对 IPv6 来源追加按 /48 聚合
+    的同一限流器计数。NAT64 单地址键与 IPv4 不做二次计数。
+    """
+    text = str(client_key or "")
+    marker = "ip:"
+    idx = text.find(marker)
+    if idx < 0:
+        return ""
+    prefix_part = text[:idx]
+    address = text[idx + len(marker):]
+    if address.endswith("/64"):
+        address = address[:-3]
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return ""
+    if parsed.version != 6 or parsed.is_loopback:
+        return ""
+    if parsed.ipv4_mapped is not None:
+        return ""
+    if parsed in ipaddress.ip_network("64:ff9b::/96"):
+        return ""
+    network = ipaddress.ip_network(f"{parsed}/48", strict=False)
+    return f"{prefix_part}ip48:{network}"
+
+
+def _endpoint_rate_check(limiter, client_key: str):
+    """端点限流检查：IPv6 来源同时累计 /48 聚合次级预算。"""
+    ipv6_key = _ipv6_prefix_budget_key(client_key)
+    if not ipv6_key:
+        return limiter.check(client_key)
+    # 第184轮复核 [14]：先只读预检两个桶，任一枚拒都不消耗另一桶额度；
+    # 否则被 /48 拒绝的请求会白白填满客户端自己的 /64 桶
+    for check_key in (client_key, ipv6_key):
+        blocked, retry = limiter.is_blocked(check_key)
+        if blocked:
+            return False, retry
+    allowed, retry_after = limiter.check(client_key)
+    if not allowed:
+        return allowed, retry_after
+    return limiter.check(ipv6_key)
+
+
 _PROXY_HEADER_NAMES = ("x-forwarded-for", "forwarded", "x-real-ip")
 _PROXY_FORWARDED_FOR_RE = re.compile(
     r"(?:^|;)\s*for\s*=\s*([^;]+)", re.IGNORECASE
@@ -3220,6 +3278,13 @@ def _proxy_appended_rotation_key(request: Request) -> str:
     if peer and not _is_loopback_address(_peer_key(peer)):
         return ""
     return f"proxy-rotate:ip:{_bucket_address(peer or '127.0.0.1')}"
+
+
+def _check_shared_capped_total(loopback_bucket_key: str):
+    """第184轮复核三 [9]：单源封顶后的总尝试预算按回环桶同阈值计数。"""
+    return auth_failure_limiter_loopback.check(
+        f"shared-src-total:{loopback_bucket_key}"
+    )
 
 
 def _shared_failure_auth_key(request: Request, peer_host: str) -> str:
@@ -4106,8 +4171,26 @@ async def require_access_token(request: Request, call_next):
                         ))
             if (
                 not known_token
-                and _trust_proxy_headers()
-                and _is_trusted_proxy_peer(peer_host)
+                and (
+                    (
+                        _trust_proxy_headers()
+                        and _is_trusted_proxy_peer(peer_host)
+                    )
+                    # 第184轮复核 [5]：未开启代理头信任但受信代理透传地址头
+                    # 时同样走单源封顶计数，预检查口径必须一致
+                    or untrusted_forwarded
+                    # 第184轮复核 [10]：未开启代理头信任的受信代理且
+                    # 不带地址头时同样走共享桶单源封顶
+                    or (
+                        _is_trusted_proxy_peer(peer_host)
+                        and not _trust_proxy_headers()
+                        and shared_bucket
+                        and not _is_ipv6_aggregate_key(
+                            loopback_bucket_key
+                        )
+                        and _needs_auth_source_cap(request, peer_host)
+                    )
+                )
             ):
                 # 共享回环桶已满时直接 429，不再执行令牌比较：桶满
                 # 之后比较仍会继续，轮换地址按请求速率在线猜解的
@@ -4117,6 +4200,14 @@ async def require_access_token(request: Request, call_next):
                         loopback_bucket_key
                     )
                 )
+                total_blocked, total_retry = (False, 0.0)
+                if not shared_blocked:
+                    # 第184轮 [15]：单源封顶后的总尝试预算
+                    total_blocked, total_retry = (
+                        auth_failure_limiter_loopback.is_blocked(
+                            f"shared-src-total:{loopback_bucket_key}"
+                        )
+                    )
                 if shared_blocked:
                     return add_security_headers(JSONResponse(
                         status_code=429,
@@ -4131,6 +4222,32 @@ async def require_access_token(request: Request, call_next):
                             )
                         },
                     ))
+                if total_blocked:
+                    # 第184轮复核 [9]：预算用尽后先释放闸门退避再比较：
+                    # 错误令牌失败后仍 429，持正确令牌的新会话经短暂
+                    # 退避即可进入，不把全家新会话硬锁死
+                    backoff_seconds = min(total_retry, 5.0)
+                    if gate_handle is not None:
+                        _auth_compare_exit(gate_handle)
+                        gate_handle = None
+                    await _auth_sleep(backoff_seconds)
+                    gate_handle = await _auth_compare_enter(
+                        gate_key or loopback_bucket_key,
+                        source=gate_source,
+                    )
+                    if gate_handle is None:
+                        return add_security_headers(JSONResponse(
+                            status_code=429,
+                            content={
+                                "detail": "访问令牌校验排队过多，请稍后再试。",
+                                "code": "auth_rate_limited",
+                                "retry_after": 1.0,
+                            },
+                            headers={"Retry-After": "1"},
+                        ))
+                    if isinstance(gate_handle, dict):
+                        gate_handle["cooldown"] = backoff_seconds
+                        gate_handle["shared_interval"] = backoff_seconds
             if not is_authorized(request):
                 loopback_source = _is_loopback_client(request)
                 trusted_proxy_request = bool(
@@ -4237,7 +4354,16 @@ async def require_access_token(request: Request, call_next):
                     )
                     source_capped = not source_allowed
                 if source_capped:
-                    allowed, retry_after = True, 0.0
+                    # 第184轮 [15]：单源封顶只限制对共享桶的贡献；用
+                    # 独立总尝试键按回环桶同阈值计数，额度用尽后 429
+                    # 停止无限在线猜解，且不污染共享桶计数
+                    total_allowed, total_retry = (
+                        _check_shared_capped_total(loopback_bucket_key)
+                    )
+                    allowed, retry_after = (
+                        (True, 0.0) if total_allowed
+                        else (False, total_retry)
+                    )
                 else:
                     allowed, retry_after = limiter.check(limiter_key)
                 if (
@@ -4347,7 +4473,7 @@ async def require_access_token(request: Request, call_next):
     if path in CHAT_PATHS:
         chat_limiter.limit = get_rate_limit()
         client_key = _rate_limit_key(request)
-        allowed, retry_after = chat_limiter.check(client_key)
+        allowed, retry_after = _endpoint_rate_check(chat_limiter, client_key)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -4361,7 +4487,7 @@ async def require_access_token(request: Request, call_next):
 
     if path in DIAGNOSE_PATHS:
         client_key = _rate_limit_key(request)
-        allowed, retry_after = diagnose_limiter.check(client_key)
+        allowed, retry_after = _endpoint_rate_check(diagnose_limiter, client_key)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -4379,7 +4505,7 @@ async def require_access_token(request: Request, call_next):
     )
     if knowledge_write:
         client_key = _rate_limit_key(request)
-        allowed, retry_after = knowledge_limiter.check(client_key)
+        allowed, retry_after = _endpoint_rate_check(knowledge_limiter, client_key)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -4393,7 +4519,7 @@ async def require_access_token(request: Request, call_next):
 
     if path == "/api/attachments/export.zip":
         client_key = _rate_limit_key(request)
-        allowed, retry_after = attachment_export_limiter.check(client_key)
+        allowed, retry_after = _endpoint_rate_check(attachment_export_limiter, client_key)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -4407,7 +4533,7 @@ async def require_access_token(request: Request, call_next):
 
     if path == "/api/attachments" and request.method == "POST":
         client_key = _rate_limit_key(request)
-        allowed, retry_after = attachment_limiter.check(client_key)
+        allowed, retry_after = _endpoint_rate_check(attachment_limiter, client_key)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -8590,6 +8716,20 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
                     ownership in str(candidate.get("note") or "")
                     or candidate_owner == int(visit.get("id") or 0)
                 ):
+                    if candidate_owner == 0 and any(
+                        int(
+                            other.get("followup_appointment_id") or 0
+                        )
+                        == int(candidate.get("id") or 0)
+                        and int(other.get("id") or 0)
+                        != int(visit.get("id") or 0)
+                        for other in store.list_visit_records(
+                            profile, 0, "", 100000
+                        )
+                    ):
+                        # 第184轮 [14]：owner=0 但已被其它就诊链接的预约
+                        # 属于那条就诊，不能复用（复现 404 路径）
+                        continue
                     appointment = candidate
                     break
                 if (
@@ -14669,8 +14809,12 @@ async def save_profile(request: ProfileRequest):
     """新增或覆盖常用患者档案。"""
     from memory import get_session_store
 
+    # 第184轮复核三 [2]：同名重建归档会改写各表 profile，必须与
+    # 复诊排程/预约提醒写操作共用排程锁，避免陈旧快照写入新档案
     profile = await asyncio.to_thread(
-        get_session_store().save_profile, request.name, request.context
+        _with_visit_followup_lock,
+        get_session_store().save_profile,
+        request.name, request.context,
     )
     if profile is None:
         raise HTTPException(status_code=400, detail="档案名称或内容为空")
@@ -14844,8 +14988,12 @@ async def rename_profile(name: str, request: ProfileRenameRequest):
         if item.get("id")
     ]
     try:
+        # 第184轮 [21]：改名与复诊排程/预约提醒写操作共用排程锁，
+        # 避免快照后改名导致旧档案名重复提醒
         new_name = await asyncio.to_thread(
-            get_session_store().rename_profile, name, request.new_name
+            _with_visit_followup_lock,
+            get_session_store().rename_profile,
+            name, request.new_name,
         )
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
@@ -15390,6 +15538,14 @@ async def family_overview(days: int = 7):
     symptoms = await asyncio.to_thread(
         store.list_symptoms, None, 100000, days
     )
+    # 第184轮 [5][6]：家庭关注/未指定成员存在性与健康提示同用
+    # max(days, 30) 天窗口（展示计数仍按本视图 days 口径）
+    attention_days = max(days, 30)
+    attention_symptoms = symptoms
+    if attention_days != days:
+        attention_symptoms = await asyncio.to_thread(
+            store.list_symptoms, None, 100000, attention_days
+        )
     vaccinations = await asyncio.to_thread(
         store.list_vaccinations, None, 100000
     )
@@ -15399,6 +15555,13 @@ async def family_overview(days: int = 7):
     lab_results = await asyncio.to_thread(
         store.list_lab_results, None, None, None, days, 100000, 0
     )
+    # 第184轮复核三 [13]：days>=30 时复用展示窗口查询，避免重复全扫
+    attention_lab_results = lab_results
+    if attention_days != days:
+        attention_lab_results = await asyncio.to_thread(
+            store.list_lab_results, None, None, None, attention_days,
+            100000, 0,
+        )
     lab_history = await asyncio.to_thread(
         store.list_lab_results, None, None, None, 180, 100000, 0
     )
@@ -16145,6 +16308,52 @@ async def family_overview(days: int = 7):
                     f"{item.get('item') or '化验'} {value}".strip()
                 )
 
+    # 第184轮 [5][6]：关注窗口（max(days,30) 天）内的症状/化验摘要，
+    # 只用于 _family_attention 与未保存成员卡的存在性判定
+    attention_symptoms_by_profile: Dict[str, Dict[str, Any]] = {}
+    attention_labs_by_profile: Dict[str, Dict[str, Any]] = {}
+    if attention_days == days:
+        # 第184轮复核三 [13]：同窗口直接复用已聚合摘要
+        attention_symptoms_by_profile = symptoms_by_profile
+        attention_labs_by_profile = labs_by_profile
+    for item in (() if attention_days == days else attention_symptoms):
+        profile = item.get("profile") or ""
+        entry = attention_symptoms_by_profile.setdefault(profile, {
+            "count": 0, "max_severity": 0, "severe_symptom": "",
+        })
+        entry["count"] += 1
+        severity = int(item.get("severity") or 0)
+        if severity > int(entry["max_severity"] or 0):
+            entry["max_severity"] = severity
+            entry["severe_symptom"] = item.get("symptom", "")
+    for item in (() if attention_days == days else attention_lab_results):
+        profile = item.get("profile") or ""
+        entry = attention_labs_by_profile.setdefault(profile, {
+            "count": 0, "abnormal": 0, "critical": 0,
+            "items": [], "critical_items": [],
+        })
+        entry["count"] += 1
+        if item.get("critical"):
+            entry["critical"] += 1
+            if len(entry["critical_items"]) < 3:
+                value = f"{float(item.get('value') or 0):g}"
+                unit = str(item.get("unit") or "")
+                if unit:
+                    value += f" {unit}"
+                entry["critical_items"].append(
+                    f"{item.get('item') or '化验'} {value}".strip()
+                )
+        if item.get("abnormal"):
+            entry["abnormal"] += 1
+            if len(entry["items"]) < 3:
+                value = f"{float(item.get('value') or 0):g}"
+                unit = str(item.get("unit") or "")
+                if unit:
+                    value += f" {unit}"
+                entry["items"].append(
+                    f"{item.get('item') or '化验'} {value}".strip()
+                )
+
     labs_history_by_profile: Dict[str, List[Dict[str, Any]]] = {}
     for item in lab_history:
         profile = item.get("profile") or ""
@@ -16388,6 +16597,7 @@ async def family_overview(days: int = 7):
             entry["latest_at"] = at
 
     profiles = []
+    attention_window_names: set = set()
     for name in names:
         metrics = sorted(
             metrics_by_profile.get(name, []),
@@ -16419,6 +16629,22 @@ async def family_overview(days: int = 7):
             "count": 0, "abnormal": 0, "critical": 0,
             "items": [], "critical_items": [],
         })
+        attention_symptom = attention_symptoms_by_profile.get(name, {
+            "count": 0, "max_severity": 0, "severe_symptom": "",
+        })
+        attention_labs = attention_labs_by_profile.get(name, {
+            "count": 0, "abnormal": 0, "critical": 0,
+            "items": [], "critical_items": [],
+        })
+        if (
+            int(attention_symptom.get("max_severity") or 0) >= 7
+            or int(attention_labs.get("abnormal") or 0)
+            or int(attention_labs.get("critical") or 0)
+        ):
+            # 第184轮复核 [13]：只有 30 天窗口内真正产生关注告警的
+            # 症状/化验才保留成员卡，避免 8–30 天的正常记录复活
+            # 没有任何展示数据的幽灵卡片
+            attention_window_names.add(name)
         medication_lab = medication_lab_by_profile.get(name, {
             "count": 0, "alerts": [],
         })
@@ -16480,10 +16706,11 @@ async def family_overview(days: int = 7):
             critical=critical,
             # 第182轮 [13]：风险来自 30 天窗口，不能再被 7 天会诊计数门控
             consultation_risk=risk_by_profile.get(name, ""),
-            labs=labs,
+            # 第184轮 [6]：关注告警与健康提示同用 30 天窗口
+            labs=attention_labs,
             reminders=reminder,
             care=care,
-            symptoms=symptom,
+            symptoms=attention_symptom,
             medications=medication,
             medication_lab=medication_lab,
             vaccinations=vaccination,
@@ -16495,6 +16722,35 @@ async def family_overview(days: int = 7):
             metrics=metrics,
             stale_critical=stale_critical_by_profile.get(name, []),
         )
+        def _attention_from_older_window() -> bool:
+            # 第184轮复核三 [9]：只判断最终胜出的触发来源是否来自
+            # days 窗口之外，不能因其它类别的计数差异误标注
+            attention_label = str(attention.get("label") or "")
+            if attention_label.startswith("化验危急值"):
+                return int(attention_labs.get("critical") or 0) > int(
+                    labs.get("critical") or 0
+                )
+            if attention_label.startswith("化验异常"):
+                return int(attention_labs.get("abnormal") or 0) > int(
+                    labs.get("abnormal") or 0
+                )
+            if "重度症状" in attention_label:
+                return int(attention_symptom.get("max_severity") or 0) > int(
+                    symptom.get("max_severity") or 0
+                )
+            return False
+
+        if attention.get("level") != "ok" and _attention_from_older_window():
+            # 第184轮复核 [11]：触发关注的是超出本视图 days 窗口的
+            # 8–30 天记录时，明确标注近 N 天窗口，避免与 days 展示
+            # 计数/CSV 化验列互相矛盾
+            attention = {
+                **attention,
+                "label": f"近 {max(days, 30)} 天"
+                f"{attention.get('label') or ''}",
+                "window_days": max(days, 30),
+                "in_period": False,
+            }
         profiles.append({
             "name": name,
             "display_name": name or "未指定",
@@ -16540,6 +16796,10 @@ async def family_overview(days: int = 7):
         慢病或已停用过敏的遗留名字不再生成空白成员卡。
         """
         if member.get("name") in saved_name_set:
+            return True
+        if member.get("name") in attention_window_names:
+            # 第184轮 [5]：关注窗口（max(days,30) 天）内仍有症状/化验
+            # 的未保存/未指定成员不能被展示窗口过滤掉
             return True
         if member.get("metrics"):
             return True

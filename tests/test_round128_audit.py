@@ -461,6 +461,7 @@ def test_web_deleted_profile_clears_context():
     assert "所选档案已不存在，已清空补充信息，请重新选择档案" in source
     start = source.index("function refreshProfileOptions(")
     # round132 在外删分支增加了草稿/在途哨兵同步：窗口相应放宽
-    seg = source[start:start + 2200]
+    # 第184轮 [7] 在 refreshProfileOptions 增加改名会话校验：窗口再放宽
+    seg = source[start:start + 2800]
     assert "markContextCleared();" in seg
     assert "applyPatientContext({});" in seg
