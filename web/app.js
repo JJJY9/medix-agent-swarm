@@ -3622,6 +3622,10 @@ async function startNewSession() {
     consumeDeepLink();
     // 输入框里未发送的草稿归属到新会话，刷新不会把它静默删除
     reassignDraftToCurrentSession();
+    openedSessionProfile = '';
+    // 第184轮复核 [5]：新建会诊作废在途 openSession 时，挂起的删除
+    // 清理必须在这里结算，不能依赖被作废请求的 finally
+    finalizePendingDeletedProfileCleanup();
 
     els.thread.replaceChildren(els.empty);
     els.empty.hidden = false;
@@ -5474,6 +5478,9 @@ function renderStoredMessages(messages, activeSessionId = sessionId, profile = '
     );
   }
   if (!options.skipProfile) {
+    // 第184轮复核 [13]：记录当前渲染会话服务端返回的档案名，
+    // 改名与在途 openSession 竞态时据此判断是否恢复新档案名
+    openedSessionProfile = String(profile || '');
     setActiveProfile(profile || '');
   } else if (activeProfileName) {
     // 跳过档案应用（短期记忆回退的档案未知）：空快照可能已把
@@ -5494,6 +5501,33 @@ let sessionOpenInFlight = false;
 //: 正在打开的历史会话 id：在途草稿标记绑定到它，无关结算不消费
 //: （第一百五十五轮 [15]）
 let openSessionTarget = '';
+//: 第184轮复核 [15]：删除档案时仍有其它会话 openSession 在途，被抑制的
+//: 上下文清理留到该 openSession 落定后按目标会话档案补做
+let pendingDeletedProfileCleanup = '';
+//: 第184轮复核 [13]：当前渲染会话服务端返回的档案名
+let openedSessionProfile = '';
+
+function finalizePendingDeletedProfileCleanup() {
+  // 第184轮复核 [15]：删除竞态挂起的清理在会话落定（openSession 成功/
+  // 失败，或新建/清空会话作废在途读取）后统一结算：目标会话绑定另一
+  // 存活档案才保留现场，否则清空已删患者上下文并要求下一问新会话
+  if (!pendingDeletedProfileCleanup) return;
+  const cleanupName = pendingDeletedProfileCleanup;
+  pendingDeletedProfileCleanup = '';
+  const appliedProfile = (
+    els.profileSelect.value || activeProfileName || ''
+  );
+  const targetAlive = Boolean(
+    appliedProfile
+    && (readProfiles()[appliedProfile] || profilesCache[appliedProfile])
+  );
+  if (!(targetAlive && appliedProfile !== cleanupName)) {
+    applyPatientContext({});
+    markContextCleared();
+    setPendingSessionReset(true);
+    if (!targetAlive) setActiveProfile('');
+  }
+}
 
 async function openSession(id) {
   if (sendInFlight || retryReconcileInFlight) {
@@ -5753,6 +5787,8 @@ async function openSession(id) {
     if (seq === openSessionSeq) {
       sessionOpenInFlight = false;
       openSessionTarget = '';
+      // 第184轮复核 [15]：openSession 落定后补做被抑制的删除清理
+      finalizePendingDeletedProfileCleanup();
     }
   }
 }
@@ -5927,6 +5963,8 @@ function clearCurrentSession() {
   setSessionUrl(null);
   // 无会话页面的草稿归属空串：刷新时不会被当成其它会话的草稿删除
   reassignDraftToCurrentSession();
+  openedSessionProfile = '';
+  finalizePendingDeletedProfileCleanup();
   els.thread.replaceChildren(els.empty);
   els.empty.hidden = false;
   resetRail();
@@ -5974,6 +6012,9 @@ function clearDeletedSession(id, notice = '') {
   }
   setSessionUrl(null);
   reassignDraftToCurrentSession();
+  openedSessionProfile = '';
+  // 第184轮复核 [5]：清空会话同样结算挂起的删除清理
+  finalizePendingDeletedProfileCleanup();
   // 已删除会话的历史与悬空提问不能留在界面上，否则会与新会话混排
   els.thread.replaceChildren(els.empty);
   els.empty.hidden = false;
@@ -8092,9 +8133,12 @@ async function refreshMetricProfileOptions() {
   for (const name of [...names].sort()) {
     const option = document.createElement('option');
     option.value = name;
+    // 第184轮 [8]：同名重建时旧数据归档到「（已删除）」标识，不再叠加后缀
     option.textContent = profilesCache[name]
       ? name
-      : `${name}（已删除）`;
+      : (name.endsWith('（已删除）') || /（已删除 \d+）$/.test(name)
+        ? name
+        : `${name}（已删除）`);
     els.metricProfile.appendChild(option);
   }
 
@@ -11304,7 +11348,9 @@ async function refreshReminderProfileOptions() {
     option.value = name;
     option.textContent = readProfiles()[name]
       ? name
-      : `${name}（已删除）`;
+      : (name.endsWith('（已删除）') || /（已删除 \d+）$/.test(name)
+        ? name
+        : `${name}（已删除）`);
     els.remindersProfile.appendChild(option);
   }
   els.remindersProfile.value = names.has(current) ? current : '';
@@ -22476,7 +22522,10 @@ async function send(question, composerSubmit = false) {
     }
     // 第183轮复核 [10]：补恢复确认空会话并清空上一患者档案时，
     // 后面的换档守卫按普通空深链流程放行（档案已清空为未指定）
-    clearedByDeepLinkRestore = deepLinkClearedForSend;
+    // 第184轮 [17]：豁免只适用于提交快照本来就是空档案；提交时
+    // 可见档案 P 非空时其补充信息会被清空，必须走换档守卫把主诉
+    // 放回输入框提示确认，不能静默按未指定档案发送
+    clearedByDeepLinkRestore = deepLinkClearedForSend && !sendProfile;
     deepLinkClearedForSend = false;
     const takenOver = Boolean(
       sessionId !== sendSession || openSessionSeq !== sendSeq
@@ -23470,6 +23519,9 @@ let pendingRenamedProfileSeq = -1;
 // 发起重命名时的会话导航序号：期间打开其它会话则改名刷新失效
 // （第183轮复核 [6]）
 let pendingRenamedProfileNav = -1;
+// 第184轮 [7]：发起重命名时的会话 id：改名开始前已在途的 openSession
+// 在等待期间完成（openSessionSeq 不再变化）时据此识别被接管
+let pendingRenamedProfileSession = '';
 let activeProfileName = '';
 
 function readPatientContext() {
@@ -23910,7 +23962,9 @@ async function refreshHistoryProfileOptions() {
     option.value = name;
     option.textContent = readProfiles()[name]
       ? name
-      : `${name}（已删除）`;
+      : (name.endsWith('（已删除）') || /（已删除 \d+）$/.test(name)
+        ? name
+        : `${name}（已删除）`);
     els.historyProfile.appendChild(option);
   }
   els.historyProfile.value = names.has(current) ? current : '';
@@ -23933,14 +23987,19 @@ function refreshProfileOptions(selected = undefined) {
     const renamed = pendingRenamedProfile;
     const renamedSeq = pendingRenamedProfileSeq;
     const renamedNav = pendingRenamedProfileNav;
+    const renamedSession = pendingRenamedProfileSession;
     pendingRenamedProfile = '';
     pendingRenamedProfileSeq = -1;
     pendingRenamedProfileNav = -1;
+    pendingRenamedProfileSession = '';
     // 期间用户已切换档案或已打开其它会话（第183轮复核 [6]）：标记
-    // 失效，不能把用户新选的档案改回重命名名
+    // 失效，不能把用户新选的档案改回重命名名；改名开始前已在途的
+    // openSession 完成并切换了会话（sessionId 变化）同样失效
+    // （第184轮 [7]）
     if (
       renamedSeq === profileSelectionSeq && profiles[renamed]
       && renamedNav === openSessionSeq
+      && String(renamedSession || '') === String(sessionId || '')
     ) {
       desired = renamed;
     }
@@ -24016,6 +24075,9 @@ async function savePatientProfile() {
     return;
   }
   const opSeq = profileSelectionSeq;
+  // 第184轮 [7]：请求期间在途 openSession 完成并切换了会话时，
+  // 不能再用旧表单覆盖刚渲染的另一患者会话档案
+  const opSession = sessionId;
   try {
     const res = await fetch('/api/profiles', {
       method: 'POST',
@@ -24027,10 +24089,13 @@ async function savePatientProfile() {
       throw new Error(data.detail || `服务返回 ${res.status}`);
     }
     if (data.profile) profilesCache[data.profile.name] = data.profile;
-    if (profileSelectionSeq !== opSeq) {
-      // 请求期间用户已切换档案：完成回调不能覆盖新选择，但要按
-      // 当前选择重建下拉，让新保存的档案立即可选
-      // （第一百一十一轮 [17]、第一百一十三轮 [16]）
+    if (
+      profileSelectionSeq !== opSeq
+      || String(sessionId || '') !== String(opSession || '')
+    ) {
+      // 请求期间用户已切换档案或打开了其它会话（第184轮 [7]）：
+      // 完成回调不能覆盖新选择，但要按当前选择重建下拉，让新保存
+      // 的档案立即可选（第一百一十一轮 [17]、第一百一十三轮 [16]）
       refreshProfileOptions(els.profileSelect.value || activeProfileName);
       loadFamilyOverview();
       loadHomeGlance();
@@ -24063,8 +24128,10 @@ async function renamePatientProfile() {
   if (!nextName || nextName === name) return;
   const opSeq = profileSelectionSeq;
   // 第183轮 [4]：会话导航（openSession 递增 openSessionSeq）同样要
-  // 作废晚到的改名完成回调
+  // 作废晚到的改名完成回调；第184轮 [7]：改名开始前已在途、等待
+  // 期间完成的 openSession 不推进 openSessionSeq，另记会话 id
   const opNav = openSessionSeq;
+  const opSession = sessionId;
 
   try {
     const res = await fetch(
@@ -24088,6 +24155,29 @@ async function renamePatientProfile() {
     if (data.name) {
       profileAliasPairs[name] = String(data.name);
     }
+    // 第184轮 [7]：改名开始前已在途的 openSession 在等待期间完成并
+    // 切换了会话（不推进 openSessionSeq）：先用会话 id 识别接管，
+    // 刷新列表即可，不能把刚渲染的另一患者会话档案改成 A'
+    if (String(sessionId || '') !== String(opSession || '')) {
+      const openedProfile = String(openedSessionProfile || '');
+      await initProfiles();
+      // 第184轮复核 [13]：在途 openSession 读到的正是改名后的新档案名
+      // （或旧名别名）时，刷新列表后恢复选择；打开的是另一患者会话时
+      // 保持其现场不动。复核三 [3]：initProfiles 期间用户可能已手动
+      // 换档或再次导航，必须重新校验序号与当前渲染会话档案
+      if (
+        openedProfile
+        && data.name
+        && profileSelectionSeq === opSeq
+        && openSessionSeq === opNav
+        && String(openedSessionProfile || '') === openedProfile
+        && profilesAliasEqual(openedProfile, data.name)
+        && readProfiles()[data.name]
+      ) {
+        setActiveProfile(data.name);
+      }
+      return;
+    }
     // 第183轮 [4]：等待期间用户打开了其它会话（openSessionSeq 推进）：
     // 不能再用改名完成回调把当前档案切回新名字，也不让 initProfiles
     // 的 refreshProfileOptions 强制切回（否则会话 B 页面配上 A' 档案）
@@ -24098,11 +24188,30 @@ async function renamePatientProfile() {
       pendingRenamedProfile = data.name;
       pendingRenamedProfileSeq = opSeq;
       pendingRenamedProfileNav = openSessionSeq;
+      pendingRenamedProfileSession = sessionId;
     }
     await initProfiles();
     if (profileSelectionSeq !== opSeq || openSessionSeq !== opNav) {
       // 请求期间用户已切换档案或已开始打开其它会话：不能用旧操作的
       // 完成回调覆盖（第一百一十一轮 [17]、第183轮 [4]）
+      return;
+    }
+    if (String(sessionId || '') !== String(opSession || '')) {
+      // 第184轮 [7]：initProfiles 期间 in-flight openSession 完成切走
+      // 第184轮复核三 [10]：若该会话读到的正是改名后的新档案名（或
+      // 别名）且用户未再换档/导航，刷新列表后恢复选择而不是清空下拉
+      const switchedProfile = String(openedSessionProfile || '');
+      if (
+        switchedProfile
+        && data.name
+        && profileSelectionSeq === opSeq
+        && openSessionSeq === opNav
+        && String(openedSessionProfile || '') === switchedProfile
+        && profilesAliasEqual(switchedProfile, data.name)
+        && readProfiles()[data.name]
+      ) {
+        setActiveProfile(data.name);
+      }
       return;
     }
     setActiveProfile(data.name);
@@ -24114,6 +24223,7 @@ async function renamePatientProfile() {
     pendingRenamedProfile = '';
     pendingRenamedProfileSeq = -1;
     pendingRenamedProfileNav = -1;
+    pendingRenamedProfileSession = '';
     window.alert(`重命名档案失败：${err.message || err}`);
   }
 }
@@ -24132,6 +24242,9 @@ async function deletePatientProfile() {
   const opSeq = profileSelectionSeq;
   // 第183轮 [14]：会话导航同样要纳入删除完成回调的接管判断
   const opNav = openSessionSeq;
+  // 第184轮 [16][18]：删除发起前已在途的 openSession 等待期间完成、
+  // 或删除等待期间用户开始打开其它会话，都不能清掉目标会话的档案
+  const opSession = sessionId;
 
   try {
     const res = await fetch(`/api/profiles/${encodeURIComponent(name)}`, {
@@ -24156,6 +24269,9 @@ async function deletePatientProfile() {
     // 删除档案后旧主诉不再属于任何患者：清理在途记录
     updateInflightQuestionProfile(name, '');
     updateDraftProfile(name, '');
+    const sessionChanged = (
+      String(sessionId || '') !== String(opSession || '')
+    );
     if (profileSelectionSeq !== opSeq || openSessionSeq !== opNav) {
       // 请求期间用户已切换档案或开始打开其它会话：只刷新列表，保留
       // 当前选择，不能执行 refreshProfileOptions('') 覆盖或新建会话
@@ -24164,12 +24280,44 @@ async function deletePatientProfile() {
       refreshProfileOptions(keepSelection);
       loadFamilyOverview();
       loadHomeGlance();
-      if (wasSelected && keepSelection === name) {
-        // 被删档案仍停在表单上（会话打开尚在途）：清空旧患者上下文
-        // 并标记下一问开启新会话；不立即新建会话，避免作废在途打开
+      // 第184轮 [18]：其它会话的 openSession 仍在途时，目标会话的
+      // 档案由 openSession 响应恢复；此时清空表单并置待重置会把刚
+      // 打开的他人会话降级为未指定档案，不能在目标落定前清场
+      const openingOtherSession = Boolean(
+        sessionOpenInFlight
+        && openSessionTarget
+        && openSessionTarget !== sessionId
+      );
+      if (keepSelection === name) {
+        if (openingOtherSession) {
+          // 第184轮复核 [15]：等目标会话落定后再决定是否清理
+          pendingDeletedProfileCleanup = name;
+        } else {
+          // 被删档案仍停在表单上（会话打开尚在途）：清空旧患者上下文
+          // 并标记下一问开启新会话；不立即新建会话，避免作废在途打开
+          applyPatientContext({});
+          markContextCleared();
+          setPendingSessionReset(true);
+        }
+      }
+      return;
+    }
+    if (sessionChanged) {
+      // 第184轮 [16]：删除发起前已在途的 openSession 在等待期间完成
+      // 并切换了会话（openSessionSeq 未变、下拉已是新会话档案）：
+      // 只刷新列表保留新会话的档案选择，不能清空或新建会话
+      const keepSelection = els.profileSelect.value || activeProfileName;
+      refreshProfileOptions(keepSelection);
+      loadFamilyOverview();
+      loadHomeGlance();
+      // 第184轮复核 [4][10]：删除后下拉为空或仍是被删档案（新空会话或
+      // 指向已删档案的旧会话，服务端已清空其档案并恢复旧快照）时，
+      // 不能依赖切换后才计算的 wasSelected：同样清空已删患者上下文
+      if (!keepSelection || keepSelection === name) {
         applyPatientContext({});
         markContextCleared();
         setPendingSessionReset(true);
+        setActiveProfile('');
       }
       return;
     }
@@ -24195,6 +24343,7 @@ async function applySelectedProfile() {
   pendingRenamedProfile = '';
   pendingRenamedProfileSeq = -1;
   pendingRenamedProfileNav = -1;
+  pendingRenamedProfileSession = '';
 
   if (name === previous) {
     if (name && readProfiles()[name]) {
@@ -24399,6 +24548,9 @@ async function applySelectedProfile() {
       ? resolveProfileAliasName(name)
       : name
   );
+  // 第184轮复核三 [14]：换档真正成功后才丢弃挂起的删除清理；
+  // 确认取消与失败回滚分支保留标记由 openSession 落定后补做
+  pendingDeletedProfileCleanup = '';
   setActiveProfile(resolvedName);
   if (resolvedName && readProfiles()[resolvedName]) {
     // 第180轮 [15]：等待会话创建/断开期间用户若编辑过补充信息，

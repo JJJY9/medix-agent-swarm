@@ -2228,6 +2228,17 @@ def _english_restart_names_other(
             continue
         # 显式宾语不是本药（now I am on aspirin/vitamins）：不是本药续用
         return True
+    # 第184轮复核三 [5]：restarted/resumed 后跟显式他药宾语
+    # （restarted aspirin two days ago）不是本药续用
+    for match in re.finditer(
+        r"\b(?:restarted|resumed)\s+"
+        r"(?!(?:it|this|the\s+same|them)\b)([a-z][a-z0-9 -]{1,30})",
+        text,
+        re.IGNORECASE,
+    ):
+        obj = match.group(1)
+        if _mentions_other_drug_alias(obj, alias_lower):
+            return True
     return False
 
 
@@ -2399,6 +2410,90 @@ def _dose_stop_suffix(
     return "stopped"
 
 
+_RECENT_STOP_FOLLOW_ZH_RE = re.compile(
+    r"^(?:已经?|才|都|就|刚好?|刚刚?)?\s*"
+    r"(?:昨天|昨晚|前天|今天|今早|今晨|前几天(?:了)?|几天(?:了)?|"
+    r"(?<![零半0-9一二三四五六七八九十])(?:[1-9]|1[0-4]|"
+    r"[一二两三四五六七八九]|十[一二三四]?|十\s*来)\s*(?:天|日)(?:了)?|"
+    r"(?<![0-9一二两三四五六七八九十])(?:1|一)\s*(?:个)?\s*"
+    r"(?:周|星期|礼拜)(?:半)?(?:了)?|"
+    r"(?<![0-9一二两三四五六七八九十])(?:2|两|二)\s*(?:个)?\s*"
+    r"(?:周|星期|礼拜)(?!半)(?:了)?|"
+    r"半\s*(?:个)?\s*(?:周|星期|礼拜)(?:了)?|"
+    # 第184轮复核三 [12]：裸半个月/15天/两周半超过 14 天阈值按已停，
+    # 只有带「快/将近/不到」等阈值修饰才算近期停药
+    r"(?:快|快要|将要|即将|将近|接近|差不多|不到|不足|没到|未满|"
+    r"不满|没满|差)\s*(?:半步|半个月|半\s*月|15\s*天|十五天|"
+    r"两周半)(?:了)?)\s*$"
+)
+
+
+def _recent_stop_across_comma_zh(prefix: str, suffix: str, long_suffix: str) -> bool:
+    """第184轮 [3]：停药动词与近期时长被逗号隔开
+    （我停了华法林，两天了 / 华法林停了，快半个月了）。"""
+    if not (
+        _STOPPED_USE_PREFIX.search(prefix)
+        or _STOPPED_USE_SUFFIX.match(suffix)
+    ):
+        return False
+    # long_suffix 从药名末尾开始，含本分句的 suffix（停了）与后续分句
+    rest = long_suffix or ""
+    if suffix and rest.startswith(suffix):
+        rest = rest[len(suffix):]
+    tail = re.sub(r"^[，。；,.!?！？\s]+", "", rest)
+    first = re.split(r"[，。；,.!?！？\n]", tail, maxsplit=1)[0]
+    return _RECENT_STOP_FOLLOW_ZH_RE.match(first.strip()) is not None
+
+
+def _recent_stop_across_comma_en(prefix: str, suffix: str, far_suffix: str) -> bool:
+    """第184轮 [3]：英文停药动词与时长被逗号隔开
+    （I stopped taking warfarin, two days ago / warfarin 3mg stopped, yesterday）。"""
+    if not (
+        _STOPPED_USE_PREFIX_EN.search(prefix)
+        or _EN_DOSE_STOP_RE.match(suffix or "")
+        or _STOPPED_USE_SUFFIX_EN.match(suffix or "")
+    ):
+        return False
+    # 第184轮复核 [6]：far_suffix 从药名末尾开始、含本分句 suffix
+    # （3mg stopped），须先剥离本分句再取逗号后的时长
+    rest = far_suffix or ""
+    if suffix and rest.startswith(suffix):
+        rest = rest[len(suffix):]
+    # 第184轮复核 [2]：只跨逗号边界，不跨句号；本分句已有
+    # years/months ago 等远期停药时不再桥接
+    if re.match(r"\s*[.。!?！？;；]", rest or "") is not None:
+        return False
+    if re.search(
+        r"(?:\b(?:[3-9]|\d{2,}|three|four|five|six|seven|eight|nine|"
+        r"ten|eleven|twelve|eighteen|twenty)\s+weeks?\s+ago\b|"
+        r"\b(?:\d+|a|an|one)\s*(?:months?|years?|decades?)\s+ago\b|"
+        r"\bmonths?\s+ago\b|\byears?\s+ago\b)",
+        suffix or "",
+        re.IGNORECASE,
+    ):
+        # 第184轮复核三 [5]：6 周及以上/月/年前的停药属远期
+        return False
+    if re.match(r"^[，,]", rest or "") is None:
+        return False
+    tail = re.sub(r"^[，,：:\s]+", "", rest)
+    first = re.split(r"[，。；,.;!?！？\n]", tail, maxsplit=1)[0].strip()
+    if re.search(
+        r"\b(?:started|start|began|begin|restarted|restart|resumed|"
+        r"resume|took|taking|take|switched|changed|increased|decreased|"
+        r"added|prescribed|using|use|i|he|she|they|patient|we)\b",
+        first,
+        re.IGNORECASE,
+    ):
+        # 第184轮复核三 [5]：后分句含另一动作/另一药/另一主语
+        # （yesterday I started aspirin / restarted aspirin two days ago）
+        return False
+    stopped_probe = "stopped " + first
+    matched = _RECENT_STOP_CONTEXT_EN.match(stopped_probe)
+    if matched is None or matched.end() != len(stopped_probe):
+        return False
+    return True
+
+
 def _alias_matches(text: str, alias: str) -> bool:
     """匹配药名：英文按单词边界、否定语境与短中文别名按用药语境过滤。"""
     alias_lower = alias.lower()
@@ -2499,6 +2594,8 @@ def _alias_matches(text: str, alias: str) -> bool:
                 # 「1.5 weeks ago」的小数点会截断子句边界：把名称前的
                 # stopped 与远后缀拼接后再判一次（第一百三十八轮 [6]）
                 or _RECENT_STOP_CONTEXT_EN.search(prefix + far_suffix)
+                # 第184轮 [3]：停药动词与时长被逗号隔开
+                or _recent_stop_across_comma_en(prefix, suffix, far_suffix)
                 or _RECENT_STOP_OFF_EN.search(off_span)
                 or _RECENT_STOP_OFF_EN.search(far_suffix)
                 or _RECENT_SINCE_EN.search(prefix + far_suffix)
@@ -2634,6 +2731,8 @@ def _alias_matches(text: str, alias: str) -> bool:
             # 跨分句绑定到药名
             or _RECENT_STOP_CONTEXT.search(long_suffix)
             or _RECENT_NO_EAT_CONTEXT.search(long_suffix)
+            # 第184轮 [3]：停药动词与近期时长被逗号隔开
+            or _recent_stop_across_comma_zh(prefix, suffix, long_suffix)
             or (
                 _ADHERENCE_USE_PREFIX.search(prefix)
                 and _negated_use_prefix_matches(prefix)
@@ -3261,8 +3360,11 @@ def _patient_self_mentioned(clause: str) -> bool:
     )
     parallel_subject = bool(
         re.search(
+            # 第184轮 [10]：补 一样/同样/一齐/一块儿 等同义并列词
+            # （我和我爸一样吃华法林）
             r"我(?:、|和|跟|与|同)[^，。；;?？]{0,12}"
-            r"(?:都|也|均|皆|一起|每天|一直|正在|在)",
+            r"(?:都|也|均|皆|一起|每天|一直|正在|在|一样|同样|"
+            r"一齐|一块(?:儿)?)",
             clause,
         )
         or re.search(
@@ -3270,11 +3372,45 @@ def _patient_self_mentioned(clause: str) -> bool:
         )
         or family_first
         or re.search(
+            # 第184轮 [19]：and i 后须紧跟患者本人用药/过敏谓语
+            # （also/still/currently 等副词可插在中间），
+            # "my father takes warfarin and I want to know..." 这类
+            # 为家属发问的句子不再误判为患者本人描述
             r"\b(?:my father|my mother|my dad|my mom|my mum|"
             r"my husband|my wife|my son|my daughter|my brother|"
             r"my sister|my grandfather|my grandmother|my grandma|"
             r"my grandpa|my parents|my family)\b[^,.;!?]{0,40}"
-            r"\band\s+i\b",
+            r"\band\s+i\s+"
+            # 第184轮复核 [6]：收窄谓词，排除 need to know / was
+            # wondering 等家属发问框架；补 be+进行时（are taking）
+            r"(?:(?:also|still|currently|now|too|really|myself|both)\s+){0,2}"
+            r"(?:(?:take|took|taking|use|used|using)\b|"
+            r"(?:have\s+been|has\s+been)\s+(?:taking|using|on)\b|"
+            r"(?:am|'m|are|is|was|were)\s+"
+            # 第184轮复核三 [1]：be 动词后同样允许 both
+            r"(?:(?:also|still|currently|now|too|both)\s+){0,2}"
+            r"(?:taking|on|using|allergic|to\s+take)\b)",
+            lowered_clause,
+        )
+        or re.search(
+            # 第184轮 [10]：家属同药并列续用 and so do I / and so am I /
+            # and me too / and I do too / and same here
+            r"\b(?:my father|my mother|my dad|my mom|my mum|"
+            r"my husband|my wife|my son|my daughter|my brother|"
+            r"my sister|my grandfather|my grandmother|my grandma|"
+            r"my grandpa|my parents|my family)\b[^,.;!?]{0,40}"
+            r"\band\s+(?:so\s+(?:do|am|did|have)\s+i\b|"
+            r"i\s+(?:do|am)\s+too\b|me\s+too\b|same\s+here\b)",
+            lowered_clause,
+        )
+        or re.search(
+            # 第184轮复核 [6]：省略谓语的并列续用（and I too / and I
+            # also / and I as well，含逗号分句截断后停在 and I）
+            r"\b(?:my father|my mother|my dad|my mom|my mum|"
+            r"my husband|my wife|my son|my daughter|my brother|"
+            r"my sister|my grandfather|my grandmother|my grandma|"
+            r"my grandpa|my parents|my family)\b[^,.;!?]{0,40}"
+            r"\band\s+i(?:\s*$|\s+(?:too|also|as\s+well)\b)",
             lowered_clause,
         )
     )
@@ -3343,7 +3479,11 @@ def _patient_self_mentioned(clause: str) -> bool:
         # （My father takes warfarin and I also take warfarin）
         r"|(?:^|[\s,;])i\s+(?:(?:also|still|currently|now|always|too|"
         r"usually|regularly|sometimes|myself)\s+)*"
-        r"(?:am|have|had|was|were|on|take|took|use|using|taking)\b",
+        r"(?:am|have|had|was|were|on|take|took|use|using|taking)\b"
+        # 第184轮复核 [6]：排除 I was wondering / I have a question
+        # 等为家属发问的框架
+        r"(?!\s+(?:to\s+know|wondering|worried|concerned|asking|"
+        r"curious|a\s+question))",
         english,
     ):
         return True
