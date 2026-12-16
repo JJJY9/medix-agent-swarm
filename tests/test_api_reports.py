@@ -327,7 +327,11 @@ def test_weekly_report_medication_adherence(client_and_store):
             json={"taken_at": taken_at},
         )
 
-    report = client.get("/api/reports/weekly").json()
+    # 家庭范围（未传 profile）不再输出跨成员合并依从率（第一百八十轮
+    # [12]）；单档案视图照常计算
+    report = client.get(
+        "/api/reports/weekly", params={"profile": "母亲"}
+    ).json()
     medications = report["medications"]
 
     assert medications["adherence"] == {
@@ -361,7 +365,9 @@ def test_weekly_report_adherence_rounds_half_up(client_and_store):
             json={"taken_at": taken_at},
         )
 
-    report = client.get("/api/reports/weekly").json()
+    report = client.get(
+        "/api/reports/weekly", params={"profile": "母亲"}
+    ).json()
     assert report["medications"]["adherence"] == {
         "expected": 8, "taken": 5, "rate": 63,
     }

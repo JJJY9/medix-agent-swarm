@@ -476,7 +476,8 @@ def test_frontend_round55_guards():
         app_js.index("async function openSession"):
         app_js.index("async function openSession") + 600
     ]
-    assert "if (sendInFlight) {" in open_body
+    # 第180轮 [13]：重试对账在途同样拒绝切换会话
+    assert "if (sendInFlight || retryReconcileInFlight) {" in open_body
     # 接管放回的文本不被 settleDraftForSession 清掉
     # （第一百五十二轮 [10] 开头部新增在途读取草稿保留块，
     # 第一百五十五轮 [15] 该块扩展为目标绑定与未归属标记，窗口放宽）

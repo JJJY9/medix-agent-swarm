@@ -71,6 +71,8 @@ def test_retry_reconciles_even_with_baseline_zero(client):
 
     assert re.search(
         r"if \(sessionId\) \{\s*"
+        # 第180轮 [13]：重试对账期间会设置 retryReconcileInFlight 锁
+        r"(?:retryReconcileInFlight = true;\s*try \{\s*)?"
         r"const restored = await restoreCurrentSession\(\s*"
         r"retry\.question, Number\(retry\.baselineMessageId\) \|\| 0",
         app_js,

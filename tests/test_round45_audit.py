@@ -586,12 +586,12 @@ def test_frontend_round45_guards():
     assert "current.includes(text)" in restore
     assert "`${text}" in restore
 
-    # 常用主诉按钮受发送锁保护
+    # 常用主诉按钮受发送锁保护（第180轮 [13] 增加重试对账锁）
     starter = app_js[
         app_js.index("els.starters.addEventListener('click'"):
         app_js.index("els.starterAdd.addEventListener")
     ]
-    assert "if (sendInFlight)" in starter
+    assert "if (sendInFlight || retryReconcileInFlight)" in starter
 
     # 草稿在页面隐藏/刷新时同步落盘
     assert "flushDraftNow" in app_js

@@ -3405,25 +3405,36 @@ async def require_access_token(request: Request, call_next):
                 for name in ("x-forwarded-for", "forwarded", "x-real-ip")
             )
             and (
-                # 未开启代理信任但 TCP 对端是可证明的代理（回环地址
-                # 或已写入 MEDIX_TRUSTED_PROXY_ADDRS 的跨机/Docker 反代）：
-                # 地址头只可能由代理透传/追加。回退共享桶语义（100 次/
-                # 5 分钟 + 令牌比较闸门），不能按 10 次硬预锁定把全家
-                # 正确令牌一起 429（第七十八/八十一轮）；开启信任后仍
-                # 走原有按真实地址预锁定/分桶路径
-                (
-                    _is_trusted_proxy_peer(peer_host)
-                    and not _trust_proxy_headers()
-                )
-                # 开启受信代理但对端不在白名单：该对端可能是反代后的
-                # 共享来源；完全未开启代理时的远程直连伪造成地址头仍
-                # 按自身 TCP 地址预锁定（否则猜错令牌速率被抬高百倍）
-                or (
-                    _trust_proxy_headers()
-                    and not _is_trusted_proxy_peer(peer_host)
+                # 未开启代理信任但 TCP 对端是可证明的代理（已写入
+                # MEDIX_TRUSTED_PROXY_ADDRS 的跨机/Docker 反代）：
+                # 地址头只可能由代理透传/追加。回退共享桶语义
+                # （100 次/5 分钟 + 令牌比较闸门），不能按 10 次硬
+                # 预锁定把全家正确令牌一起 429（第七十八/八十一轮）。
+                # 第180轮 [9][10]：开启信任却对端未声明、以及未开启
+                # 信任的本机对端，一律按各自地址/回环高阈值桶直连
+                # 计数（与 docs/deployment.md 一致），伪造地址头不能
+                # 把请求转进 5 次/秒永不锁定的共享闸门
+                _is_trusted_proxy_peer(peer_host)
+                and not _trust_proxy_headers()
+                and not _is_loopback_address(
+                    _peer_key(peer_host or "")
                 )
             )
         )
+        # 第180轮复核 [8]：未开启代理信任时，本机回环/无对端来源只要
+        # 带任意代理头（含空白 X-Forwarded-For、X-Forwarded-Proto 等
+        # 非地址头）同样按回环/直连桶计数与预锁定，不能借头落进共享桶
+        # 被 10 次单源封顶后永不 429
+        loopback_header_direct = bool(
+            not _trust_proxy_headers()
+            and _has_proxy_headers(request)
+            and (
+                not peer_host
+                or _is_loopback_address(_peer_key(peer_host))
+            )
+        )
+        if loopback_header_direct:
+            untrusted_forwarded = False
         if (
             _trust_proxy_headers()
             and peer_host
@@ -3432,6 +3443,10 @@ async def require_access_token(request: Request, call_next):
         ):
             # 常见误配置：开启信任代理但漏设 MEDIX_TRUSTED_PROXY_ADDRS
             _warn_untrusted_proxy_peer(peer_host)
+        # 第180轮 [9]：不再把「开启信任但对端未声明」的请求无条件并入
+        # 共享桶。未声明的对端一律按直连客户端计数与预锁定（与
+        # docs/deployment.md 一致），否则 10 次源封顶后错误令牌会以
+        # 5 次/秒持续被比较且永不 429
         # 受信代理已解析出真实客户端地址时，键可能来自客户端可影响的
         # 更左转发项：不能据此做令牌比较前的预锁定（否则可伪造他人 IP
         # 把正确令牌用户锁死）。只有代理追加写入的最右地址可用于预锁定
@@ -3460,22 +3475,20 @@ async def require_access_token(request: Request, call_next):
                 == f"ip:{_bucket_address(peer_host or 'unknown')}"
             )
         )
-        if (
-            _trust_proxy_headers()
-            and peer_host
-            and not _is_trusted_proxy_peer(peer_host)
-        ):
-            # 开启了信任代理但对端未声明：该对端可能是 L4/端口映射
-            # 代理，无法区分真实客户端。按共享桶 fail-closed，避免
-            # 10 次错误令牌把这个 TCP 对端的所有正确令牌用户硬预锁定
-            # 5 分钟（正确令牌在共享闸门里直通，不受错误尝试影响）
-            shared_bucket = True
+        if loopback_header_direct:
+            # 第180轮复核 [8]：未开启信任的本机/空对端带任意代理头
+            # 走直连预锁定分支（回环桶 100 次/5 分钟硬 429）
+            shared_bucket = False
         # 与当前令牌一致的请求不是猜测：只有已通过一次受闸门限制的
         # 完整比较并取得短期凭证的会话才能直通；绝不能在限流前先做
         # 原始令牌比较，否则锁定期间每个请求仍比较一次，命中即 200，
         # 形成按请求速率在线穷举的 oracle
         known_token = _token_proof_valid(request)
         gate_handle = None
+        # 第180轮 [16]：记录闸门键与来源键，退避睡眠前释放闸门、睡眠后
+        # 用相同参数重新进入，避免持锁睡眠把同 /64 正确令牌用户挤成 429
+        gate_key = ""
+        gate_source = ""
         # 地址只来自客户端可影响的更左转发项（代理追加项为空）：
         # 该地址无法证明属于请求方，失败计数与预锁定都必须用独立的
         # spoof 桶，否则任何人可伪造受害者的地址、用错误令牌把它
@@ -3533,11 +3546,13 @@ async def require_access_token(request: Request, call_next):
                         },
                     ))
                 if not known_token:
+                    gate_key = prelock_key
+                    gate_source = _peer_key(_bucket_address(
+                        request.client.host if request.client else ""
+                    ))
                     gate_handle = await _auth_compare_enter(
                         prelock_key,
-                        source=_peer_key(_bucket_address(
-                            request.client.host if request.client else ""
-                        )),
+                        source=gate_source,
                     )
                     if gate_handle is not None:
                         global_retry = _auth_global_budget_retry(request)
@@ -3578,7 +3593,22 @@ async def require_access_token(request: Request, call_next):
                                 )
                             },
                         ))
-                blocked, retry_after = auth_failure_limiter.is_blocked(
+                # 第180轮 [10]：未开启代理信任的本机对端带伪造地址头时
+                # 按回环高阈值桶（100 次/5 分钟）计数与硬预锁定，不能借
+                # 一个地址头转进 5 次/秒永不锁定的共享闸门
+                prelock_limiter = auth_failure_limiter
+                if (
+                    not _trust_proxy_headers()
+                    and (
+                        not peer_host
+                        or _is_loopback_address(
+                            _peer_key(peer_host)
+                        )
+                    )
+                    and prelock_key == loopback_bucket_key
+                ):
+                    prelock_limiter = auth_failure_limiter_loopback
+                blocked, retry_after = prelock_limiter.is_blocked(
                     prelock_key
                 )
                 if blocked and not known_token:
@@ -3644,11 +3674,13 @@ async def require_access_token(request: Request, call_next):
                         },
                     ))
                 if not known_token:
+                    gate_key = prelock_key
+                    gate_source = _peer_key(
+                        _bucket_address(appended_address)
+                    )
                     gate_handle = await _auth_compare_enter(
                         prelock_key,
-                        source=_peer_key(
-                            _bucket_address(appended_address)
-                        ),
+                        source=gate_source,
                     )
                     if gate_handle is not None:
                         global_retry = _auth_global_budget_retry(request)
@@ -3744,6 +3776,8 @@ async def require_access_token(request: Request, call_next):
                 # 统一改用总队列（64 槽 + 0.2s 串行间隔）；按真实客户端
                 # 分槽需要 MEDIX_PROXY_CLIENT_IP_HEADER 且代理保证覆盖
                 # 写入（MEDIX_PROXY_SINGLE_HOP）（第七十八轮）
+                gate_key = loopback_bucket_key
+                gate_source = ""
                 gate_handle = await _auth_compare_enter(
                     loopback_bucket_key,
                     source="",
@@ -3814,7 +3848,36 @@ async def require_access_token(request: Request, call_next):
                         # 每次比较前退避最多 5 秒（≈全局 60 次/5 分钟），
                         # 既不锁死同 /64 的正确令牌，也把猜解速率压回
                         # 设计量级（第一百七十九轮 [12]）
+                        # 第180轮 [16]：睡眠前先释放比较闸门与来源槽位
+                        # （与下方非聚合分支同口径），否则持锁睡 5 秒
+                        # 会把同 /64 的正确令牌新客户端挤成 429；退避后
+                        # 用同一闸门键/来源重新进入再执行令牌比较
+                        _auth_compare_exit(gate_handle)
+                        gate_handle = None
                         await asyncio.sleep(min(pre_retry, 5.0))
+                        gate_handle = await _auth_compare_enter(
+                            gate_key or loopback_bucket_key,
+                            source=gate_source,
+                        )
+                        if gate_handle is None:
+                            return add_security_headers(JSONResponse(
+                                status_code=429,
+                                content={
+                                    "detail": "访问令牌校验排队过多，请稍后再试。",
+                                    "code": "auth_rate_limited",
+                                    "retry_after": 1.0,
+                                },
+                                headers={"Retry-After": "1"},
+                            ))
+                        global_retry = _auth_global_budget_retry(
+                            request
+                        )
+                        if global_retry > 0:
+                            _auth_compare_exit(gate_handle)
+                            gate_handle = None
+                            return _auth_rate_limited_response(
+                                global_retry
+                            )
                     else:
                         # 失败桶已满：先释放比较闸门再退避（最多 5 秒），
                         # 错误令牌的睡眠不能占着共享锁把全家的请求拖慢；
@@ -3868,9 +3931,20 @@ async def require_access_token(request: Request, call_next):
                     _trust_proxy_headers()
                     and _is_trusted_proxy_peer(peer_host)
                 )
+                # 第180轮 [10]：未开启代理信任的本机对端（含带地址头
+                # 的伪造/隧道请求）同样按回环限流桶计数
+                peer_loopback_direct = bool(
+                    not _trust_proxy_headers()
+                    and (
+                        not peer_host
+                        or _is_loopback_address(
+                            _peer_key(peer_host)
+                        )
+                    )
+                )
                 limiter = (
                     auth_failure_limiter_loopback
-                    if loopback_source
+                    if (loopback_source or peer_loopback_direct)
                     else auth_failure_limiter
                 )
                 limiter_key = _client_ip_key(request)
@@ -10432,19 +10506,26 @@ async def _weekly_report_impl(
         "member_bp_peaks": member_bp_peaks,
         "symptoms": {
             "count": len(symptoms),
+            # 第180轮 [12]：家庭范围跨成员平均严重度会掩盖重度症状
+            # 成员（与 metrics.by_metric 同策略），只保留计数与成员级
+            # 派生；单档案视图照常返回均值
             "avg_severity": (
-                round(severity_total / len(symptoms), 1)
-                if symptoms else None
+                None if family_scope else (
+                    round(severity_total / len(symptoms), 1)
+                    if symptoms else None
+                )
             ),
             "max_severity": max_severity,
             "top": symptom_top,
             "severe_items": severe_items,
             "prev_count": len(previous_symptoms),
             "prev_avg_severity": (
-                round(
-                    previous_severity_total / len(previous_symptoms), 1
+                None if family_scope else (
+                    round(
+                        previous_severity_total / len(previous_symptoms), 1
+                    )
+                    if previous_symptoms else None
                 )
-                if previous_symptoms else None
             ),
         },
         "medications": {
@@ -10482,15 +10563,19 @@ async def _weekly_report_impl(
                 1 for item in active_meds
                 if item.get("expired") or item.get("low_stock")
             ),
+            # 第180轮 [12]：家庭范围合计依从率会被高打卡成员稀释
+            # （掩盖完全漏服的成员），只保留 by_medication 成员级明细
             "adherence": (
-                {
-                    "expected": adherence_expected,
-                    "taken": adherence_taken,
-                    "rate": adherence_rate(
-                        adherence_taken, adherence_expected
-                    ),
-                }
-                if adherence_expected else None
+                None if family_scope else (
+                    {
+                        "expected": adherence_expected,
+                        "taken": adherence_taken,
+                        "rate": adherence_rate(
+                            adherence_taken, adherence_expected
+                        ),
+                    }
+                    if adherence_expected else None
+                )
             ),
         },
         "reminders": {
@@ -11257,11 +11342,12 @@ def _build_health_insights(
     max_severity = int(symptoms.get("max_severity") or 0)
     if max_severity >= 7:
         severe_source = symptoms.get("severe_items") or []
-        severe_profiles = sorted({
+        # 第180轮 [22]：未指定档案（profile=""）同样计入成员数与后缀，
+        # 不能把唯一被截掉的未指定档案成员静默漏掉
+        severe_member_keys = {
             str(item.get("profile") or "")
             for item in severe_source
-            if item.get("profile")
-        })
+        }
         if not family_scope:
             severe_source = severe_source[:3]
         severe_parts = [
@@ -11289,8 +11375,11 @@ def _build_health_insights(
                 used += len(part) + (1 if kept else 0)
                 kept.append(part)
             suffix = (
-                f" 等 {len(severe_profiles)} 位成员"
-                if len(severe_profiles) > 1 else ""
+                f" 等 {len(severe_member_keys)} 位成员"
+                if (
+                    len(kept) < len(severe_parts)
+                    and len(severe_member_keys) > 1
+                ) else ""
             )
             severe_detail = "、".join(kept) + suffix
         insights.append(_health_insight(
@@ -11311,7 +11400,21 @@ def _build_health_insights(
         ]
         if family_scope and risky_members:
             title = "家庭成员最近会诊提示较高风险"
-            detail = "、".join(risky_members[:3])
+            # 第180轮 [21]：列出全部高危成员（200 字预算内），
+            # 截断时明确标注「等 N 人」，不能静默只显示前 3 人
+            shown_members = []
+            used = 0
+            for member in risky_members:
+                extra = len(member) + (1 if shown_members else 0)
+                if used + extra > 180 and shown_members:
+                    break
+                if used + extra > 200:
+                    break
+                shown_members.append(member)
+                used += extra
+            detail = "、".join(shown_members)
+            if len(shown_members) < len(risky_members):
+                detail += f" 等 {len(risky_members)} 人"
         else:
             title = "最近一次会诊提示较高风险"
             detail = f"近 {days} 天会诊 {consultations.get('count', 0)} 次。"
@@ -15523,14 +15626,21 @@ async def family_overview(days: int = 7):
                         ("最低 " if lower else "最高 ")
                         + f"{peak_value:g}{unit_text}"
                     )
-        if max_over >= 2 or (
-            (bp_show_peaks.get(member) or {}).get(
-                "sys", peak.get("bp_sys", 0.0)
-            ) >= 160
-            or (bp_show_peaks.get(member) or {}).get(
-                "dia", peak.get("bp_dia", 0.0)
-            ) >= 100
-        ):
+        # 第180轮 [11]：成员级血压峰值只在该成员本次目标告警确实
+        # 含血压超标时才能升级等级；达标读数达到 160/100 不能让
+        # 血糖等其它指标的告警被错误显示为 warning
+        bp_heavy_peak = bool(
+            "bp" in counts
+            and (
+                (bp_show_peaks.get(member) or {}).get(
+                    "sys", peak.get("bp_sys", 0.0)
+                ) >= 160
+                or (bp_show_peaks.get(member) or {}).get(
+                    "dia", peak.get("bp_dia", 0.0)
+                ) >= 100
+            )
+        )
+        if max_over >= 2 or bp_heavy_peak:
             # 与健康提示 member_metric_alerts 同口径：单指标多次超标
             # 或重度峰值按 warning 展示，不因最新一条正常而降级；
             # 重度峰值取全部读数（与健康提示/详情展示的峰值同源），
