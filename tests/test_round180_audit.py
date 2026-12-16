@@ -1084,7 +1084,9 @@ def test_loopback_blank_or_proto_header_uses_loopback_bucket(
 def test_failure_retry_reconcile_guard():
     source = _app_js()
     func = _func_slice(source, "function makeFailureRetry(")
-    assert "if (busy || sendInFlight || retryReconcileInFlight) return;" in func
+    # 第182轮 [6]：重试对账入口同时拦截在途会话读取与在建会话
+    assert "busy || sendInFlight || retryReconcileInFlight" in func
+    assert "|| sessionOpenInFlight || creatingSessionPromise" in func
     assert "retryReconcileInFlight = true;" in func
     assert "retryReconcileInFlight = false;" in func
     assert "if (busy || sendInFlight) return;\n    send(retry.question);" in func

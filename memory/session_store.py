@@ -2643,7 +2643,36 @@ def _session_filter_conditions(
 
 
 #: 参与备份校验和的字段（导出时间与会话计数是派生信息，不参与）
+#: 第182轮 [21]：source_id/exported_at 直接决定导入时的来源归属与
+#: 导出后编辑判定，必须纳入校验和；旧版摘要由 _previous_backup_checksum
+#: 兼容
 _BACKUP_CHECKSUM_FIELDS = (
+    "version",
+    "sessions",
+    "profiles",
+    "health_metrics",
+    "metric_targets",
+    "reminders",
+    "symptoms",
+    "medications",
+    "medication_logs",
+    "medication_history",
+    "vaccinations",
+    "appointments",
+    "lab_results",
+    "allergies",
+    "care_items",
+    "visit_records",
+    "conditions",
+    "audit_log",
+    "usage_events",
+    "source_id",
+    "exported_at",
+)
+
+#: 第181轮及之前的校验字段集（不含 source_id/exported_at），
+#: 历史备份仍要能通过校验
+_PREVIOUS_BACKUP_CHECKSUM_FIELDS = (
     "version",
     "sessions",
     "profiles",
@@ -2733,21 +2762,35 @@ def _iter_canonical_json(value: Any) -> Iterator[str]:
     yield json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
-def _backup_checksum(payload: Dict[str, Any]) -> str:
-    """计算备份内容的 SHA-256；只覆盖可往返的业务字段。
-
-    旧版本备份可能缺少后续新增的字段，校验时跳过缺失字段，
-    保证升级后仍能导入历史备份。
-    """
+def _backup_checksum_for_fields(
+    payload: Dict[str, Any], fields: Tuple[str, ...]
+) -> str:
+    """按给定字段集计算 SHA-256；缺失字段不参与（向后兼容）。"""
     body = {
         key: payload[key]
-        for key in _BACKUP_CHECKSUM_FIELDS
+        for key in fields
         if key in payload
     }
     hasher = hashlib.sha256()
     for chunk in _iter_canonical_json(body):
         hasher.update(chunk.encode("utf-8"))
     return "sha256:" + hasher.hexdigest()
+
+
+def _backup_checksum(payload: Dict[str, Any]) -> str:
+    """计算备份内容的 SHA-256；只覆盖可往返的业务字段。
+
+    旧版本备份可能缺少后续新增的字段，校验时跳过缺失字段，
+    保证升级后仍能导入历史备份。
+    """
+    return _backup_checksum_for_fields(payload, _BACKUP_CHECKSUM_FIELDS)
+
+
+def _previous_backup_checksum(payload: Dict[str, Any]) -> str:
+    """第181轮及之前的校验和算法：不含 source_id/exported_at。"""
+    return _backup_checksum_for_fields(
+        payload, _PREVIOUS_BACKUP_CHECKSUM_FIELDS
+    )
 
 
 class _ByteSizeCounter:
@@ -3984,6 +4027,34 @@ class SessionStore:
             return self._rebind_session_profile_locked(
                 session_id, profile
             )
+
+    def mark_session_deleted_profile(self, session_id: str) -> bool:
+        """给档案已被删除的首轮会话补打 __deleted_profile__ 标记。
+
+        第182轮 [17]：会诊请求指向已删除档案（或会诊中途被删）时
+        save_exchange 以 profile='' 落库；若不在绑定被拒时补标记，
+        家庭总览/用量统计会把这次会诊当作「未指定档案」的普通记录。
+        只作用于仍未绑定档案的会话。
+        """
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return False
+        with self._write_and_checkpoint():
+            row = self._conn.execute(
+                "SELECT profile, tags FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None or str(row["profile"] or ""):
+                return False
+            tags = _parse_tags(row["tags"])
+            if DELETED_PROFILE_SESSION_TAG in tags:
+                return True
+            tags.append(DELETED_PROFILE_SESSION_TAG)
+            self._conn.execute(
+                "UPDATE sessions SET tags = ? WHERE id = ?",
+                (json.dumps(tags, ensure_ascii=False), session_id),
+            )
+            return True
 
     def list_session_profiles(self) -> List[Dict[str, Any]]:
         """返回会话中出现过的档案名及数量（含已删除档案留下的历史名字）。"""
@@ -5494,9 +5565,13 @@ class SessionStore:
              WHERE m.role = 'assistant'
         """
         params: List[Any] = []
+        # 第182轮 [14][20]：显式 profile="" 筛选未指定档案（None 才是
+        # 家庭范围），并排除删档解绑会话，与 daily_usage/list_tags 同口径
+        has_profile = profile is not None
         profile = _normalize_profile_name(profile)
-        if profile:
+        if has_profile:
             sql += " AND s.profile = ?"
+            sql += " AND s.tags NOT LIKE '%__deleted_profile__%'"
             params.append(profile)
 
         with self._lock:
@@ -5620,9 +5695,13 @@ class SessionStore:
             ).strftime("%Y-%m-%dT00:00")
             sql += " AND m.created_at < ?"
             params.append(tomorrow)
+        # 第182轮 [14][20]：显式 profile="" 筛选未指定档案（None 才是
+        # 家庭范围），并排除删档解绑会话，与 daily_usage/list_tags 同口径
+        has_profile = profile is not None
         profile = _normalize_profile_name(profile)
-        if profile:
+        if has_profile:
             sql += " AND s.profile = ?"
+            sql += " AND s.tags NOT LIKE '%__deleted_profile__%'"
             params.append(profile)
 
         with self._lock:
@@ -8029,6 +8108,13 @@ class SessionStore:
                     continue
                 if _content_owned_by_other(candidate_idx):
                     continue
+                if _candidate_soft_owned_by_other(
+                    candidate_idx, cross_profile=True
+                ):
+                    # 第182轮 [9]：候选的软字段（标题）属于同秒另一条
+                    # 备份行（其存档仍在本地），不能仅凭备注相同就
+                    # 当作本行的编辑版本认领
+                    continue
                 if _candidate_from_other_backup(candidate_idx):
                     continue
                 hits.append(candidate_idx)
@@ -9659,6 +9745,12 @@ class SessionStore:
                         backup_profiles.get(other_id) or ""
                     ) == candidate_profile
                 )
+                # 第182轮 [19]：兄弟备份行若已另有独立本地存活行（排除
+                # 候选本身，兼容无 id 合成负键候选就是兄弟存活行的情形），
+                # 候选（改名为存活标题）仍属于本行，不能判为兄弟所有物
+                and not _other_backup_row_survives(
+                    other_id, count_own_claims=True, exclude_local=candidate
+                )
                 for other_id, values in backup_softs.items()
             )
 
@@ -10168,6 +10260,11 @@ class SessionStore:
                 and (
                     not backup_created
                     or backup_created.get(other_id) == created_key
+                )
+                # 第182轮 [19]：兄弟备份行已另有独立存活行（排除候选本身）
+                # 时，本行改名为兄弟标题的存活行仍属于本行
+                and not _other_backup_row_survives(
+                    other_id, count_own_claims=True, exclude_local=candidate
                 )
                 for other_id, values in backup_softs.items()
             )
@@ -11333,7 +11430,12 @@ class SessionStore:
                             # 外来源备份：本地新建行不能兜底认领，
                             # 本行按被删记录补插（第一百四十八轮 [5]）
                             return _ambiguous()
-                        return _claim(sole, mark_moved=True)
+                        claimed_sole = _claim(sole, mark_moved=True)
+                        if claimed_sole is not None:
+                            return claimed_sole
+                        # 第182轮 [10]：_claim 被行级来源守卫拒绝时不能
+                        # 直接返回 None，否则跳过后续本行主键自认领与
+                        # 兜底分支，调用方会重复补插（复用 11630 口径）
         moved_soft = (
             moved_soft_where
             if moved_soft_where is not None else soft_where
@@ -11418,6 +11520,11 @@ class SessionStore:
                 if _auto_followup_moved_copy(candidate):
                     # 自动复诊预约的跨档案副本：原档案应补回自己的
                     # 恢复副本，不能把改挂行吞成本行版本
+                    continue
+                if _candidate_foreign_backup_row(candidate):
+                    # 第182轮 [4]：候选是另一成员同秒备份行改挂后的
+                    # 存活版本（已被那条记录认领或其副本已补插时
+                    # 同理）：本行不能把它吞成本行版本，须按被删记录补插
                     continue
                 if _content_owned_by_other(candidate):
                     continue
@@ -11738,7 +11845,10 @@ class SessionStore:
                             origin_claimed = _claim(origin_idx)
                             if origin_claimed is not None:
                                 return origin_claimed
-                return None
+                    return None
+                # 第182轮 [10]：正主键行的候选被来源守卫拒绝（例如候选
+                # 是同内容孪生兄弟行补插的副本）时，继续走后面的本行
+                # 主键自认领路径，不能直接返回 None 让调用方重复补插
         candidates = {
             c for c in claimed
             if c not in moved and c not in matched and c not in reserved
@@ -13685,9 +13795,12 @@ class SessionStore:
         checksum = data.get("checksum")
         if isinstance(checksum, str) and checksum.strip():
             expected = checksum.strip()
-            # 首个校验版本把缺失字段按 null 计入，升级后仍要能导入
+            # 首个校验版本把缺失字段按 null 计入，升级后仍要能导入；
+            # 第182轮 [21] 起 source_id/exported_at 也纳入校验和，
+            # 旧版（不含这两字段）摘要继续接受
             if expected not in {
                 _backup_checksum(data),
+                _previous_backup_checksum(data),
                 _legacy_backup_checksum(data),
             }:
                 raise ValueError(
@@ -13706,12 +13819,14 @@ class SessionStore:
         backup_exported_at = str(data.get("exported_at") or "").strip()[:40]
         #: 无 source_id 旧备份的合成来源必须与档案改名无关：用重映射
         #: 之前的原始载荷计算校验和，否则两次导入之间发生本机改名会
-        #: 让行级来源证据失效（第一百五十七轮 [9]）
+        #: 让行级来源证据失效（第一百五十七轮 [9]）。
+        #: 第182轮复核 [6]：沿用旧字段集摘要，升级后与旧版本写入的
+        #: legacy:<旧sha> 来源侧车保持一致
         try:
             legacy_origin_checksum = (
                 ""
                 if str(data.get("source_id") or "").strip()
-                else _backup_checksum(data)
+                else _previous_backup_checksum(data)
             )
         except Exception:
             legacy_origin_checksum = ""
@@ -19682,8 +19797,11 @@ class SessionStore:
             )
 
             # 自动复诊预约副本补回后必须有待办：就诊已链接、预约待
-            # 就诊却没有任何未完成提醒时按复诊日补一条（尊重「不再
-            # 提醒」墓碑）（第一百七十五轮 [8]）
+            # 就诊却没有任何关联提醒时按复诊日补一条（尊重「不再
+            # 提醒」墓碑）（第一百七十五轮 [8]）。
+            # 第182轮 [11]：已完成提醒同样挂在该预约上时不能补出新的
+            # 待办（导入时完成的复诊提醒会把 visit.followup_reminder_id
+            # 置 0，旧条件只看 done=0 导致恢复备份凭空多一条待办）
             orphan_followups = self._conn.execute(
                 "SELECT a.id AS appt_id, a.title AS title,"
                 " a.scheduled_at AS scheduled_at,"
@@ -19695,7 +19813,7 @@ class SessionStore:
                 "     WHERE v.followup_appointment_id = a.id"
                 "       AND v.followup_reminder_id = 0)"
                 "   AND NOT EXISTS (SELECT 1 FROM reminders r"
-                "     WHERE r.appointment_id = a.id AND r.done = 0)"
+                "     WHERE r.appointment_id = a.id)"
             ).fetchall()
             for follow in orphan_followups:
                 follow_id = int(follow["appt_id"])
@@ -27123,6 +27241,20 @@ class SessionStore:
                     normalized["profile"],
                 ),
             )
+            # 第182轮 [16]：改档案后用药变更历史随药物迁移，避免旧档案
+            # 的用药历史接口继续泄露另一位成员的药名与变更
+            self._conn.execute(
+                """
+                UPDATE medication_history
+                   SET profile = ?
+                 WHERE medication_id = ? AND profile != ?
+                """,
+                (
+                    normalized["profile"],
+                    medication_id,
+                    normalized["profile"],
+                ),
+            )
             if (
                 previous["name"] != normalized["name"]
                 or previous["profile"] != normalized["profile"]
@@ -27152,6 +27284,21 @@ class SessionStore:
                         now,
                         medication_id,
                         f"用药：{previous['name']}",
+                    ),
+                )
+                # 第182轮 [16]：已完成提醒是历史，只迁移档案不刷新
+                # updated_at，避免旧档案导出/列表继续挂着已移走的药物
+                self._conn.execute(
+                    """
+                    UPDATE reminders
+                       SET profile = ?
+                     WHERE medication_id = ? AND done = 1
+                       AND profile != ?
+                    """,
+                    (
+                        normalized["profile"],
+                        medication_id,
+                        normalized["profile"],
                     ),
                 )
             changes: List[str] = []

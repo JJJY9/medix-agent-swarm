@@ -1197,6 +1197,11 @@ async def _link_patient_profile(
             # 认领也要释放：否则同一会话的下一轮会被残留认领解析回
             # 已删除档案，并重新绑定
             _release_profile_claim(session_id, profile)
+            # 第182轮 [17]：会诊中途被删档的首轮会话按未指定档案落库，
+            # 补打删除标记避免计入家庭总览/未指定用量
+            await asyncio.to_thread(
+                store.mark_session_deleted_profile, session_id
+            )
             return
         # 删除之后才到达的请求：档案留有墓碑且未被真正重建时同样
         # 不能绑定（删除时按约定保留的健康数据不算重建）
@@ -1204,6 +1209,9 @@ async def _link_patient_profile(
             store.profile_rebinding_blocked, profile
         ):
             _release_profile_claim(session_id, profile)
+            await asyncio.to_thread(
+                store.mark_session_deleted_profile, session_id
+            )
             return
         await asyncio.to_thread(
             store.set_session_profile, session_id, profile
@@ -2124,13 +2132,38 @@ async def _auth_compare_enter(key: str, source: str = ""):
                         continue
                     cooldowns.pop(source, None)
             # 与上一次比较至少间隔 0.2 秒；长时间空闲后的单个请求无需
-            # 等待（round51 语义），并发/连续猜解被真正限速
+            # 等待（round51 语义），并发/连续猜解被真正限速。
+            # 第182轮 [5]：IPv6 /64 聚合桶退避期间同一闸门的所有来源
+            # 共享退避间隔（min_interval），轮换 /64 内地址不能绕过
+            # 5 秒冷却并行猜解；已持凭证的正确令牌用户不进闸门
             last = gate.get("last")
+            min_interval = gate.get("min_interval") or 0.0
+            interval_until = gate.get("interval_until")
+            shared_interval = 0.0
+            if min_interval:
+                if interval_until is not None and (
+                    time.monotonic() < interval_until
+                ):
+                    shared_interval = float(min_interval)
+                elif interval_until is not None:
+                    gate.pop("interval_until", None)
+            compare_interval = max(
+                _AUTH_COMPARE_GATE_SECONDS, shared_interval
+            )
             if last is not None:
-                delay = _AUTH_COMPARE_GATE_SECONDS - (
+                delay = compare_interval - (
                     time.monotonic() - last
                 )
                 if delay > 0:
+                    if shared_interval > _AUTH_COMPARE_GATE_SECONDS:
+                        # 第182轮复核 [7]：共享退避等待在锁外进行，
+                        # 不长期占用闸门与等待槽位，同 /64 其它请求
+                        # （正确令牌新设备）可尽快进入比较；取消/异常
+                        # 由外层 except 统一释放来源槽位与等待计数
+                        gate["lock"].release()
+                        acquired = False
+                        await asyncio.sleep(delay)
+                        continue
                     try:
                         await _auth_sleep(delay)
                     except BaseException:
@@ -2169,6 +2202,19 @@ def _auth_compare_exit(handle) -> None:
     finally:
         released_at = time.monotonic()
         gate["last"] = released_at
+        shared_interval = (
+            handle.get("shared_interval")
+            if isinstance(handle, dict) and "gate" in handle
+            else None
+        )
+        if shared_interval:
+            # 第182轮 [5]：聚合桶退避冷却同时作用于整道闸门（同 /64
+            # 所有来源），轮换地址不能并行化退避
+            gate["min_interval"] = max(
+                float(gate.get("min_interval") or 0.0),
+                float(shared_interval),
+            )
+            gate["interval_until"] = released_at + float(shared_interval)
         if (
             isinstance(handle, dict)
             and handle.get("cooldown")
@@ -3046,6 +3092,26 @@ def _bucket_address(address: str) -> str:
     return str(parsed)
 
 
+def _single_address_key(address: str) -> str:
+    """单个来源地址的规范化键（不按 /64 聚合）。
+
+    第182轮 [12]：硬预检必须按单个追加地址计，否则一个 IPv6 /64 内
+    一台设备输错 10 次令牌就会在比较前 429 同 /64 内其它主机的正确
+    令牌；/64 维度只用于限制向总预算的贡献次数。
+    """
+    try:
+        parsed = ipaddress.ip_address(str(address or ""))
+    except ValueError:
+        return str(address or "")
+    if parsed.is_loopback:
+        return "127.0.0.1"
+    if parsed.version == 6:
+        mapped = parsed.ipv4_mapped
+        if mapped is not None:
+            return str(mapped)
+    return str(parsed)
+
+
 def _is_ipv6_aggregate_key(key: str) -> bool:
     """限流键是否为 IPv6 /64 聚合桶（这类桶不参与硬预锁定）。"""
     text = str(key or "")
@@ -3723,10 +3789,12 @@ async def require_access_token(request: Request, call_next):
                     ))
                 # 第181轮复核 [7]：单源同时受 10 次硬上限约束——IPv6 /64
                 # 聚合桶本身允许 100 次失败，若不在此预检拦截，伪造多个
-                # /64 前缀可利用单源上限绕过轮换总预算（412 次才 429）
+                # /64 前缀可利用单源上限绕过轮换总预算（412 次才 429）。
+                # 第182轮 [12]：硬预检按单个追加地址计，同 /64 其它主机
+                # 的正确令牌不在比较前被 429（/64 贡献上限仍由下方计数键约束）
                 rotation_source_key = (
-                    f"rotation-src:{rotation_key}:"
-                    f"ip:{_bucket_address(appended_address)}"
+                    f"rotation-src-addr:{rotation_key}:"
+                    f"ip:{_single_address_key(appended_address)}"
                 )
                 source_blocked, source_retry = (
                     _rotation_source_budget_limiter().is_blocked(
@@ -3967,6 +4035,8 @@ async def require_access_token(request: Request, call_next):
                             # 时间推进 backoff 秒，并发/后续重入请求在闸门
                             # 内等待该冷却时间，不能并行睡醒后继续 5 次/秒
                             gate_handle["cooldown"] = backoff_seconds
+                            # 第182轮 [5]：同 /64 内所有来源共享该退避间隔
+                            gate_handle["shared_interval"] = backoff_seconds
                         global_retry = _auth_global_budget_retry(
                             request
                         )
@@ -4208,16 +4278,22 @@ async def require_access_token(request: Request, call_next):
                         # （100 次/5 分钟）；轮换伪造 XFF 不能无限开新桶
                         # 第181轮 [6]：单源贡献上限，避免单个 IPv6 /64
                         # 聚合桶打满共享轮换预算 429 其它前缀正确令牌
-                        rotation_source_ok, _ = (
-                            _rotation_source_budget_limiter().check(
-                                f"rotation-src:{rotation_budget_key}:"
-                                f"ip:{_bucket_address(appended_address)}"
-                            )
+                        # 第182轮 [12]：单地址硬预检键同步计数（仅阻断
+                        # 超过 10 次失败的单个地址，不波及同 /64 其它主机）
+                        _rotation_source_budget_limiter().check(
+                            f"rotation-src-addr:{rotation_budget_key}:"
+                            f"ip:{_single_address_key(appended_address)}"
                         )
-                        if rotation_source_ok:
-                            auth_failure_limiter_loopback.check(
-                                rotation_budget_key
-                            )
+                        # 第182轮复核 [8]：即使 /64 贡献上限用尽，本次失败
+                        # 仍计入本机代理轮换总预算，避免同一 /64 轮换地址
+                        # 把失败比较放大到数百次
+                        _rotation_source_budget_limiter().check(
+                            f"rotation-src:{rotation_budget_key}:"
+                            f"ip:{_bucket_address(appended_address)}"
+                        )
+                        auth_failure_limiter_loopback.check(
+                            rotation_budget_key
+                        )
                 return add_security_headers(JSONResponse(
                     status_code=401,
                     content={"detail": "需要访问令牌", "code": "auth_required"},
@@ -5059,6 +5135,7 @@ async def inspect_local_backup(name: str):
         _backup_checksum,
         _import_payload_problems,
         _legacy_backup_checksum,
+        _previous_backup_checksum,
     )
 
     try:
@@ -5096,6 +5173,9 @@ async def inspect_local_backup(name: str):
     if checksum_present:
         try:
             expected = await asyncio.to_thread(_backup_checksum, payload)
+            previous = await asyncio.to_thread(
+                _previous_backup_checksum, payload
+            )
             legacy = await asyncio.to_thread(
                 _legacy_backup_checksum, payload
             )
@@ -5103,7 +5183,11 @@ async def inspect_local_backup(name: str):
             checksum_ok = False
             checksum_error = "备份包含无法编码的字符，恢复会失败。"
         else:
-            checksum_ok = checksum.strip() in {expected, legacy}
+            # 第182轮 [21]：接受新（含 source_id/exported_at）、
+            # 上一版（第181轮）与首个校验版本三种摘要
+            checksum_ok = checksum.strip() in {
+                expected, previous, legacy
+            }
 
     count_keys = (
         "profiles", "health_metrics", "metric_targets", "reminders",
@@ -15216,9 +15300,31 @@ async def family_overview(days: int = 7):
     contexts = {
         item["name"]: item.get("context") or {} for item in saved_profiles
     }
+    # 第182轮 [13]：会诊风险与分级/健康提示同用 max(days, 30) 天窗口，
+    # 8–30 天前的高危会诊不能只在首页健康提示里出现、却在家庭总览消失
+    risk_by_profile: Dict[str, str] = {}
+    risk_answers = await asyncio.to_thread(
+        store.recent_risk_answers, grade_cutoff
+    )
+    for profile_name, info in _latest_parseable_risk(
+        risk_answers, grade_cutoff, today
+    ).items():
+        # 最近的普通答复不再掩盖同窗口内真正的分级答复；
+        # 「未指定档案」的会诊同样要参与家庭风险提示
+        risk_by_profile[profile_name] = str(info.get("risk") or "")
     names = sorted(set(contexts) | set(used_names))
+    # 第182轮复核 [10]：30 天内高/紧急风险的档案（含未指定档案与未
+    # 保存档案名）也进入总览名单，与首页健康提示口径一致
+    risk_names = {
+        name for name, risk in risk_by_profile.items()
+        if risk in {"high", "emergency"}
+    }
+    if risk_names:
+        names = sorted(set(names) | risk_names)
     # 「未指定档案」的记录也要出现在家庭总览（与家庭档案导出口径一致）
-    if await asyncio.to_thread(store.has_unassigned_records, days):
+    if await asyncio.to_thread(
+        store.has_unassigned_records, max(days, 30)
+    ):
         names = sorted(set(names) | {""})
     if not names:
         return {"days": days, "profiles": []}
@@ -15318,16 +15424,6 @@ async def family_overview(days: int = 7):
     recorded_day_sets = {
         name: set(days) for name, days in recorded_days.items()
     }
-    risk_by_profile: Dict[str, str] = {}
-    risk_answers = await asyncio.to_thread(
-        store.recent_risk_answers, cutoff
-    )
-    for profile_name, info in _latest_parseable_risk(
-        risk_answers, cutoff, today
-    ).items():
-        # 最近的普通答复不再掩盖同窗口内真正的分级答复；
-        # 「未指定档案」的会诊同样要参与家庭风险提示
-        risk_by_profile[profile_name] = str(info.get("risk") or "")
 
     target_map = {
         (item.get("profile") or "", item.get("metric")): item
@@ -16329,10 +16425,8 @@ async def family_overview(days: int = 7):
         )
         attention = _family_attention(
             critical=critical,
-            consultation_risk=(
-                risk_by_profile.get(name, "")
-                if consultation.get("count") else ""
-            ),
+            # 第182轮 [13]：风险来自 30 天窗口，不能再被 7 天会诊计数门控
+            consultation_risk=risk_by_profile.get(name, ""),
             labs=labs,
             reminders=reminder,
             care=care,
@@ -16462,6 +16556,11 @@ async def family_overview(days: int = 7):
         if int((member.get("conditions") or {}).get("count") or 0):
             return True
         if int((member.get("consultations") or {}).get("count") or 0):
+            return True
+        # 第182轮复核 [10]：8–30 天窗口内的高/紧急会诊风险同样可展示
+        if (member.get("consultations") or {}).get("risk") in {
+            "high", "emergency"
+        }:
             return True
         return False
 
@@ -19809,8 +19908,13 @@ async def export_reminders_csv(
     medications = await asyncio.to_thread(
         store.list_medications, None, False, 100000
     )
-    medication_names = {
-        int(item["id"]): item.get("name", "") for item in medications
+    # 第182轮 [16]：关联药物名只在药物与提醒同档案时回填，避免旧数据
+    # 里提醒仍挂旧档案而把另一位成员的药名导出到本成员 CSV
+    medication_info = {
+        int(item["id"]): (
+            str(item.get("profile") or ""), item.get("name", "")
+        )
+        for item in medications
     }
     rows = [[
         "到期日", "内容", "档案", "状态", "提前天数", "重复天数",
@@ -19819,6 +19923,15 @@ async def export_reminders_csv(
     ]]
     for item in items:
         medication_id = int(item.get("medication_id") or 0)
+        med_entry = medication_info.get(medication_id)
+        medication_name = ""
+        if med_entry is not None:
+            med_profile, med_name = med_entry
+            reminder_profile = str(item.get("profile") or "")
+            # 第182轮复核 [9]：空串是「未指定档案」的合法值，必须严格
+            # 相等才回填药名，不能让单侧为空充当通配泄露另一位成员药名
+            if med_profile.strip() == reminder_profile.strip():
+                medication_name = med_name
         rows.append([
             item.get("due_at", ""),
             csv_safe_cell(item.get("title", "")),
@@ -19830,7 +19943,7 @@ async def export_reminders_csv(
             int(item.get("repeats_from") or 0) or "",
             csv_safe_cell(item.get("note", "")),
             medication_id or "",
-            csv_safe_cell(medication_names.get(medication_id, "")),
+            csv_safe_cell(medication_name),
             int(item.get("vaccination_id") or 0) or "",
             int(item.get("appointment_id") or 0) or "",
             csv_safe_cell(item.get("session_id", "")),
