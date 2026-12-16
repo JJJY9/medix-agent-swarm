@@ -302,7 +302,10 @@ def test_cancelled_followup_reminder_not_resurrected(store, monkeypatch):
     store.save_profile("Alice", {"sex": "女"})
     visit = store.add_visit_record(
         "Alice", visit_date="2026-11-01", diagnosis="高血压",
-        next_followup_date="2026-12-15",
+        # 第181轮：相对未来日期，避免随日历过期
+        next_followup_date=(
+            datetime.now() + timedelta(days=20)
+        ).strftime("%Y-%m-%d"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
@@ -330,7 +333,9 @@ def test_visit_profile_change_migrates_owned_appointment(store, monkeypatch):
     store.save_profile("爸爸", {"sex": "男"})
     visit = store.add_visit_record(
         "妈妈", visit_date="2026-11-01", diagnosis="高血压",
-        next_followup_date="2026-12-20",
+        next_followup_date=(
+            datetime.now() + timedelta(days=25)
+        ).strftime("%Y-%m-%d"),
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]

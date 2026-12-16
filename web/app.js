@@ -916,8 +916,20 @@ const adoptedSharedSession = Boolean(
 //: 常量会漏掉第二次加载的档案冲突
 const ADOPTED_SESSION_KEY = 'medix.adoptedSession';
 const pendingDeepLinkSession = safeSessionGet(DEEP_LINK_PENDING_KEY);
+// 第181轮 [19]：启动写共享会话指针前记录待重置标记与旧共享指针；
+// URL 指回的正是待重置放弃的会话时只写本标签页指针，不覆盖其它
+// 标签页新写入的共享 medix.session
+const startupPendingResetFor = safeSessionGet(PENDING_RESET_KEY);
+const startupSharedSessionBefore = safeStorageGet('medix.session');
 if (initialSessionFromUrl) {
-  persistSessionId(initialSessionFromUrl);
+  if (
+    startupPendingResetFor === initialSessionFromUrl
+    && startupSharedSessionBefore !== initialSessionFromUrl
+  ) {
+    safeSessionSet('medix.session.tab', initialSessionFromUrl);
+  } else {
+    persistSessionId(initialSessionFromUrl);
+  }
   // 只记录「新的一次深链导航」时间：刷新同一个 ?session= 时沿用
   // 首次导航时间，用户在后来的恢复失败期间新设置的待重置
   // （pendingAt 更晚）才能在刷新后正确优先
@@ -24104,6 +24116,10 @@ async function applySelectedProfile() {
     // 回滚要恢复用户当前表单（可能含未保存的编辑），不能用档案里
     // 上次保存的上下文覆盖
     const previousFormContext = readPatientContext();
+    // 第181轮 [15]：记录用户此前是否显式清空过补充信息，回滚时恢复标记
+    const previousContextCleared = (
+      safeSessionGet(CONTEXT_CLEARED_KEY) === '1'
+    );
     // await 期间用户可能直接提交：先把新档案与上下文字段应用上去，
     // 让 send 组装的请求与档案选择一致
     setPendingSessionReset(true);
@@ -24160,6 +24176,14 @@ async function applySelectedProfile() {
       }
       setActiveProfile(previous || '');
       applyPatientContext(previousFormContext);
+      if (
+        previousContextCleared
+        && !Object.keys(previousFormContext).length
+      ) {
+        // 第181轮 [15]：回滚恢复被新档案清掉的「已清空」标记，
+        // 刷新时不能用旧答复快照把已清空的病史填回来
+        markContextCleared();
+      }
       els.profileSelect.value = previous;
       return;
     }
@@ -24175,6 +24199,10 @@ async function applySelectedProfile() {
     const hadPendingReset = pendingSessionReset;
     const attemptSession = sessionId;
     const previousFormContext = readPatientContext();
+    // 第181轮 [15]：记录用户此前是否显式清空过补充信息，回滚时恢复标记
+    const previousContextCleared = (
+      safeSessionGet(CONTEXT_CLEARED_KEY) === '1'
+    );
     // await 期间用户可能直接提交：先应用新档案与上下文，让 send
     // 组装的档案与补充信息一致，避免把旧患者病史写进新档案
     setPendingSessionReset(true);
@@ -24223,6 +24251,14 @@ async function applySelectedProfile() {
       }
       setActiveProfile(previous || '');
       applyPatientContext(previousFormContext);
+      if (
+        previousContextCleared
+        && !Object.keys(previousFormContext).length
+      ) {
+        // 第181轮 [15]：回滚恢复被新档案清掉的「已清空」标记，
+        // 刷新时不能用旧答复快照把已清空的病史填回来
+        markContextCleared();
+      }
       els.profileSelect.value = previous;
       return;
     }

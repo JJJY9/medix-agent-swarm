@@ -301,6 +301,49 @@ def _auto_reminder_like(raw: Any) -> bool:
     )
 
 
+def _reschedule_tomb_decision(resched_raw: Any, current_day: Any):
+    """解析改期状态并判定墓碑是否属于旧计划（第181轮 [10][11][17]）。
+
+    返回 (has_marker, plan_day_changed, resched_last, resched_previous)。
+    - 旧版 "1" 是旧版本对任何 scheduled_at 字符串变化（含同日只改
+      时间）写入的，本身不能证明跨日；legacy_day_changed 同口径。
+    - 已有 last_previous（最近一次改期前的计划日）时以它为准，
+      同日只改时间不复活已删除的提醒。
+    - 缺 last_previous 时才用 legacy 标记或 previous 集合兜底。
+    """
+    raw = str(resched_raw or "")
+    if not raw:
+        return False, False, "", set()
+    last = ""
+    previous: set = set()
+    last_previous = ""
+    legacy = raw == "1"
+    if raw != "1":
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            last = str(data.get("last") or "")
+            previous = {
+                str(day)[:10]
+                for day in (data.get("previous") or [])
+                if day
+            }
+            last_previous = str(data.get("last_previous") or "")[:10]
+            legacy = legacy or bool(data.get("legacy_day_changed"))
+    current = str(current_day or "")[:10]
+    if last_previous:
+        changed = last_previous != current
+    elif legacy:
+        changed = True
+    else:
+        changed = (not previous) or any(
+            day != current for day in previous
+        )
+    return True, changed, last, previous
+
+
 IMPORT_SOFT_COLUMNS = {
     "medications": ("name",),
     "vaccinations": ("vaccine_name",),
@@ -5784,9 +5827,14 @@ class SessionStore:
         params: List[Any] = [start_text]
         if favorites_only:
             sql += " AND s.favorite = 1"
+        # 第181轮 [14]：显式 profile="" 是筛选「未指定档案」，不是不过滤
+        has_profile = profile is not None
         profile = _normalize_profile_name(profile)
-        if profile:
+        if has_profile:
             sql += " AND s.profile = ?"
+            # 第181轮复核 [6]：删档解绑的会话（profile='' 且带内部标记）
+            # 不能计入「未指定档案」用量
+            sql += " AND s.tags NOT LIKE '%__deleted_profile__%'"
             params.append(profile)
 
         with self._lock:
@@ -5827,7 +5875,9 @@ class SessionStore:
                 not in (favorite_ids or set())
             ):
                 continue
-            if profile and event.get("profile") != profile:
+            if has_profile and _normalize_profile_name(
+                event.get("profile")
+            ) != profile:
                 continue
             bucket = buckets.get(str(event["created_at"])[:10])
             if bucket is None:
@@ -17701,6 +17751,7 @@ class SessionStore:
                             marker_state = None
                         marker_rescheduled = bool(marker_state)
                         marker_prev_days: set = set()
+                        marker_state_legacy = False
                         if marker_state and marker_state != "1":
                             try:
                                 marker_state_data = json.loads(
@@ -17718,6 +17769,13 @@ class SessionStore:
                                     )
                                     if day
                                 }
+                                # 第181轮 [18]：迁移后的 legacy_day_changed
+                                # 与原始旧版 "1" 在导入墓碑兜底中同义
+                                marker_state_legacy = bool(
+                                    marker_state_data.get(
+                                        "legacy_day_changed"
+                                    )
+                                )
                         marker_plan = _AUTO_REMINDER_PLAN_RE.match(
                             str(raw.get("note") or "").strip()
                         )
@@ -17740,8 +17798,9 @@ class SessionStore:
                                     not marker_day
                                     # 旧版本只写入 '1'：无日期信息，
                                     # 保留旧版标题兜底（第一百四十七轮
-                                    # [11]）
+                                    # [11]）；第181轮 [18]：legacy 标记同义
                                     or marker_state == "1"
+                                    or marker_state_legacy
                                     or (
                                         marker_plan_day
                                         and marker_plan_day
@@ -17823,6 +17882,7 @@ class SessionStore:
                                     stale_state = None
                                 stale_rescheduled = bool(stale_state)
                                 stale_prev_days: set = set()
+                                stale_state_legacy = False
                                 if stale_state and stale_state != "1":
                                     try:
                                         stale_state_data = json.loads(
@@ -17840,6 +17900,12 @@ class SessionStore:
                                             )
                                             if day
                                         }
+                                        # 第181轮 [18]：legacy 标记同义
+                                        stale_state_legacy = bool(
+                                            stale_state_data.get(
+                                                "legacy_day_changed"
+                                            )
+                                        )
                                 stale_title_ok = bool(
                                     stale_auto
                                     and str(
@@ -17859,8 +17925,10 @@ class SessionStore:
                                         or not stale_day
                                         or stale_plan.group(1) == stale_day
                                         # 旧版本只写入 '1'：保留旧版标题
-                                        # 兜底（第一百四十七轮 [11]）
+                                        # 兜底（第一百四十七轮 [11]）；
+                                        # 第181轮 [18]：legacy 标记同义
                                         or stale_state == "1"
+                                        or stale_state_legacy
                                         # 改期后的旧 CSV：提醒计划日必须
                                         # 是改期前记录过的日期，其它安装
                                         # 同号预约的不同日期不能被误杀
@@ -20496,9 +20564,13 @@ class SessionStore:
         if archived is not None:
             conditions.append("archived = ?")
             params.append(1 if archived else 0)
+        # 第181轮 [14]：显式 profile="" 筛选未指定档案（与 daily_usage 同口径）
+        has_profile = profile is not None
         profile = _normalize_profile_name(profile)
-        if profile:
+        if has_profile:
             conditions.append("profile = ?")
+            # 第181轮复核 [6]：排除删档解绑会话及其内部标记
+            conditions.append("tags NOT LIKE '%__deleted_profile__%'")
             params.append(profile)
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
@@ -21875,11 +21947,11 @@ class SessionStore:
                         str(existing_state["value"] or "")
                         if existing_state is not None else ""
                     )
-                    # 第180轮复核 [3][7]：旧版标记「1」隐含跨日改期事实，
-                    # 写成 JSON 时必须保留（legacy_day_changed），否则
-                    # 升级后同日只改时间会把旧计划墓碑误判为当前计划；
-                    # 同时记录最近一次改期前的计划日 last_previous，
-                    # 避免累积 previous 集合里的历史跨日日期污染判定
+                    # 第181轮 [17]：记录最近一次改期前的计划日 last_previous，
+                    # 判定时优先于 legacy（避免历史日期污染）；但旧版
+                    # 「1」/legacy_day_changed 代表的更早跨日改期事实
+                    # （previous 无法回溯）仍需保留，供旧 CSV 导入墓碑
+                    # 兜底（第181轮复核 [3]）
                     legacy_day_changed = raw_state == "1"
                     if raw_state and raw_state != "1":
                         try:
@@ -21950,12 +22022,22 @@ class SessionStore:
                 # 另一位成员的就诊记录不能继续把这条预约当「已安排
                 # 复诊」：清掉不匹配档案的链接与归属，避免删除/改期
                 # 该就诊时连带操作别人的预约
+                # 第181轮 [5]：同时清理 fa=0 半挂接——就诊仍指向已挂到
+                # 本预约的提醒（第180轮接管旧数据），但没写回 fa
                 other_links = self._conn.execute(
                     "SELECT id, profile, followup_reminder_id"
                     " FROM visit_records"
-                    " WHERE followup_appointment_id = ?"
-                    "   AND profile != ?",
-                    (int(appointment_id), normalized["profile"]),
+                    " WHERE profile != ?"
+                    "   AND (followup_appointment_id = ?"
+                    "        OR (followup_appointment_id = 0"
+                    "            AND followup_reminder_id IN ("
+                    "              SELECT id FROM reminders"
+                    "              WHERE appointment_id = ?)))",
+                    (
+                        normalized["profile"],
+                        int(appointment_id),
+                        int(appointment_id),
+                    ),
                 ).fetchall()
                 for other_link in other_links:
                     keep_reminder = 0
@@ -22953,62 +23035,23 @@ class SessionStore:
                                             )
                                         except sqlite3.Error:
                                             resched_raw = ""
-                                        resched_last = ""
-                                        resched_previous = set()
-                                        resched_last_previous = ""
-                                        if (
-                                            resched_raw
-                                            and resched_raw != "1"
-                                        ):
-                                            try:
-                                                resched_data = json.loads(
-                                                    resched_raw
-                                                )
-                                            except (
-                                                TypeError, ValueError
-                                            ):
-                                                resched_data = None
-                                            if isinstance(
-                                                resched_data, dict
-                                            ):
-                                                resched_last = str(
-                                                    resched_data.get("last")
-                                                    or ""
-                                                )
-                                                resched_previous = {
-                                                    str(day)[:10]
-                                                    for day in (
-                                                        resched_data.get(
-                                                            "previous"
-                                                        ) or []
-                                                    )
-                                                    if day
-                                                }
-                                                resched_last_previous = str(
-                                                    resched_data.get(
-                                                        "last_previous"
-                                                    ) or ""
-                                                )[:10]
                                         current_tomb_day = (
                                             tomb_plan_match.group(1)
                                         )
-                                        # 只有改期确实跨日才是旧计划墓碑：
-                                        # 同日只改时间不能复活已删除提醒
-                                        # （第一百七十九轮复核 [9]）。
-                                        # 第180轮复核 [7]：优先看最近一次
-                                        # 改期前的计划日，避免累积历史日期
-                                        if resched_last_previous:
-                                            plan_day_changed = (
-                                                resched_last_previous
-                                                != current_tomb_day
-                                            )
-                                        else:
-                                            plan_day_changed = any(
-                                                day != current_tomb_day
-                                                for day in resched_previous
-                                            )
+                                        # 第181轮 [11]：与第二分支共用同一
+                                        # 判定（旧版 "1"/legacy_day_changed
+                                        # 兜底；已知 last_previous 优先）
+                                        (
+                                            _has_resched,
+                                            plan_day_changed,
+                                            resched_last,
+                                            resched_previous,
+                                        ) = _reschedule_tomb_decision(
+                                            resched_raw,
+                                            current_tomb_day,
+                                        )
                                         if (
-                                            resched_raw
+                                            _has_resched
                                             and plan_day_changed
                                             and (
                                                 not resched_last
@@ -23094,61 +23137,18 @@ class SessionStore:
                                     )
                                 except sqlite3.Error:
                                     resched_raw = ""
-                                resched_last = ""
-                                resched_previous = set()
-                                resched_last_previous = ""
-                                resched_legacy = False
-                                if resched_raw and resched_raw != "1":
-                                    try:
-                                        resched_data = json.loads(
-                                            resched_raw
-                                        )
-                                    except (TypeError, ValueError):
-                                        resched_data = None
-                                    if isinstance(resched_data, dict):
-                                        resched_last = str(
-                                            resched_data.get("last") or ""
-                                        )
-                                        resched_previous = {
-                                            str(day)[:10]
-                                            for day in (
-                                                resched_data.get(
-                                                    "previous"
-                                                ) or []
-                                            )
-                                            if day
-                                        }
-                                        resched_last_previous = str(
-                                            resched_data.get(
-                                                "last_previous"
-                                            ) or ""
-                                        )[:10]
-                                        resched_legacy = bool(
-                                            resched_data.get(
-                                                "legacy_day_changed"
-                                            )
-                                        )
-                                # 第180轮 [7]：只有最近一次改期确实跨日
-                                # 才是旧计划墓碑；同日只改时间（last_previous
-                                # 等于当前计划日）不能复活用户删除的提醒。
-                                # 第180轮复核 [3][7]：旧版「1」及其迁移后
-                                # 的 legacy_day_changed 保留跨日改期事实；
-                                # 历史 JSON 无 last_previous 时回退旧判定
-                                if resched_raw == "1" or resched_legacy:
-                                    plan_day_changed = True
-                                elif resched_last_previous:
-                                    plan_day_changed = (
-                                        resched_last_previous
-                                        != current_plan_day
-                                    )
-                                else:
-                                    plan_day_changed = (
-                                        not resched_previous
-                                        or any(
-                                            day != current_plan_day
-                                            for day in resched_previous
-                                        )
-                                    )
+                                # 第181轮 [17]：统一走 _reschedule_tomb_decision；
+                                # 旧版 "1"/legacy 仅缺 last_previous 时兜底，
+                                # 同日只改时间不能复活用户删除的提醒
+                                (
+                                    _has_resched,
+                                    plan_day_changed,
+                                    resched_last,
+                                    resched_previous,
+                                ) = _reschedule_tomb_decision(
+                                    resched_raw,
+                                    current_plan_day,
+                                )
                                 tomb_time = str(deleted_marker or "")
                                 if (
                                     resched_raw
@@ -28627,6 +28627,26 @@ class SessionStore:
             self._conn.execute(
                 "DELETE FROM app_state WHERE key = ?",
                 (f"reminder_deleted_{int(appointment_id)}",),
+            )
+            # 第181轮 [5]：接管成功后回写双向链接（visit.followup_
+            # appointment_id / appointment.owner_visit_id），不留
+            # fa=0 半挂接，否则改档案或取消预约时会残留跨成员幽灵提醒
+            self._conn.execute(
+                "UPDATE visit_records"
+                " SET followup_appointment_id = ?"
+                " WHERE id = ?"
+                "   AND (followup_appointment_id = 0"
+                "        OR followup_appointment_id = ?)",
+                (
+                    int(appointment_id),
+                    int(owner_visit_id),
+                    int(appointment_id),
+                ),
+            )
+            self._conn.execute(
+                "UPDATE appointments SET owner_visit_id = ?"
+                " WHERE id = ? AND owner_visit_id = 0",
+                (int(owner_visit_id), int(appointment_id)),
             )
             self._conn.commit()
         except sqlite3.Error:

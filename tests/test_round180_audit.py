@@ -906,11 +906,13 @@ def test_child_receiver_result_complement_negation(prefix):
     ) == [], prefix
 
 
-def test_legacy_reschedule_marker_survives_same_day_time_edit(
+def test_legacy_reschedule_marker_same_day_edit_keeps_tombstone(
     client_and_store,
 ):
-    # 第180轮复核 [3]：旧版「1」跨日改期事实迁移到 JSON 后仍保留，
-    # 升级后同日只改时间仍能识别旧计划墓碑并重建提醒
+    # 第181轮 [17] 更新契约：旧版「1」在任何 scheduled_at 变更（含
+    # 同日只改时间）都会写入，不能证明跨日；迁移保留 legacy 标记供
+    # 旧 CSV 导入墓碑兜底（第181轮复核 [3]），但判定以精确的
+    # last_previous 为准，同日只改时间不复活已删提醒
     client, store = client_and_store
     store._now = lambda: T
     store.save_profile("妈妈", {"age": "60"})
@@ -947,8 +949,11 @@ def test_legacy_reschedule_marker_survives_same_day_time_edit(
         f"/api/appointments/{aid}",
         json={"scheduled_at": d2 + "T10:00"},
     ).status_code == 200
-    marker = store.get_app_state(f"appointment_rescheduled_{aid}")
-    assert json.loads(marker).get("legacy_day_changed") is True
+    marker = json.loads(
+        store.get_app_state(f"appointment_rescheduled_{aid}")
+    )
+    assert marker.get("last_previous") == d2
+    assert marker.get("legacy_day_changed") is True
     assert client.patch(
         f"/api/appointments/{aid}", json={"status": "cancelled"}
     ).status_code == 200
@@ -958,8 +963,8 @@ def test_legacy_reschedule_marker_survives_same_day_time_edit(
     pending = [
         r for r in store.list_reminders(False) if not r.get("done")
     ]
-    assert len(pending) == 1, pending
-    assert store.get_app_state(f"reminder_deleted_{aid}") == ""
+    assert pending == [], pending
+    assert store.get_app_state(f"reminder_deleted_{aid}")
 
 
 def test_reschedule_history_cumulative_same_day_edit_keeps_tombstone(
