@@ -553,6 +553,18 @@ class SwarmCoordinator:
                 bound = str((session_row or {}).get("profile") or "")
                 if bound and bound != patient_profile:
                     canonical_profile = bound
+                elif not bound and session_row is not None:
+                    # 第187轮 [6][19]：已删档解绑的旧会话不再按请求字段
+                    # 改绑到任何非空档案（长期记忆写入作用域随之回退）
+                    try:
+                        tags = await asyncio.to_thread(
+                            self.session_store.get_session_tags,
+                            session_id,
+                        )
+                    except Exception:
+                        tags = []
+                    if "__deleted_profile__" in (tags or []):
+                        return ""
             try:
                 resolved = await asyncio.to_thread(
                     self.session_store.resolve_profile_alias,

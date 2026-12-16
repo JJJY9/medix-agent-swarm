@@ -267,6 +267,8 @@ def test_deleted_profile_tag_survives_export_and_edit(store):
 
 
 def test_rebinding_clears_deleted_profile_tag(store):
+    # 第187轮 [6][19]：已删档解绑会话不再自动改绑到其它档案（旧患者
+    # 消息不能计入新成员）；新问答按未指定档案记录并打活跃标记
     store.save_profile("妈妈", {"sex": "女"})
     store.save_exchange("r55-rebind", "问题", "回答", profile="妈妈")
     store.delete_profile("妈妈")
@@ -275,8 +277,9 @@ def test_rebinding_clears_deleted_profile_tag(store):
         item for item in store.list_sessions(10)
         if item["id"] == "r55-rebind"
     )
-    assert session["profile"] == "爸爸"
-    assert "__deleted_profile__" not in session["tags"]
+    assert session["profile"] == ""
+    assert "__deleted_profile__" in session["tags"]
+    assert "__deleted_live__" in session["tags"]
 
 
 # ---------------------------------------------------------------- 复诊

@@ -5051,6 +5051,10 @@ async function importHistoryBackup() {
           conditions: data.conditions,
           audit_log: data.audit_log,
           usage_events: data.usage_events,
+          // 第187轮 [4][22]：删除墓碑与删档续聊侧车随备份导入转发，
+          // 白名单缺字段会让 checksum 校验失败且恢复后隔离失效
+          profile_deletions: data.profile_deletions,
+          reminder_tombstones: data.reminder_tombstones,
           checksum: data.checksum,
         }),
       });
@@ -5383,6 +5387,8 @@ function renderStoredMessages(messages, activeSessionId = sessionId, profile = '
   if (!options.skipDraftSettle) {
     settleDraftForSession(activeSessionId, profile);
   }
+  // 第187轮 [7]：渲染了新的会话快照（可能来自恢复/深链，sessionId 不变）
+  sessionRenderSeq += 1;
   renderedSessionId = activeSessionId || '';
   els.thread.replaceChildren(els.empty);
   els.empty.hidden = messages.length > 0;
@@ -5514,6 +5520,10 @@ let sessionOpenInFlight = false;
 //: 正在打开的历史会话 id：在途草稿标记绑定到它，无关结算不消费
 //: （第一百五十五轮 [15]）
 let openSessionTarget = '';
+//: 第187轮 [7]：会话快照渲染/恢复的单调序号——restoreCurrentSession 与
+//: renderStoredMessages 应用快照时递增（不改变 sessionId），保存/重命名
+//: 档案在等待期间据此识别被恢复流程接管，避免跨患者档案混用
+let sessionRenderSeq = 0;
 //: 第184轮复核 [15]：删除档案时仍有其它会话 openSession 在途，被抑制的
 //: 上下文清理留到该 openSession 落定后按目标会话档案补做
 let pendingDeletedProfileCleanup = '';
@@ -6000,8 +6010,17 @@ async function toggleArchive(item) {
 function clearCurrentSession() {
   // 同时作废在途的历史读取，防止被删会话的旧响应重新渲染
   const abandonedSession = sessionId;
-  openSessionSeq += 1;
-  sessionOpenInFlight = false;
+  // 第187轮 [18]：openSessionSeq 为所有 openSession 共享——只有仍在
+  // 读取被删会话（或没有明确目标）时才递增作废；正在打开的另一条
+  // 历史会话 B 不能被无关的删档静默丢弃
+  const pendingOpenTarget = String(openSessionTarget || '');
+  if (
+    !pendingOpenTarget
+    || pendingOpenTarget === String(abandonedSession || '')
+  ) {
+    openSessionSeq += 1;
+    sessionOpenInFlight = false;
+  }
   try {
     safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
   } catch {
@@ -6029,8 +6048,13 @@ function clearDeletedSession(id, notice = '') {
   // 否则后续提问仍复用该编号，save_exchange 会按墓碑静默丢弃，
   // 界面却照常流式显示答案（token 照常消耗）。
   if (!id || sessionId !== id) return false;
-  openSessionSeq += 1;
-  sessionOpenInFlight = false;
+  // 第187轮 [18]：与 clearCurrentSession 同口径，只作废指向被删
+  // 会话的在途读取，不牵连另一条历史会话的 openSession
+  const pendingOpenTarget = String(openSessionTarget || '');
+  if (!pendingOpenTarget || pendingOpenTarget === String(id)) {
+    openSessionSeq += 1;
+    sessionOpenInFlight = false;
+  }
   try {
     safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
   } catch {
@@ -10951,6 +10975,24 @@ function renderFamilyOverview(data) {
         }
       }
       chips.appendChild(chip);
+    } else if (
+      consultations.risk_in_period === false
+      && consultations.risk_answered_at
+      && HEALTH_RISK_LABELS[consultations.risk]
+    ) {
+      // 第187轮 [17]：近 days 天 0 次会诊但 30 天窗口内仍有风险答复时
+      // 不能把风险静默丢掉，与 CSV 的「近 30 天最近风险」口径一致
+      const riskLabel = HEALTH_RISK_LABELS[consultations.risk];
+      const chip = familyChip(
+        `会诊 近 ${days} 天 0 次 · 近${Number(consultations.risk_window_days) || 30}天最近风险 ${riskLabel}`
+      );
+      if (
+        consultations.risk === 'emergency'
+        || consultations.risk === 'high'
+      ) {
+        chip.className += ' family-chip-alert';
+      }
+      chips.appendChild(chip);
     }
     const vaccination = profile.vaccinations || {};
     if (vaccination.count || vaccination.latest) {
@@ -11170,6 +11212,15 @@ function familyOverviewText(data) {
               : `（${riskLabel}）`)
             : ''
         )
+      );
+    } else if (
+      consultations.risk_in_period === false
+      && consultations.risk_answered_at
+      && HEALTH_RISK_LABELS[consultations.risk]
+    ) {
+      // 第187轮 [17]：近 days 天 0 次会诊但 30 天窗口内仍有风险答复
+      parts.push(
+        `会诊 0 次，近${Number(consultations.risk_window_days) || 30}天最近风险 ${HEALTH_RISK_LABELS[consultations.risk]}`
       );
     }
     const attention = profile.attention || {};
@@ -21715,6 +21766,9 @@ async function restoreCurrentSession(
           // 切换守卫会把主诉放回输入框而不是带旧患者上下文发出。
           // 首问留在 ?session= 指定会话里，不能被未知空会话的解绑守卫
           // 改发新会话
+          // 第187轮复核 [10]：仅真正应用状态时才推进渲染序号，失败的
+          // 定时对账/未落库恢复不能误判为已接管在途保存/改名
+          sessionRenderSeq += 1;
           applyPatientContext({});
           setActiveProfile(data.profile || '');
           deepLinkClearedForSend = true;
@@ -21725,6 +21779,8 @@ async function restoreCurrentSession(
           // 深链指向空会话：清掉本标签页上一患者的草稿/档案，避免把
           // 旧上下文带进这个会话，然后允许正常发送
           // （第一百二十九轮 [9]）
+          // 第187轮复核 [10]：实际清空上下文/档案时才推进渲染序号
+          sessionRenderSeq += 1;
           applyPatientContext({});
           setActiveProfile(data.profile || '');
           // 深链会话已成功消费、上下文已清理：这是可发送的空会话，
@@ -21741,6 +21797,8 @@ async function restoreCurrentSession(
           // 且下拉与实际发送档案不一致（第一百二十八轮 [5]）。
           // 目标已确认为可发送的空会话：标记已渲染，首问留在
           // ?session= 指定会话（第一百五十三轮 [15]）
+          // 第187轮复核 [10]：同步表单/下拉状态时才推进渲染序号
+          sessionRenderSeq += 1;
           renderedSessionId = expectedSession;
           markConfirmedEmptySession(expectedSession);
           deepLinkReady = true;
@@ -23595,6 +23653,9 @@ let pendingRenamedProfileNav = -1;
 // 第184轮 [7]：发起重命名时的会话 id：改名开始前已在途的 openSession
 // 在等待期间完成（openSessionSeq 不再变化）时据此识别被接管
 let pendingRenamedProfileSession = '';
+// 第187轮 [7]：设置标记时的会话渲染序号：期间恢复流程渲染了另一
+// 患者会话则改名刷新失效
+let pendingRenamedProfileRender = -1;
 let activeProfileName = '';
 
 function readPatientContext() {
@@ -24061,18 +24122,22 @@ function refreshProfileOptions(selected = undefined) {
     const renamedSeq = pendingRenamedProfileSeq;
     const renamedNav = pendingRenamedProfileNav;
     const renamedSession = pendingRenamedProfileSession;
+    const renamedRender = pendingRenamedProfileRender;
     pendingRenamedProfile = '';
     pendingRenamedProfileSeq = -1;
     pendingRenamedProfileNav = -1;
     pendingRenamedProfileSession = '';
+    pendingRenamedProfileRender = -1;
     // 期间用户已切换档案或已打开其它会话（第183轮复核 [6]）：标记
     // 失效，不能把用户新选的档案改回重命名名；改名开始前已在途的
     // openSession 完成并切换了会话（sessionId 变化）同样失效
-    // （第184轮 [7]）
+    // （第184轮 [7]）；第187轮 [7]：恢复流程渲染了另一患者会话
+    // （sessionRenderSeq 变化）同样失效
     if (
       renamedSeq === profileSelectionSeq && profiles[renamed]
       && renamedNav === openSessionSeq
       && String(renamedSession || '') === String(sessionId || '')
+      && renamedRender === sessionRenderSeq
     ) {
       desired = renamed;
     }
@@ -24151,6 +24216,8 @@ async function savePatientProfile() {
   // 第184轮 [7]：请求期间在途 openSession 完成并切换了会话时，
   // 不能再用旧表单覆盖刚渲染的另一患者会话档案
   const opSession = sessionId;
+  // 第187轮 [7]：恢复/深链渲染不改变 sessionId，用渲染序号识别接管
+  const opRender = sessionRenderSeq;
   try {
     const res = await fetch('/api/profiles', {
       method: 'POST',
@@ -24165,6 +24232,7 @@ async function savePatientProfile() {
     if (
       profileSelectionSeq !== opSeq
       || String(sessionId || '') !== String(opSession || '')
+      || sessionRenderSeq !== opRender
     ) {
       // 请求期间用户已切换档案或打开了其它会话（第184轮 [7]）：
       // 完成回调不能覆盖新选择，但要按当前选择重建下拉，让新保存
@@ -24205,6 +24273,8 @@ async function renamePatientProfile() {
   // 期间完成的 openSession 不推进 openSessionSeq，另记会话 id
   const opNav = openSessionSeq;
   const opSession = sessionId;
+  // 第187轮 [7]：恢复/深链渲染不改变 sessionId，用渲染序号识别接管
+  const opRender = sessionRenderSeq;
 
   try {
     const res = await fetch(
@@ -24231,8 +24301,17 @@ async function renamePatientProfile() {
     // 第184轮 [7]：改名开始前已在途的 openSession 在等待期间完成并
     // 切换了会话（不推进 openSessionSeq）：先用会话 id 识别接管，
     // 刷新列表即可，不能把刚渲染的另一患者会话档案改成 A'
-    if (String(sessionId || '') !== String(opSession || '')) {
+    // 第187轮 [7]：恢复/深链渲染（sessionId 不变、openSessionSeq 不变）
+    // 同样接管：按渲染后的 openedSessionProfile 决定是否恢复新名字
+    if (
+      String(sessionId || '') !== String(opSession || '')
+      || sessionRenderSeq !== opRender
+    ) {
       const openedProfile = String(openedSessionProfile || '');
+      // 第187轮 [7]：接管已被识别（含恢复渲染），记录此刻的渲染序号，
+      // initProfiles 期间若再次渲染才失效——不能用发起时的 opRender
+      // 与已推进的序号比较，否则「打开的就是改名档案」永远无法恢复选择
+      const renderAtTakeover = sessionRenderSeq;
       await initProfiles();
       // 第184轮复核 [13]：在途 openSession 读到的正是改名后的新档案名
       // （或旧名别名）时，刷新列表后恢复选择；打开的是另一患者会话时
@@ -24243,6 +24322,7 @@ async function renamePatientProfile() {
         && data.name
         && profileSelectionSeq === opSeq
         && openSessionSeq === opNav
+        && sessionRenderSeq === renderAtTakeover
         && String(openedSessionProfile || '') === openedProfile
         && profilesAliasEqual(openedProfile, data.name)
         && readProfiles()[data.name]
@@ -24262,11 +24342,17 @@ async function renamePatientProfile() {
       pendingRenamedProfileSeq = opSeq;
       pendingRenamedProfileNav = openSessionSeq;
       pendingRenamedProfileSession = sessionId;
+      pendingRenamedProfileRender = sessionRenderSeq;
     }
     await initProfiles();
     if (profileSelectionSeq !== opSeq || openSessionSeq !== opNav) {
       // 请求期间用户已切换档案或已开始打开其它会话：不能用旧操作的
       // 完成回调覆盖（第一百一十一轮 [17]、第183轮 [4]）
+      return;
+    }
+    if (sessionRenderSeq !== opRender) {
+      // 第187轮 [7]：恢复流程渲染了另一患者会话（不改变 sessionId）
+      // 同样接管，不能用旧操作的完成回调覆盖
       return;
     }
     if (String(sessionId || '') !== String(opSession || '')) {
@@ -24279,6 +24365,7 @@ async function renamePatientProfile() {
         && data.name
         && profileSelectionSeq === opSeq
         && openSessionSeq === opNav
+        && sessionRenderSeq === opRender
         && String(openedSessionProfile || '') === switchedProfile
         && profilesAliasEqual(switchedProfile, data.name)
         && readProfiles()[data.name]
@@ -24297,6 +24384,7 @@ async function renamePatientProfile() {
     pendingRenamedProfileSeq = -1;
     pendingRenamedProfileNav = -1;
     pendingRenamedProfileSession = '';
+    pendingRenamedProfileRender = -1;
     window.alert(`重命名档案失败：${err.message || err}`);
   }
 }
@@ -24437,6 +24525,7 @@ async function applySelectedProfile() {
   pendingRenamedProfileSeq = -1;
   pendingRenamedProfileNav = -1;
   pendingRenamedProfileSession = '';
+  pendingRenamedProfileRender = -1;
 
   if (name === previous) {
     if (name && readProfiles()[name]) {

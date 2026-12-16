@@ -979,6 +979,28 @@ _SWITCH_NEGATED_BEFORE_RE = re.compile(
     r"不要|不想|不打算|不考虑|不准备|不|别|勿|否认|排除)\s*"
     r"(?:有)?\s*(?:打算|准备|计划|考虑|想|能|要|再)?\s*$"
 )
+#: 第187轮 [9]：换药目标所在分句之后（同句内跨逗号）的转折/否定续句
+#: （「改成氯吡格雷，但是还没有换」「换成氯吡格雷，但还没换」）
+#: 第187轮复核 [8]：否定必须指向换药动作本身，「没有改变剂量/
+#: 没有改动服法」这类剂量不变描述不算
+_SWITCH_TRAILING_NEGATION_RE = re.compile(
+    r"^[\s，,、]*(?:(?:但是|但|可是|不过|然而|却|只是|结果|其实|"
+    r"实际上)\s*)?"
+    r"(?:还没有?|还没|尚未|未曾|没有|没|未|不曾|并未|并没有)\s*"
+    r"(?:有)?\s*(?:开始|去|实际|真正|真的|来得及|再|换过)?\s*"
+    r"(?:换|改)(?!变|动|善|进)"
+    r"(?![^，。；,.!?！？]{0,4}(?:剂量|用法|服法|吃法|用量|频次|"
+    r"次数|时间|片|毫克|mg))"
+)
+#: 第187轮 [12]：换药目标所在分句之后（同句内跨逗号）的纯疑问尾
+#: （「换成氯吡格雷，行不行？」「可以吗」）。复核 [8]：只认紧跟
+#: 标点/句尾的反问尾——「能不能吃布洛芬/是不是不能吃/要不要加/
+#: 吗丁啉…」是询问下一药或另一事项，不是对换药本身的反问
+_SWITCH_TRAILING_QUESTION_RE = re.compile(
+    r"^[\s，,、]*(?:(?:这样|这么|那样)\s*)?(?:行不行|好不好|对不对|"
+    r"成不成|可以不可以|可不可以|可以吗|能行吗|行吗|好吗|合适吗|"
+    r"稳妥吗|安全吗)(?:\s*[啊呀呢么])?(?![^，。；,.!?！？])"
+)
 #: 第186轮 [12]：英文换药前的否定/疑问框架
 _EN_SWITCH_NEGATION_RE = re.compile(
     r"\b(?:haven'?t|hasn'?t|hadn'?t|didn'?t|don'?t|doesn'?t|won'?t|"
@@ -999,8 +1021,14 @@ _SWITCH_VERB_CORE_RE = re.compile(
 )
 
 
-def _switched_away_to_drug(suffix: str, prefix: str = "") -> bool:
-    """suffix 是否以「改为/换成 <另一已知药物>」表示已换药。"""
+def _switched_away_to_drug(
+    suffix: str, prefix: str = "", follow: str = ""
+) -> bool:
+    """suffix 是否以「改为/换成 <另一已知药物>」表示已换药。
+
+    第187轮 [9][12]：follow 为换药目标所在分句之后、同一句内的文本；
+    逗号后的「但是还没有换/但还没换」否定续句与「行不行/可以吗」
+    疑问尾同样说明并未真的换药，仍按在服原药处理。"""
     text = str(suffix or "")
     match = _SWITCH_VERB_SUFFIX_RE.match(text)
     if match is None:
@@ -1018,6 +1046,12 @@ def _switched_away_to_drug(suffix: str, prefix: str = "") -> bool:
     if _SWITCH_INTENT_MARKER_RE.search(text) is not None:
         return False
     if _SWITCH_INTENT_MARKER_RE.search(str(prefix or "")) is not None:
+        return False
+    follow_text = str(follow or "")
+    if follow_text and (
+        _SWITCH_TRAILING_NEGATION_RE.match(follow_text) is not None
+        or _SWITCH_TRAILING_QUESTION_RE.match(follow_text) is not None
+    ):
         return False
     return _switch_target_is_known_drug(match.group(1))
 
@@ -2821,6 +2855,14 @@ def _alias_matches(text: str, alias: str) -> bool:
         # 续用/重启常出现在下一个分句（「停了半年，最近又吃上了」）：
         # 允许向后多看一段，句号仍截断
         long_suffix = text[end:right + 25]
+        # 第187轮 [9][12]：换药目标之后同一句内的后续分句（跨逗号，
+        # 到句号/问号/感叹号/换行为止），供换药否定/疑问尾判定
+        follow_end = len(text)
+        for follow_index in range(right, len(text)):
+            if text[follow_index] in "。！？!?\n":
+                follow_end = follow_index
+                break
+        follow_clause = text[right:follow_end][:60]
         if (
             _USE_DOUBLE_NEGATION.search(prefix)
             or (
@@ -2918,7 +2960,7 @@ def _alias_matches(text: str, alias: str) -> bool:
             # 「华法林两年前就改成氯吡格雷了」：本药已被换掉；剂量/
             # 频次/服法变化（改成吃半片/隔天一次）不算换药
             # （第一百零九轮 [16]、第一百一十轮 [1][7]）
-            or _switched_away_to_drug(suffix, prefix)
+            or _switched_away_to_drug(suffix, prefix, follow_clause)
             or (
                 _BRACKET_STOP_SUFFIX.search(suffix)
                 and not _bracket_stop_is_recent(suffix)
@@ -3626,14 +3668,23 @@ def _patient_self_mentioned(clause: str) -> bool:
     # 第186轮 [22]：I'm/I've worried|concerned 只有在谈论家属（he/she/
     # my father…）时才是家属发问框架；谈论自己用药（my warfarin dose）
     # 是患者本人语境，不能被负向前瞻整句丢弃
+    # 第187轮 [3]：补全 I am/I was/I have been 形态；家属判定只看
+    # worried/concerned 的 about 宾语本身（遇 and/because 等从句连接词
+    # 即止），后续并列/原因从句里的 my father 不影响患者本人用药
     worry_frame = re.search(
-        r"(?:^|[\s,;])i\s*'?(?:m|ve)\b"
+        r"(?:^|[\s,;])i\s*(?:'(?:m|ve)\b|"
+        r"(?:am|was|have\s+been|had\s+been)\b)"
         r"(?:\s+(?:also|still|just|really|currently|now|been))*\s+"
         r"(?:worried|concerned)\b([^.;!?]*)",
         english,
     )
     if worry_frame is not None:
-        worry_tail = worry_frame.group(1)
+        worry_tail = re.split(
+            r"\b(?:and|but|because|since|so|though|although|while|"
+            r"whereas|if|when)\b",
+            worry_frame.group(1),
+            maxsplit=1,
+        )[0]
         if not re.search(
             r"\b(?:he|she|him|her|his|hers|they|them|their|"
             r"father|mother|mom|mum|dad|husband|wife|son|daughter|"
