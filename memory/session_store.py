@@ -864,13 +864,30 @@ def _deleted_live_message_clause(
     """第186轮复核 [6]：删档后被继续提问的会话（活跃标记）只纳入
     删除时间之后的消息与元数据（侧车 deleted_live_at:<session_id>），
     已删档案时期的历史消息/急症元数据不能因一次新问答重新计入
-    未指定/家庭统计。"""
+    未指定/家庭统计。
+    第187轮 [8][11][13]：侧车缺失（旧备份恢复/迁移）时 fail closed，
+    以会话最后更新时间作为回退截止时间，而不是放行全部历史消息。"""
     return (
         f"({session_alias}.tags NOT LIKE '%__deleted_profile__%'"
         f" OR ({session_alias}.tags LIKE '%__deleted_live__%'"
         f" AND {message_alias}.created_at >= COALESCE((SELECT value"
         f" FROM app_state WHERE key = 'deleted_live_at:'"
-        f" || {session_alias}.id), '')))"
+        f" || {session_alias}.id), {session_alias}.updated_at, '')))"
+    )
+
+
+def _deleted_live_event_clause(
+    session_alias: str = "s", event_alias: str = "u"
+) -> str:
+    """第187轮 [16]：用量流水按所属会话的删档/活跃截止时间隔离；
+    没有对应会话行的失败调用流水（会话列为 NULL）保持计入。"""
+    return (
+        f"({session_alias}.id IS NULL"
+        f" OR {session_alias}.tags NOT LIKE '%__deleted_profile__%'"
+        f" OR ({session_alias}.tags LIKE '%__deleted_live__%'"
+        f" AND {event_alias}.created_at >= COALESCE((SELECT value"
+        f" FROM app_state WHERE key = 'deleted_live_at:'"
+        f" || {session_alias}.id), {session_alias}.updated_at, '')))"
     )
 
 
@@ -2750,6 +2767,10 @@ _BACKUP_CHECKSUM_FIELDS = (
     "conditions",
     "audit_log",
     "usage_events",
+    # 第187轮 [4][8][11][13][22]：删除墓碑与删档续聊侧车随备份往返；
+    # 旧备份缺少这两个字段时按缺失跳过，摘要保持兼容
+    "profile_deletions",
+    "reminder_tombstones",
     "source_id",
     "exported_at",
 )
@@ -4087,14 +4108,11 @@ class SessionStore:
             return False
         tags = _parse_tags(row["tags"])
         if DELETED_PROFILE_SESSION_TAG in tags:
-            if self.profile_tombstone_exists(profile):
-                # 第186轮 [9]：已删除档案解绑的旧会话不能被同名重建
-                # （或曾删除过）的档案重新认领，避免旧患者病史并入新患者
-                return False
-            tags = [
-                tag for tag in tags
-                if tag not in _INTERNAL_SESSION_TAGS
-            ]
+            # 第186轮 [9]：已删除档案解绑的旧会话不能被同名重建
+            # （或曾删除过）的档案重新认领，避免旧患者病史并入新患者
+            # 第187轮 [6][19]：目标为任何非空档案都不自动改绑——目标
+            # 从未删除时同样会把旧患者病史/风险/连续天数并入其他成员
+            return False
         self._conn.execute(
             "UPDATE sessions SET profile = ?, tags = ?"
             " WHERE id = ? AND profile = ''",
@@ -4724,11 +4742,12 @@ class SessionStore:
             deleted_tagged = DELETED_PROFILE_SESSION_TAG in existing_tags
             # 第186轮 [9]：已删档解绑的旧会话不能改绑到同名重建（或
             # 曾删除过）的档案；本次问答按未指定档案记在会话上
+            # 第187轮 [6][19]：目标为任何非空档案都不自动改绑——目标
+            # 从未删除时旧患者消息同样会被计入新成员的统计/上下文
             rebind_blocked = bool(
                 deleted_tagged
                 and not existing_profile
                 and profile_value
-                and self.profile_tombstone_exists(profile_value)
             )
             effective_profile = "" if rebind_blocked else profile_value
             self._conn.execute(
@@ -4931,17 +4950,34 @@ class SessionStore:
         最近活动时间，继续旧会话会算作近期会诊。
         """
         limit = max(1, min(int(limit or 200), 100000))
+        # 第187轮 [10][20]：删档续聊会话（活跃标记）只纳入删除时间之后
+        # 的消息/元数据——message_count、last_answer、last_risk_answer
+        # 与事件日期都必须按 deleted_live_at 截断，不能用删档前的旧消息
+        live_message_clause = _deleted_live_message_clause("s", "m")
+        message_count_expr = (
+            "(SELECT COUNT(*) FROM messages m"
+            f" WHERE m.session_id = s.id AND {live_message_clause})"
+        )
+        deleted_live_time_expr = (
+            "CASE WHEN s.tags LIKE '%__deleted_profile__%'"
+            " AND s.tags LIKE '%__deleted_live__%'"
+            " THEN COALESCE((SELECT value FROM app_state"
+            " WHERE key = 'deleted_live_at:' || s.id),"
+            " s.updated_at, s.created_at)"
+            " ELSE s.created_at END"
+        )
         time_col = (
-            "COALESCE(updated_at, created_at)" if by_updated else "created_at"
+            "COALESCE(s.updated_at, s.created_at)"
+            if by_updated else deleted_live_time_expr
         )
         order_col = (
             "COALESCE(s.updated_at, s.created_at)" if by_updated
-            else "s.created_at"
+            else deleted_live_time_expr
         )
         conditions: List[str] = [f"{time_col} >= ?"]
         params: List[Any] = [str(start or "")]
         if profile is not None:
-            conditions.append("profile = ?")
+            conditions.append("s.profile = ?")
             params.append(_normalize_profile_name(profile))
         if end:
             conditions.append(f"{time_col} <= ?")
@@ -4949,11 +4985,12 @@ class SessionStore:
         where = " AND ".join(conditions)
         answer_column = ""
         if include_answer:
-            answer_column = """,
+            answer_column = f""",
                    (
                        SELECT substr(m.content, 1, 2000)
                          FROM messages m
                         WHERE m.session_id = s.id AND m.role = 'assistant'
+                          AND {live_message_clause}
                         ORDER BY m.id DESC LIMIT 1
                    ) AS last_answer,
                    (
@@ -4968,6 +5005,7 @@ class SessionStore:
                               OR content LIKE '%紧急%'
                           )
                         AND content NOT LIKE '%风险等级：不确定%'
+                          AND {live_message_clause}
                         ORDER BY (CASE WHEN content LIKE '%风险等级%'
                                        THEN 0 ELSE 1 END), m.id DESC
                         LIMIT 1
@@ -4977,10 +5015,7 @@ class SessionStore:
                 f"""
                 SELECT s.id, s.title, s.created_at, s.updated_at, s.profile,
                        s.tags,
-                       (
-                           SELECT COUNT(*) FROM messages m
-                            WHERE m.session_id = s.id
-                       ) AS message_count{answer_column}
+                       {message_count_expr} AS message_count{answer_column}
                   FROM sessions s
                  WHERE {where}
                  ORDER BY {order_col} DESC, s.id DESC
@@ -5003,6 +5038,40 @@ class SessionStore:
                 item.pop("last_risk_answer", "") or last_answer
             )
             item["risk_text"] = str(risk_answer)[:2000]
+            if (
+                DELETED_PROFILE_SESSION_TAG in item["tags"]
+                and DELETED_PROFILE_SESSION_ACTIVE_TAG in item["tags"]
+            ):
+                # 第187轮 [10][20]：活跃删档会话以删除后首次续聊时间为
+                # 事件日期、删档后首问为标题，旧患者的标题/日期不再
+                # 进入时间线、健康日历与档案导出
+                with self._lock:
+                    live_at_row = self._conn.execute(
+                        "SELECT value FROM app_state WHERE key = ?",
+                        (f"deleted_live_at:{item.get('id')}",),
+                    ).fetchone()
+                    live_at = str(
+                        (
+                            live_at_row["value"]
+                            if live_at_row is not None else ""
+                        )
+                        or item.get("updated_at") or ""
+                    )[:40]
+                    first_question = None
+                    if live_at:
+                        first_question = self._conn.execute(
+                            "SELECT content FROM messages m"
+                            " WHERE m.session_id = ? AND m.role = 'user'"
+                            "   AND m.created_at >= ?"
+                            " ORDER BY m.id LIMIT 1",
+                            (item.get("id"), live_at),
+                        ).fetchone()
+                if live_at:
+                    item["created_at"] = live_at
+                if first_question is not None:
+                    item["title"] = self._make_title(
+                        str(first_question["content"] or "")
+                    )
             items.append(item)
         return items
 
@@ -6014,18 +6083,41 @@ class SessionStore:
     def _usage_events_between(
         self, start: str, end: str
     ) -> List[Dict[str, Any]]:
+        """第187轮 [16]：按所属会话的删档/活跃截止时间过滤用量流水，
+        已删除档案名下的历史失败调用流水不再计入家庭/未指定报表。"""
         with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT session_id, profile, prompt_tokens,
-                       completion_tokens, total_tokens, llm_calls,
-                       created_at
-                  FROM usage_events
-                 WHERE created_at >= ? AND created_at < ?
+                f"""
+                SELECT u.session_id, u.profile, u.prompt_tokens,
+                       u.completion_tokens, u.total_tokens, u.llm_calls,
+                       u.created_at
+                  FROM usage_events u
+                  LEFT JOIN sessions s ON s.id = u.session_id
+                 WHERE u.created_at >= ? AND u.created_at < ?
+                   AND {_deleted_live_event_clause('s', 'u')}
                 """,
                 (start, end),
             ).fetchall()
-        return [dict(row) for row in rows]
+        tombstone_cache: Dict[str, str] = {}
+        events: List[Dict[str, Any]] = []
+        for row in rows:
+            event = dict(row)
+            profile_name = _normalize_profile_name(event.get("profile"))
+            if profile_name:
+                if profile_name not in tombstone_cache:
+                    tombstone_cache[profile_name] = self.profile_deleted_at(
+                        profile_name
+                    )
+                deleted_at = tombstone_cache[profile_name]
+                if (
+                    deleted_at
+                    and str(event.get("created_at") or "") < deleted_at
+                ):
+                    # 档案删除前的流水属于已删除患者：即使会话行缺失，
+                    # 也不再计入任何用量报表
+                    continue
+            events.append(event)
+        return events
 
     def list_usage_events(self, limit: int = 100000) -> List[Dict[str, Any]]:
         limit = max(1, min(int(limit or 100000), 100000))
@@ -6156,12 +6248,15 @@ class SessionStore:
 
         with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT metadata
-                  FROM messages
-                 WHERE role = 'assistant'
-                   AND created_at >= ?
-                   AND created_at < ?
+                f"""
+                SELECT m.metadata
+                  FROM messages m
+                  LEFT JOIN sessions s ON s.id = m.session_id
+                 WHERE m.role = 'assistant'
+                   AND m.created_at >= ?
+                   AND m.created_at < ?
+                   AND (s.id IS NULL
+                        OR {_deleted_live_message_clause('s', 'm')})
                 """,
                 (start, next_month),
             ).fetchall()
@@ -6267,6 +6362,28 @@ class SessionStore:
                  ORDER BY session_id, id
                 """
             ).fetchall()
+            # 第187轮 [4][8][11][13][22]：删除墓碑与删档续聊侧车随备份
+            # 导出，恢复后删档隔离保护不失效（墓碑只含哈希/时间，不含
+            # 明文姓名）
+            deleted_live_rows = self._conn.execute(
+                "SELECT key, value FROM app_state"
+                " WHERE key LIKE 'deleted_live_at:%'"
+            ).fetchall()
+            profile_deletion_rows = self._conn.execute(
+                "SELECT profile_hash, deleted_at FROM profile_deletions"
+                " ORDER BY id"
+            ).fetchall()
+            reminder_tombstone_rows = self._conn.execute(
+                "SELECT key, value FROM app_state"
+                " WHERE key LIKE 'reminder_deleted_%'"
+            ).fetchall()
+            exported_appointment_ids = {
+                int(row["id"])
+                for row in self._conn.execute(
+                    "SELECT id FROM appointments"
+                ).fetchall()
+                if int(row["id"] or 0) > 0
+            }
 
         messages_by_session: Dict[str, List[Dict[str, Any]]] = {}
         for row in message_rows:
@@ -6281,6 +6398,12 @@ class SessionStore:
             messages_by_session.setdefault(session_id, []).append(item)
 
         exported = []
+        deleted_live_map = {
+            str(row["key"])[len("deleted_live_at:"):]:
+                str(row["value"] or "")[:40]
+            for row in deleted_live_rows
+            if str(row["key"]).startswith("deleted_live_at:")
+        }
         for row in session_rows:
             item = dict(row)
             item["favorite"] = bool(item.get("favorite"))
@@ -6293,10 +6416,34 @@ class SessionStore:
             ):
                 # 内部标记不占用户标签配额：MAX_TAGS 截断不能丢
                 item["tags"].append(DELETED_PROFILE_SESSION_TAG)
+            live_at = deleted_live_map.get(str(item.get("id") or ""))
+            if live_at:
+                # 第187轮 [8][11][13]：删档续聊截止时间随会话往返
+                item["deleted_live_at"] = live_at
             exported.append({
                 **item,
                 "messages": messages_by_session.get(item["id"], []),
             })
+
+        # 第187轮 [22]：提醒删除墓碑按导出的预约原始主键归属，导入端
+        # 映射到本地预约 id 后写回 app_state
+        reminder_tombstones: Dict[str, Dict[str, str]] = {}
+        for row in reminder_tombstone_rows:
+            tomb_match = re.match(
+                r"^reminder_deleted_(plan_)?(\d+)$",
+                str(row["key"] or ""),
+            )
+            if tomb_match is None:
+                continue
+            tomb_appt_id = int(tomb_match.group(2))
+            if tomb_appt_id not in exported_appointment_ids:
+                continue
+            bucket = reminder_tombstones.setdefault(
+                str(tomb_appt_id), {}
+            )
+            bucket["plan" if tomb_match.group(1) else "deleted"] = (
+                str(row["value"] or "")[:40]
+            )
 
         payload = {
             "version": 1,
@@ -6307,6 +6454,16 @@ class SessionStore:
             "source_id": self._backup_source_id(),
             "session_count": len(exported),
             "sessions": exported,
+            "profile_deletions": [
+                {
+                    "profile_hash": str(
+                        row["profile_hash"] or ""
+                    ),
+                    "deleted_at": str(row["deleted_at"] or "")[:40],
+                }
+                for row in profile_deletion_rows
+            ],
+            "reminder_tombstones": reminder_tombstones,
             "audit_log": self.list_audit_log(limit=100000),
             "profiles": self.list_profiles(),
             # 改名历史含旧姓名明文，且自第七十九轮起导入端已不消费：
@@ -8162,6 +8319,40 @@ class SessionStore:
                 and _owns_edited_candidate(int(row["id"]))
                 and not _note_owned_by_other(int(row["id"]))
             ]
+            return pool[0] if len(pool) == 1 else None
+
+        def _identity_group_origin_owned_edited() -> Optional[int]:
+            """第187轮 [14]：来源侧车精确等于本行合成原始键的已编辑
+            存活行。无 id 同秒孪生（删除一条、把另一条改挂到其他档案
+            并改标题/到期日）重导时，fallback 档案过滤让候选为空；
+            行级来源侧车仍是属主的最强证据，应认领而非补插旧副本。"""
+            if raw_id >= 0:
+                return None
+            try:
+                inverse = _raw_origin_inverse().get(raw_id) or []
+            except Exception:
+                return None
+            pool = []
+            for candidate in inverse:
+                candidate = int(candidate)
+                if candidate in moved or candidate in matched:
+                    continue
+                if candidate in reserved:
+                    continue
+                if (
+                    pre_existing_ids is not None
+                    and candidate not in pre_existing_ids
+                ):
+                    continue
+                if _candidate_from_other_backup(candidate):
+                    continue
+                if _candidate_origin_from_sibling(candidate):
+                    continue
+                if _note_owned_by_other(candidate):
+                    continue
+                if not _candidate_edited(candidate):
+                    continue
+                pool.append(candidate)
             return pool[0] if len(pool) == 1 else None
 
         def _note_survivor_present(
@@ -12509,6 +12700,12 @@ class SessionStore:
             owned = _identity_group_owned_edited()
             if owned is not None:
                 return _claim(owned, mark_moved=True)
+            # 第187轮 [14]：改挂后 fallback 过滤使候选为空的无 id
+            # 同秒孪生，若来源侧车精确指向本行合成键，认领该已编辑
+            # 存活行而不是补插编辑前旧副本
+            origin_owned = _identity_group_origin_owned_edited()
+            if origin_owned is not None:
+                return _claim(origin_owned, mark_moved=True)
             state[identity] = claimed
             return None
         if fallback_where is not None:
@@ -13082,6 +13279,12 @@ class SessionStore:
             owned = _identity_group_owned_edited()
             if owned is not None:
                 return _claim(owned, mark_moved=True)
+            # 第187轮 [14]：改挂后 fallback 过滤使候选为空的无 id
+            # 同秒孪生，若来源侧车精确指向本行合成键，认领该已编辑
+            # 存活行而不是补插编辑前旧副本
+            origin_owned = _identity_group_origin_owned_edited()
+            if origin_owned is not None:
+                return _claim(origin_owned, mark_moved=True)
             state[identity] = claimed
             return None
         if soft_where is not None and candidates:
@@ -14302,6 +14505,147 @@ class SessionStore:
         except sqlite3.Error:
             pass
 
+    def _restore_imported_profile_deletions_locked(
+        self, data: Dict[str, Any]
+    ) -> None:
+        """第187轮 [4][8]：恢复备份携带的档案删除墓碑，使同名重建归档
+        隔离、已删档会话改绑守卫在恢复后的库中与源库一致。
+
+        墓碑只含档案名哈希与删除时间；本库已有同名在册档案且创建早于
+        该墓碑，或本库同名 data-only 档案（无 patient_profiles 行）仍
+        有绑定会话/删除时间之后的用量流水（来自其它安装/代际）时跳过，
+        避免把本库仍存活的档案判成已删除（第187轮复核 [5]）。
+        """
+        raw_deletions = data.get("profile_deletions")
+        if not isinstance(raw_deletions, list):
+            return
+        local_profile_rows = {
+            str(row["name"] or ""): str(row["created_at"] or "")
+            for row in self._conn.execute(
+                "SELECT name, created_at FROM patient_profiles"
+            ).fetchall()
+        }
+        local_created = {
+            _profile_deletion_key(name): created
+            for name, created in local_profile_rows.items()
+        }
+        # 本地 data-only 档案（无 patient_profiles 行）：按绑定会话与
+        # 用量流水判断是否仍存活
+        hash_to_name: Dict[str, str] = {}
+        for name in local_profile_rows:
+            key_hash = _profile_deletion_key(name)
+            if key_hash:
+                hash_to_name[key_hash] = name
+        bound_session_names: set = set()
+        try:
+            for row in self._conn.execute(
+                "SELECT DISTINCT profile FROM sessions"
+                " WHERE profile != ''"
+            ).fetchall():
+                session_profile = str(row["profile"] or "")
+                if session_profile:
+                    bound_session_names.add(session_profile)
+                    key_hash = _profile_deletion_key(session_profile)
+                    if key_hash:
+                        hash_to_name[key_hash] = session_profile
+        except sqlite3.Error:
+            bound_session_names = set()
+        usage_latest: Dict[str, str] = {}
+        try:
+            for row in self._conn.execute(
+                "SELECT profile, MAX(created_at) AS latest"
+                " FROM usage_events WHERE profile != ''"
+                " GROUP BY profile"
+            ).fetchall():
+                usage_name = str(row["profile"] or "")
+                if usage_name:
+                    usage_latest[usage_name] = str(
+                        row["latest"] or ""
+                    )[:40]
+                    key_hash = _profile_deletion_key(usage_name)
+                    if key_hash:
+                        hash_to_name[key_hash] = usage_name
+        except sqlite3.Error:
+            usage_latest = {}
+        seen: set = set()
+        for raw in raw_deletions[:20000]:
+            if not isinstance(raw, dict):
+                continue
+            key_hash = str(raw.get("profile_hash") or "").strip().lower()
+            deleted_at = str(raw.get("deleted_at") or "").strip()[:40]
+            if (
+                re.fullmatch(r"[0-9a-f]{64}", key_hash) is None
+                or not deleted_at
+            ):
+                continue
+            marker = (key_hash, deleted_at)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            created = local_created.get(key_hash)
+            if created and created < deleted_at:
+                continue
+            local_name = hash_to_name.get(key_hash)
+            if local_name and local_name not in local_profile_rows:
+                # data-only 档案仍存活（绑定会话或删除时间后仍有用量）
+                # 时外来墓碑不能把它标成已删除
+                if local_name in bound_session_names:
+                    continue
+                latest_usage = usage_latest.get(local_name, "")
+                if latest_usage and latest_usage >= deleted_at:
+                    continue
+            exists = self._conn.execute(
+                "SELECT 1 FROM profile_deletions"
+                " WHERE profile_hash = ? AND deleted_at = ? LIMIT 1",
+                (key_hash, deleted_at),
+            ).fetchone()
+            if exists is not None:
+                continue
+            self._conn.execute(
+                "INSERT INTO profile_deletions(profile_hash, deleted_at)"
+                " VALUES (?, ?)",
+                (key_hash, deleted_at),
+            )
+
+    def _restore_imported_reminder_tombstones_locked(
+        self,
+        data: Dict[str, Any],
+        raw_appointment_id_map: Dict[int, int],
+    ) -> None:
+        """第187轮 [22]：提醒删除墓碑（用户已删除的预约提醒不再复活）
+        随备份恢复，按预约原始主键映射到本地预约 id 写回 app_state。"""
+        raw_tombstones = data.get("reminder_tombstones")
+        if not isinstance(raw_tombstones, dict):
+            return
+        for count, (raw_key, tomb) in enumerate(
+            raw_tombstones.items()
+        ):
+            if count >= 20000:
+                break
+            if not isinstance(tomb, dict):
+                continue
+            try:
+                raw_appt_id = int(raw_key)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if raw_appt_id <= 0:
+                continue
+            local_appt_id = raw_appointment_id_map.get(raw_appt_id, 0)
+            if not local_appt_id:
+                continue
+            for field, key_prefix in (
+                ("deleted", "reminder_deleted_"),
+                ("plan", "reminder_deleted_plan_"),
+            ):
+                value = str(tomb.get(field) or "").strip()[:40]
+                if not value:
+                    continue
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO app_state(key, value)"
+                    " VALUES (?, ?)",
+                    (f"{key_prefix}{int(local_appt_id)}", value),
+                )
+
     def import_data(
         self, data: Any, max_sessions: int = 100000
     ) -> Dict[str, int]:
@@ -14535,6 +14879,9 @@ class SessionStore:
         now = self._now()
 
         with self._lock, self._conn:
+            # 第187轮 [4][8]：先恢复档案删除墓碑，后续档案导入的归档
+            # 隔离与会话改绑守卫才能与源库一致
+            self._restore_imported_profile_deletions_locked(data)
             for raw in raw_sessions:
                 if not isinstance(raw, dict):
                     invalid += 1
@@ -14656,6 +15003,29 @@ class SessionStore:
                     "DELETE FROM memory_cleanup_queue WHERE session_id = ?",
                     (session_id,),
                 )
+                # 第187轮 [8][11][13]：删档续聊会话的截止时间侧车随备份
+                # 往返；旧备份缺少该字段时 fail closed，以会话最后更新
+                # 时间为回退截止时间，删档前消息不再重新计入统计
+                if DELETED_PROFILE_SESSION_ACTIVE_TAG in tags:
+                    live_at_value = str(
+                        raw.get("deleted_live_at") or ""
+                    ).strip()[:40]
+                    if not live_at_value:
+                        live_at_value = updated_at or created_at
+                    if live_at_value:
+                        # 第187轮复核 [12]：新插入的会话以备份携带的
+                        # 截止时间为准，覆盖已删同编号会话可能残留的
+                        # 旧侧车（INSERT OR IGNORE 会保留旧值）
+                        self._conn.execute(
+                            "INSERT INTO app_state(key, value)"
+                            " VALUES (?, ?)"
+                            " ON CONFLICT(key) DO UPDATE SET"
+                            " value = excluded.value",
+                            (
+                                f"deleted_live_at:{session_id}",
+                                live_at_value,
+                            ),
+                        )
                 self._conn.executemany(
                     """
                     INSERT INTO messages(session_id, role, content, metadata, created_at)
@@ -16476,6 +16846,12 @@ class SessionStore:
                         appointment_raw_scheduled[
                             int(appointment_id)
                         ] = str(normalized["scheduled_at"] or "")[:10]
+
+            # 第187轮 [22]：提醒导入与孤儿复诊补建之前写回删除墓碑，
+            # 用户已删除的复诊提醒不能在恢复备份时复活
+            self._restore_imported_reminder_tombstones_locked(
+                data, raw_appointment_id_map
+            )
 
             lab_results_imported = 0
             existing_lab_counts: Dict[tuple, int] = {}
@@ -21136,6 +21512,12 @@ class SessionStore:
                     f"DELETE FROM sessions WHERE id IN ({marks})",
                     found,
                 )
+            # 第187轮复核 [12]：删档续聊截止时间侧车随会话删除一并
+            # 清理，重导同编号备份时不能让旧截止时间残留生效
+            self._conn.execute(
+                f"DELETE FROM app_state WHERE key IN ({placeholders})",
+                [f"deleted_live_at:{sid}" for sid in ids],
+            )
             # 与 delete_session 一致：即使会话行尚未创建（第一轮会诊
             # 进行中），也登记墓碑；批量路径同样要写持久化表，
             # 否则重启/多 worker 下删除状态失效
@@ -21319,6 +21701,11 @@ class SessionStore:
             )
             self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?", (session_id,)
+            )
+            # 第187轮复核 [12]：同步清理删档续聊截止时间侧车
+            self._conn.execute(
+                "DELETE FROM app_state WHERE key = ?",
+                (f"deleted_live_at:{session_id}",),
             )
             # 与 save_exchange 共用锁：先登记墓碑，进行中的会诊无法再写回；
             # 持久化表让多进程/重启后同样能识别已删会话
@@ -30508,9 +30895,50 @@ class SessionStore:
                         ):
                             day_targets.add(int(target_id))
                         else:
-                            candidate_day = (
+                            # 第187轮 [15]：墓碑计划日以目标预约自身日程为准
+                            # （半挂接遗留预约的 scheduled_at 可能与就诊
+                            # 当前复诊日不一致，写成就诊日期会把旧计划
+                            # 墓碑误当当前计划）
+                            # 第187轮复核 [9]：但提醒自身到期日/备注与就诊
+                            # 当前复诊日对齐（due+1 == visit_day）时，用户
+                            # 删除的仍是当前计划提醒，必须写当前复诊日，
+                            # 否则安排复诊会把它当旧计划复活
+                            aligned_day = ""
+                            if due_day_text:
+                                try:
+                                    due_aligned = (
+                                        datetime.strptime(
+                                            due_day_text, "%Y-%m-%d"
+                                        ).date()
+                                        + timedelta(days=1)
+                                    ).strftime("%Y-%m-%d")
+                                except (ValueError, TypeError):
+                                    due_aligned = ""
+                                if due_aligned:
+                                    if (
+                                        visit_day
+                                        and due_aligned == visit_day
+                                    ):
+                                        aligned_day = visit_day
+                                    elif (
+                                        appt_day
+                                        and due_aligned == appt_day
+                                    ):
+                                        aligned_day = appt_day
+                            if not aligned_day:
+                                for plan_candidate in (appt_day, visit_day):
+                                    if plan_candidate and re.search(
+                                        r"(?<!\d)"
+                                        + re.escape(plan_candidate)
+                                        + r"(?!\d)",
+                                        note_text,
+                                    ):
+                                        aligned_day = plan_candidate
+                                        break
+                            candidate_day = aligned_day or (
                                 appt_day
-                                if appt_day and appt_day in linked_visit_days
+                                if appt_day
+                                and appt_day in linked_visit_days
                                 else (
                                     visit_day
                                     if visit_day

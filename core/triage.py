@@ -544,6 +544,87 @@ _DYSPNEA_VARIANT_RE = re.compile(
     r"有些|有点点)?\s*(?:困难|费力|吃力|费劲|急促|不畅)"
 )
 
+#: 第187轮 [1]：字面含否定字、实为阳性急症的表述（无法呼吸/说不出话/
+#: 没有意识/没有反应…）。第186轮只把它们用于科普问句剥离，未接入
+#: detect_red_flags，单独出现时呼吸衰竭/卒中/意识障碍主诉漏报急症。
+#: 否定字在匹配区内表达的是「做不到」的阳性语义，不能再当作否定；
+#: 第187轮复核 [3][11]：收紧日常语义——「没有意识到/无意识地/
+#: 没有反应过来」是叙述表达，「吃药/退烧药没有反应」「发消息没有
+#: 回应」是疗效/通讯语境，都不是意识或应答丧失。
+_ACUTE_DYSPNEA_NEGATOR_RE = re.compile(
+    r"无法(?:呼吸|喘气)|不能(?:呼吸|喘气)|呼吸不了|呼吸不过来|"
+    r"呼吸不上来|喘不了气|喘不过来(?:气)?"
+)
+_ACUTE_SPEECH_NEGATOR_RE = re.compile(
+    r"说不出话来?|说不出话|说不了话|讲不出话|讲不了话|"
+    r"说不出声|(?:无法|不能|没法)(?:说话|发声|出声|言语)|"
+    r"不能言语"
+)
+_ACUTE_CONSCIOUSNESS_NEGATOR_RE = re.compile(
+    r"(?:没有?|无)意识(?!到|地|模糊|不清|障碍|丧失|异常|恢复|清醒)|"
+    r"失去意识"
+)
+_ACUTE_RESPONSE_NEGATOR_RE = re.compile(
+    r"(?:没有?|无)反应(?!迟钝|慢|减退|低下|变慢|变差|过)|"
+    r"(?:没有?|无)回应"
+)
+#: 第187轮复核 [3][11]：「叫/喊/拍打…没有反应」是应答丧失语境；
+#: 「吃/用退烧药…没有反应」是疗效描述，「发消息…没有回应」是通讯语境
+_ACUTE_CALL_CONTEXT_RE = re.compile(
+    r"(?:喊|叫|呼唤|呼叫|拍打?|摇|刺激)[^，。；]{0,6}$"
+)
+_ACUTE_TREATMENT_CONTEXT_RE = re.compile(
+    r"(?:吃药|用药|服药|药物|退烧药|退热药|止痛药|抗生素|消炎药|"
+    r"降压药|药|打针|输液|治疗|处理|冷敷|热敷|物理降温|雾化|"
+    r"吃了|喝了|服了|用了|打了)[^，。；]{0,4}$"
+)
+_ACUTE_MESSAGE_CONTEXT_RE = re.compile(
+    r"(?:发消息|消息|微信|短信|电话|邮件|联系|回复|发信息|发微信|"
+    r"发邮件)[^，。；]{0,4}$"
+)
+
+
+def _acute_negator_symptom_hits(text: str) -> List[str]:
+    """第187轮 [1]：返回含否定字面的阳性急症表述对应的红旗标签。"""
+    raw = str(text or "")
+    if not raw:
+        return []
+    hits: List[str] = []
+
+    def _positive(match) -> bool:
+        prefix = _clause_prefix(raw, match.start())
+        end = match.end()
+        suffix = _clause_suffix(raw, end)
+        return not _is_negated(prefix, suffix) and not (
+            _trailing_negation_in_clause(raw, end, prefix)
+        )
+
+    for label, pattern in (
+        ("呼吸困难", _ACUTE_DYSPNEA_NEGATOR_RE),
+        ("言语不清", _ACUTE_SPEECH_NEGATOR_RE),
+        ("意识改变", _ACUTE_CONSCIOUSNESS_NEGATOR_RE),
+    ):
+        for match in pattern.finditer(raw):
+            if _positive(match):
+                hits.append(label)
+                break
+    if "意识改变" not in hits:
+        for match in _ACUTE_RESPONSE_NEGATOR_RE.finditer(raw):
+            if not _positive(match):
+                continue
+            prefix = _clause_prefix(raw, match.start())
+            if _ACUTE_CALL_CONTEXT_RE.search(prefix):
+                hits.append("意识改变")
+                break
+            if (
+                _ACUTE_TREATMENT_CONTEXT_RE.search(prefix)
+                or _ACUTE_MESSAGE_CONTEXT_RE.search(prefix)
+            ):
+                continue
+            hits.append("意识改变")
+            break
+    return hits
+
 #: 颅内出血诊断名的容错匹配：脑干/脑室/基底节/硬膜外/量词插入。
 #: 裸「脑」排除头皮部位词（脑袋/脑门/后脑勺），否则抗凝+头外伤主诉
 #: 会被误当颅内病名（第一百五十六轮 [2]）
@@ -909,12 +990,22 @@ _PREGNANCY_EVIDENCE_RE = re.compile(
     # 第186轮 [2]：动词在前的流产手术语序（刚做完人流/昨天做了人流/
     # 药流不干净/人流不全/清宫术后），与「人流后/药流后」同口径；
     # 一年以上的既往仍由 _PAST_OBSTETRIC_YEARS 剥离
+    # 第187轮 [2]：补口语语序——做人流/做无痛人流；第187轮复核 [4]：
+    # 裸「做」不允许任意间隔（做活动人流很大/做了人流统计是客流），
+    # 清宫必须有医疗后缀或句读边界，并排除 秘史/档案/表/文物等非医疗
+    # 词组（清宫秘史/清宫档案/清宫表）
     r"(?:刚?做完|刚做了?|做了个?|刚做个?|刚去做了|去做|做的)"
-    r"[^，。；]{0,4}?(?:人流|药流|引产)|"
+    r"[^，。；]{0,4}?(?:人流(?!统计|量|大|多|高峰|数据|分析|指数|"
+    r"拥挤|密集)|药流|引产)|"
+    r"做(?:无痛|可视|微创|的|个|过|一次|了)?"
+    r"(?:人流(?!统计|量|大|多|高峰|数据|分析|指数|拥挤|密集)|"
+    r"药流|引产)|"
     r"(?:人流|药流|引产)(?:术后|手术|不全|不干净|没流干净|没做干净|"
     r"没干净|有残留)|"
     # 第186轮复核 [5]：清宫必须有医疗后缀，清宫剧/清宫戏/清宫图不是妊娠
-    r"清宫(?!剧|戏|图)(?:手术|术|后|了|过)|"
+    r"清(?:了)?宫(?!剧|戏|图|秘|档|文|表|史|旧|建|医|电|小|漫|游|"
+    r"装|话|词|曲|诗|书)"
+    r"(?:手术|术|后|了|过|(?=[，。；、,;!?！？\s]|$))|"
     r"(?<!史)流产(?!史)|"
     r"怀(?:上|上了|着)?(?:二胎|二宝|第[二三四]胎)"
     # 「我怀上了」本身即妊娠证据（第一百四十八轮 [3]）
@@ -2804,6 +2895,8 @@ def _is_red_flag_text(text: str) -> bool:
         or _DYSPNEA_VARIANT_RE.search(text)
         or _STROKE_VARIANT_RE.search(text)
         or _SEIZURE_VARIANT_RE.search(text)
+        # 第187轮 [1]：无法呼吸/说不出话/没有意识同样是急症主诉
+        or bool(_acute_negator_symptom_hits(text))
     )
 
 
@@ -3070,8 +3163,13 @@ def _worry_subject_has_symptom(prefix: str) -> bool:
     text = str(prefix or "")
     if not text:
         return False
-    if _SYMPTOM_WORRY_SUBJECT_RE.search(text) is not None:
-        return True
+    # 第187轮 [21]：常规症状词同样要否定感知——「没有发烧会不会是脑
+    # 出血」是被否认症状的科普问句，不能因命中症状词表就保留主诉；
+    # 呼吸困难/说话不清等含否定字的阳性症状由 _is_negated 不看匹配
+    # 区内部，仍按阳性
+    for match in _SYMPTOM_WORRY_SUBJECT_RE.finditer(text):
+        if _variant_positive_mention(text, match.start(), match.end()):
+            return True
     if _obstetric_worry_subject_positive(text):
         return True
     return bool(
@@ -8919,6 +9017,12 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
             ):
                 matches.append("呼吸困难")
                 break
+
+    # 第187轮 [1]：含否定字面的阳性急症表述（无法呼吸/说不出话/
+    # 没有意识/没有反应…）单独出现同样是确定性急症信号
+    for acute_label in _acute_negator_symptom_hits(text):
+        if acute_label not in matches:
+            matches.append(acute_label)
 
     # 颅内出血诊断名的容错匹配：脑干出血/硬膜外血肿/硬膜下少量血肿
     # （第一百五十五轮 [1]）

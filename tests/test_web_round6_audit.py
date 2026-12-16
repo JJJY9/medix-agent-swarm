@@ -98,5 +98,6 @@ def test_rename_profile_refreshes_family_overview(client):
     start = app_js.index("async function renamePatientProfile()")
     # 处理器增加会诊中守卫与换档序号保护（第一百一十/一百一十一轮）
     # 第184轮 [7] 增加在途 openSession 竞态守卫：窗口放宽到 4000
-    body = app_js[start:start + 4000]
+    # 第187轮 [7] 增加恢复渲染序号接管判定：窗口放宽到 4600
+    body = app_js[start:start + 4600]
     assert "await loadFamilyOverview();" in body

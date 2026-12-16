@@ -264,6 +264,10 @@ class ImportSessionsRequest(StrictRequestModel):
     conditions: Optional[List[Dict[str, Any]]] = None
     audit_log: Optional[List[Dict[str, Any]]] = None
     usage_events: Optional[List[Dict[str, Any]]] = None
+    # 第187轮复核 [1][2][7]：删除墓碑与提醒墓碑随备份导入透传；缺字段
+    # 会被 Pydantic 静默丢弃并导致 checksum 校验失配
+    profile_deletions: Optional[List[Dict[str, Any]]] = None
+    reminder_tombstones: Optional[Dict[str, Any]] = None
     checksum: Optional[str] = None
 
 
@@ -2868,9 +2872,15 @@ def _normalize_forwarded_address(value: str) -> str:
     if not text or text.lower() == "unknown":
         return ""
     if text.startswith("["):
-        end = text.find("]")
-        if end != -1:
-            text = text[1:end].strip()
+        # 第187轮 [5]：方括号写法必须严格是 `[地址]` 或 `[地址]:端口`；
+        # 括号后夹带其它字符（[::1]x / [198.51.100.77]junk）一律拒绝，
+        # 不能截取括号内文本丢弃尾部
+        bracket_match = re.fullmatch(
+            r"\[([^\[\]]+)\](?::(\d{1,5}))?", text
+        )
+        if bracket_match is None:
+            return ""
+        text = bracket_match.group(1).strip()
     if text.count(":") == 1:
         host, _sep, port = text.partition(":")
         if port.strip().isdigit():
@@ -3057,7 +3067,9 @@ def _forwarded_client_address(request: Request) -> str:
     if use_real:
         raw_real = _proxy_header_raw_values(request, "x-real-ip")
         if raw_real:
-            last_real = str(raw_real[-1]).strip()
+            # 第187轮 [5]：代理可能把 X-Real-IP 追加合并为单行逗号值，
+            # 最右逗号项才是代理写入的地址
+            last_real = str(raw_real[-1]).rsplit(",", 1)[-1].strip()
             if last_real and not _normalize_forwarded_address(last_real):
                 # 追加行不可解析（unknown/unix:）：代理地址不可证明，
                 # 不能回退到客户端自带的更早行（第一百零七轮 [11]）
@@ -3098,16 +3110,26 @@ def _forwarded_client_address(request: Request) -> str:
                     ):
                         xff_value = candidate
                         break
-    real_values = [
-        value for value in (
-            _normalize_forwarded_address(item)
-            for item in _proxy_header_values(request, "x-real-ip")
-        ) if value
-    ] if use_real else []
-    if len(set(real_values)) > 1:
-        # 重复的 X-Real-IP 给出互相矛盾的地址：fail closed
-        return ""
-    real_value = real_values[0] if real_values else ""
+    real_value = ""
+    if use_real:
+        # 第187轮 [5]：X-Real-IP 与 XFF 一样按逗号拆分（追加合并的
+        # 单行值不能被当成一个整体地址），任何一项不可解析都 fail
+        # closed，所有项归一化后必须一致
+        real_parts = [
+            part.strip()
+            for item in _proxy_header_raw_values(request, "x-real-ip")
+            for part in str(item).split(",")
+            if part.strip()
+        ]
+        real_values = [
+            _normalize_forwarded_address(part) for part in real_parts
+        ]
+        if any(not value for value in real_values):
+            return ""
+        if len(set(real_values)) > 1:
+            # 重复/合并的 X-Real-IP 给出互相矛盾的地址：fail closed
+            return ""
+        real_value = real_values[-1] if real_values else ""
     forwarded_header = ""
     if use_forwarded:
         try:
@@ -3190,10 +3212,19 @@ def _forwarded_appended_address(request: Request) -> str:
             # 同 XFF：未声明单跳代理时不采信客户端可自带的单元素头
             if not _proxy_single_hop():
                 return ""
-            # 追加模式下代理最后写入：重复行取最后一行，客户端
-            # 自带的更早行不能把预锁定整体降级（第八十三轮）
+            # 第187轮 [5]：追加模式下代理最后写入，按逗号拆分后取最右
+            # 项（重复行/合并单行值都不能把最右项之外的客户端前缀当
+            # 成代理追加地址），不可解析即 fail closed
+            real_parts = [
+                part.strip()
+                for item in real_values
+                for part in str(item).split(",")
+                if part.strip()
+            ]
+            if not real_parts:
+                return ""
             return _usable(
-                _normalize_forwarded_address(real_values[-1])
+                _normalize_forwarded_address(real_parts[-1])
             )
     if allowed_source in ("", "forwarded"):
         header = ",".join(
@@ -17074,15 +17105,20 @@ async def family_overview(days: int = 7):
         if (
             int(med.get("active") or 0)
             or med.get("names")
-            # 停用药物的近 7 天漏服会在家庭关注与 CSV 展示，
+            # 停药药物的近 7 天漏服会在家庭关注与 CSV 展示，
             # 不能生成空白卡时把这条警告一起过滤掉
-            or int(med.get("skipped_week") or 0)
-            or int(med.get("skipped_today") or 0)
-            # 停药当天的打卡仍是今天的健康记录；仅对未指定档案或
-            # 仍在保存的成员展示（已删档案仅剩停药流水时不复活卡片，
-            # 与 round57 契约一致）
+            # 第187轮 [23]：漏服日志与 taken_today 同口径——仅对未指定
+            # 档案或仍在保存的成员展示，已删档案仅剩停用药物的漏服
+            # 流水时不复活成员卡
             or (
-                int(med.get("taken_today") or 0)
+                (
+                    int(med.get("skipped_week") or 0)
+                    or int(med.get("skipped_today") or 0)
+                    # 停药当天的打卡仍是今天的健康记录；仅对未指定
+                    # 档案或仍在保存的成员展示（已删档案仅剩停药流水
+                    # 时不复活卡片，与 round57 契约一致）
+                    or int(med.get("taken_today") or 0)
+                )
                 and (
                     member.get("name") in saved_name_set
                     or not member.get("name")
@@ -17262,14 +17298,14 @@ async def export_family_overview_csv(days: int = 7):
         consultations = item.get("consultations") or {}
         # 风险等级来自不限窗口的最近一次会诊：窗口内 0 次会诊时
         # 不能写成「近 N 天 0 次（高危）」
-        risk_label = ""
-        if int(consultations.get("count") or 0) > 0:
-            risk_label = {
-                "emergency": "紧急",
-                "high": "高危",
-                "medium": "中危",
-                "low": "低危",
-            }.get(consultations.get("risk") or "", "")
+        # 第187轮 [17]：risk_label 不受 count 门控——近 N 天 0 次但
+        # 30 天窗口内有高危会诊时，风险标注走「近 30 天最近风险」分支
+        risk_label = {
+            "emergency": "紧急",
+            "high": "高危",
+            "medium": "中危",
+            "low": "低危",
+        }.get(consultations.get("risk") or "", "")
         vaccinations_info = item.get("vaccinations") or {}
         vaccination_text = ""
         if vaccinations_info.get("count"):
@@ -17426,7 +17462,9 @@ async def export_family_overview_csv(days: int = 7):
                 f"近 {days} 天 {consultations.get('count', 0)} 次"
                 + (
                     f"（{risk_label}）"
-                    if risk_label and consultations.get("risk_in_period")
+                    if risk_label
+                    and consultations.get("risk_in_period")
+                    and int(consultations.get("count") or 0) > 0
                     else (
                         f"（近 {int(consultations.get('risk_window_days') or 30)}"
                         f" 天最近风险：{risk_label}）"
@@ -22620,18 +22658,14 @@ async def _resolve_memory_profile(session_id: str, requested: str) -> str:
     if requested:
         # 第186轮 [9]：删除档案时解绑的旧会话（带删除标记）不能改绑到
         # 同名重建（或曾删除过）的档案，避免旧患者病史并入新患者
+        # 第187轮 [6][19]：目标为任何非空档案都不自动改绑
         try:
             from memory.session_store import DELETED_PROFILE_SESSION_TAG
 
             tags = await asyncio.to_thread(
                 store.get_session_tags, session_id
             )
-            if (
-                DELETED_PROFILE_SESSION_TAG in tags
-                and await asyncio.to_thread(
-                    store.profile_tombstone_exists, requested
-                )
-            ):
+            if DELETED_PROFILE_SESSION_TAG in tags:
                 with _PROFILE_CLAIMS_LOCK:
                     _PROFILE_CLAIMS.pop(session_id, None)
                 return ""

@@ -452,7 +452,8 @@ def test_web_memory_fallback_skips_context(monkeypatch):
 def test_web_profile_op_seq_guard(name):
     source = _app_js()
     start = source.index(f"async function {name}(")
-    block = source[start:start + 3000]
+    # 第187轮 [7]：renamePatientProfile 增加渲染序号接管判定，窗口放宽
+    block = source[start:start + 3600]
     # 请求在途期间切换档案后，完成回调不能覆盖新选择
     # （第一百一十一轮 [17]）
     assert "const opSeq = profileSelectionSeq;" in block
