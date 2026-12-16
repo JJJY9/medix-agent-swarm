@@ -892,6 +892,13 @@ function resolveLaunchNewSession(created) {
 //: 被接管后都要移除，避免 ?action=new 长期驻留并劫持后续刷新
 //: （第一百四十二轮 [13]）
 function clearLaunchActionParam() {
+  // 第186轮 [8]：启动快捷方式的等待者必须落定——手动新建会诊/
+  // ensureSession 成功清除 action 后，handleLaunchAction 再读到空
+  // action 会直接返回，pendingLaunchNewSession 永不 resolve，之后
+  // 每次提交都等 8 秒超时失败
+  if (pendingLaunchNewSession && !launchNewSessionSettled) {
+    resolveLaunchNewSession(Boolean(sessionId));
+  }
   try {
     const url = new URL(window.location.href);
     if (!url.searchParams.has('action')) return;
@@ -21549,7 +21556,13 @@ function downloadDiagnostics() {
 async function handleLaunchAction() {
   const params = new URLSearchParams(window.location.search);
   const action = params.get('action');
-  if (!action) return;
+  if (!action) {
+    // 第186轮 [8]：action 已被其它路径清除时同样结算快捷方式等待者
+    if (pendingLaunchNewSession && !launchNewSessionSettled) {
+      resolveLaunchNewSession(Boolean(sessionId));
+    }
+    return;
+  }
 
   const clearActionParam = clearLaunchActionParam;
 
@@ -21737,6 +21750,11 @@ async function restoreCurrentSession(
               activeProfileName || readStoredProfile() || ''
             );
           }
+        }
+        if (!String(data.profile || '').trim()) {
+          // 第186轮复核 [9]：未绑定档案的空深链会话恢复后清除
+          // 恢复前键入草稿的未归属哨兵，按未指定档案发送
+          clearDeepLinkUnassignedDraft();
         }
         consumeDeepLink();
         contextUserEdited = false;
@@ -24771,13 +24789,42 @@ function adoptedSessionUnrenderedDraft() {
   // 用户，不能默认归入该会话绑定档案（第一百三十八轮 [12]、
   // 第一百三十九轮 [10]）
   const ownerSnapshot = pendingSessionReset ? '' : (sessionId || '');
-  return Boolean(
+  if (
     ownerSnapshot
     && ownerSnapshot === sessionId
     && !initialSessionFromUrl
     && safeSessionGet(ADOPTED_SESSION_KEY) === ownerSnapshot
     && renderedSessionId !== ownerSnapshot
+  ) {
+    return true;
+  }
+  // 第186轮 [20]：深链会话（?session=）在恢复渲染完成前键入的草稿：
+  // 档案快照尚未应用，此时键入的文本不属于目标会话绑定的档案，
+  // 与采纳会话未渲染同口径写未归属哨兵，发送前必须经用户确认
+  return Boolean(
+    ownerSnapshot
+    && ownerSnapshot === sessionId
+    && initialSessionFromUrl
+    && deepLinkedSession
+    && renderedSessionId !== ownerSnapshot
   );
+}
+
+function clearDeepLinkUnassignedDraft() {
+  // 第186轮复核 [9]：深链指向未绑定档案的空会话并成功恢复后，
+  // 恢复前键入的草稿所打的未归属哨兵没有目标档案可冲突；
+  // 不清掉会让发送命中「请先选择档案」硬拦截并可能被导向新建会话
+  try {
+    if (
+      draftProfileMemory === UNASSIGNED_DRAFT_PROFILE
+      || safeSessionGet(DRAFT_PROFILE_KEY) === UNASSIGNED_DRAFT_PROFILE
+    ) {
+      safeSessionSet(DRAFT_PROFILE_KEY, '');
+      draftProfileMemory = '';
+    }
+  } catch {
+    // 隐私模式忽略
+  }
 }
 
 function saveDraft() {
@@ -28108,9 +28155,14 @@ els.starters.addEventListener('click', (e) => {
     setVitals('warn', '正在打开会诊记录，请稍候');
     return;
   }
-  if (adoptedSessionUnrenderedDraft()) {
+  if (
+    adoptedSessionUnrenderedDraft()
+    && !(initialSessionFromUrl && deepLinkedSession)
+  ) {
     // 采纳的其它标签页会话尚未渲染：常用主诉不能按该会话绑定档案
-    // 静默发送（第一百四十轮 [13]）
+    // 静默发送（第一百四十轮 [13]）。第186轮复核 [8]：深链会话
+    // 未渲染时不拦截——交给 send() 的深链补恢复重试路径，否则首次
+    // 恢复失败后常用主诉会被永久拦在 alert 里
     window.alert('正在加载上次会话，请稍后再试。');
     return;
   }

@@ -950,16 +950,52 @@ def _switch_target_is_known_drug(target: str) -> bool:
             for alias in aliases:
                 lowered = alias.lower()
                 if len(lowered) >= 2 and text.startswith(lowered):
+                    # 第186轮 [12]：药名后紧跟转折/否定/问尾（但还没换、
+                    # 行不行、吗）说明并未真的换到该药
+                    rest = text[len(lowered):]
+                    if _SWITCH_TARGET_NEGATED_TAIL_RE.match(rest):
+                        continue
                     return True
     return False
 
 
 #: 第185轮复核 [0]：换药疑问/意向语境（能否改服/可以改用/打算换成…）
 #: 仍是询问，当前仍在服用原药，不能按已换药停用
+#: 第186轮 [12]：补 A-not-A 疑问尾（行不行/好不好/对不对…）
 _SWITCH_INTENT_MARKER_RE = re.compile(
     r"能否|能不能|可不可以|可以|可否|要不要|该不该|应不应该|是否|"
+    r"行不行|好不好|对不对|成不成|稳妥不稳妥|安全不安全|合适不合适|"
     r"打算|准备|计划|考虑|想|怎么|如何|何时|什么时候|"
     r"吗|么|[？?]"
+)
+#: 第186轮 [12]：换药目标后紧跟转折/否定/问尾说明没有真的换药
+_SWITCH_TARGET_NEGATED_TAIL_RE = re.compile(
+    r"^(?:但|但是|可是|不过|然而|却|而是|结果|还?没|尚未|未|没|"
+    r"行不行|好不好|对不对|成不成|吗|么|[？?])"
+)
+#: 第186轮 [12]：换药动词前的否定（还没换成/没有改为/不建议换）
+_SWITCH_NEGATED_BEFORE_RE = re.compile(
+    r"(?:还没|还没有|没有|没|未|尚未|不曾|不易|不好|不应|不宜|不用|"
+    r"不要|不想|不打算|不考虑|不准备|不|别|勿|否认|排除)\s*"
+    r"(?:有)?\s*(?:打算|准备|计划|考虑|想|能|要|再)?\s*$"
+)
+#: 第186轮 [12]：英文换药前的否定/疑问框架
+_EN_SWITCH_NEGATION_RE = re.compile(
+    r"\b(?:haven'?t|hasn'?t|hadn'?t|didn'?t|don'?t|doesn'?t|won'?t|"
+    r"wasn'?t|weren'?t|not|never|no)\b",
+    re.IGNORECASE,
+)
+_EN_SWITCH_INTENT_RE = re.compile(
+    r"\b(?:should|can|could|would|may|might|shall|will|do|did|am|is|are|"
+    r"whether|if)\b[^.;,!?]{0,30}?\b(?:switch(?:ed)?|change(?:d)?|"
+    r"move(?:d)?|transition(?:ed)?)\b"
+    r"|\b(?:think(?:ing)?\s+(?:about|of)|plan(?:ning)?\s+to|consider(?:ing)?)"
+    r"\s+(?:switch|chang)",
+    re.IGNORECASE,
+)
+_SWITCH_VERB_CORE_RE = re.compile(
+    r"(?:换成了|改成了|换为了|改为了|改用|改吃|改服|换用|换吃|换服|"
+    r"改为|改成|换成|换为)"
 )
 
 
@@ -969,6 +1005,16 @@ def _switched_away_to_drug(suffix: str, prefix: str = "") -> bool:
     match = _SWITCH_VERB_SUFFIX_RE.match(text)
     if match is None:
         return False
+    # 第186轮 [12]：换药动词前的否定（还没换成/没有改为）不是已换药
+    verb = _SWITCH_VERB_CORE_RE.search(match.group(0))
+    if verb is not None:
+        pre_verb = (
+            str(prefix or "")
+            + text[:match.start()]
+            + match.group(0)[:verb.start()]
+        )[-16:]
+        if _SWITCH_NEGATED_BEFORE_RE.search(pre_verb) is not None:
+            return False
     if _SWITCH_INTENT_MARKER_RE.search(text) is not None:
         return False
     if _SWITCH_INTENT_MARKER_RE.search(str(prefix or "")) is not None:
@@ -977,8 +1023,15 @@ def _switched_away_to_drug(suffix: str, prefix: str = "") -> bool:
 
 
 def _switched_away_to_drug_en(prefix: str, suffix: str) -> bool:
-    """第185轮 [7]：英文「switched/changed from X to Y」换药。"""
-    if _EN_SWITCH_VERB_PREFIX_RE.search(str(prefix or "")) is None:
+    """第185轮 [7]：英文「switched/changed from X to Y」换药。
+    第186轮 [12]：换药前的否定（haven't switched）与疑问/意向
+    （should I switch）按仍在服用原药处理。"""
+    prefix_text = str(prefix or "")
+    if _EN_SWITCH_VERB_PREFIX_RE.search(prefix_text) is None:
+        return False
+    if _EN_SWITCH_NEGATION_RE.search(prefix_text) is not None:
+        return False
+    if _EN_SWITCH_INTENT_RE.search(prefix_text) is not None:
         return False
     match = _EN_SWITCH_TO_SUFFIX_RE.match(str(suffix or ""))
     if match is None:
@@ -2067,9 +2120,12 @@ _RESTART_USE_SUFFIX = re.compile(
     r"(?:[0-9一二两三四五六七八九十半]+(?:\.[0-9]+)?\s*"
     r"(?:mg|毫克|g|克|片|粒|单位|iu|ug)|一片半?|半片|一片)"
     r"|(?:上个月|上月|去年|今年|后来|出院后|术后|那之后|之后|"
-    r"现在|目前|最近|今天|今日|昨天|前天|今早|昨天早上|上周|这周|本周|"
+    r"现在|目前|最近|今天|今日|昨天|前天|昨晚|昨天晚上|今晚|今夜|"
+    r"今晨|今早|今天早上|今天上午|今天中午|今天下午|今天晚上|"
+    r"昨天早上|刚才|刚刚|刚|上周|这周|本周|"
     r"周[一二三四五六日天]|礼拜[一二三四五六日天]?|"
-    r"(?:[0-9一二两三四五六七八九十]+)\s*天前)(?:才|就)?开始"
+    # 第186轮 [3]：时间词后允许「刚/才/就」副词再接服药动词
+    r"(?:[0-9一二两三四五六七八九十]+)\s*天前)(?:才|就|刚)?开始"
     r"(?:吃(?!饭|菜|东西|水果|零食|早餐|午餐|晚餐|汤|粥|面)"
     r"|服用|口服)(?:了)?"
     # 产后续用（与 triage 口径一致）：否定/食物宾语不算
@@ -2079,10 +2135,15 @@ _RESTART_USE_SUFFIX = re.compile(
     r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
     r"奶|粉)|服用|口服|用)(?:上|着)?(?:了)?"
     # 「昨天吃上了/昨天才开始吃」（第一百二十四轮 [1]）
-    r"|(?:今天|今日|昨天|前天|今早|昨天早上|上周|这周|本周|"
+    # 第186轮 [3]：补 昨晚/今天晚上/今天早上/刚才/刚刚/刚 等近期时间词，
+    # 时间词后可接 刚/才/就 副词（今晚刚吃了一片、刚才吃了一片）
+    r"|(?:今天|今日|昨天|前天|昨晚|昨天晚上|今晚|今夜|今晨|今早|"
+    r"今天早上|今天上午|今天中午|今天下午|今天晚上|昨天早上|"
+    r"刚才|刚刚|刚|上周|这周|本周|"
     r"周[一二三四五六日天]|礼拜[一二三四五六日天]?|"
-    r"(?:[0-9一二两三四五六七八九十]+)\s*天前)(?:才|就)?"
-    r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面)"
+    r"(?:[0-9一二两三四五六七八九十]+)\s*天前)(?:才|就|刚)?"
+    r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
+    r"零|点|些|口|(?:两|几|一|半)[口块碗])"
     r"|服用|口服)(?:上了|了)"
     # 「我以前吃华法林，现在也吃/也在吃/目前也吃着」（第一百一十七
     # 轮 [1]）
@@ -2135,6 +2196,12 @@ def _restart_tail_is_other(tail: str, alias_lower: str) -> bool:
     tail = re.sub(
         r"(?:起来|下去|上来|下来|上去|上|下)$", "", tail
     ).strip()
+    if tail in (
+        "饭", "菜", "汤", "粥", "面", "奶", "肉", "鱼", "果", "茶",
+        "酒", "水", "早餐", "午餐", "晚餐", "零食",
+    ):
+        # 第186轮复核 [2]：吃了饭/吃了菜这类食物单字宾语不是本药续用
+        return True
     if len(tail) < 2:
         # 剥离剂量后只剩「半/了/用」等动词残留：是本药续用
         # （第一百五十轮 [2]）
@@ -3556,6 +3623,25 @@ def _patient_self_mentioned(clause: str) -> bool:
         "",
         clause.lower(),
     )
+    # 第186轮 [22]：I'm/I've worried|concerned 只有在谈论家属（he/she/
+    # my father…）时才是家属发问框架；谈论自己用药（my warfarin dose）
+    # 是患者本人语境，不能被负向前瞻整句丢弃
+    worry_frame = re.search(
+        r"(?:^|[\s,;])i\s*'?(?:m|ve)\b"
+        r"(?:\s+(?:also|still|just|really|currently|now|been))*\s+"
+        r"(?:worried|concerned)\b([^.;!?]*)",
+        english,
+    )
+    if worry_frame is not None:
+        worry_tail = worry_frame.group(1)
+        if not re.search(
+            r"\b(?:he|she|him|her|his|hers|they|them|their|"
+            r"father|mother|mom|mum|dad|husband|wife|son|daughter|"
+            r"grandma|grandpa|grandmother|grandfather|parents|"
+            r"brother|sister|child|kid|baby)\b|'s\b",
+            worry_tail,
+        ):
+            return True
     if re.search(
         r"(?:(?:^|[\s,;])i\s*'?(?:m|ve)\b"
         # 第183轮 [8]：允许 i 与动词间的 also/still/currently 等副词

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """第一百一十七轮审查修复的回归测试。"""
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -375,27 +376,34 @@ def test_deleted_other_source_reminder_restored(tmp_path):
 # ---------------------------------------------------------------- [10]
 def test_visit_date_change_respects_reminder_tombstone(tmp_path):
     # 改复诊日期不能复活用户删除过的提醒（第一百一十七轮 [10]）
+    # 日期改为相对未来日期：固定日期随日历过期后
+    # update_visit_record 的空白 visit_date 默认今天会晚于旧日期
+    today = datetime.now().date()
+    visit_day = (today - timedelta(days=3)).isoformat()
+    plan_day = (today + timedelta(days=5)).isoformat()
+    appt_day = (today + timedelta(days=10)).isoformat()
+    due_day = (today + timedelta(days=9)).isoformat()
     store = _store(tmp_path, "s10")
     try:
         store._now = lambda: CREATED
         store.save_profile("妈妈", {})
         forged = {
             "visit_records": [
-                {"id": 10, "profile": "妈妈", "visit_date": "2026-11-01",
-                 "diagnosis": "高血压", "next_followup_date": "2026-12-01",
+                {"id": 10, "profile": "妈妈", "visit_date": visit_day,
+                 "diagnosis": "高血压", "next_followup_date": plan_day,
                  "followup_appointment_id": 0,
                  "followup_reminder_id": 0},
             ],
             "appointments": [
                 {"id": 30, "profile": "妈妈", "title": "复诊：高血压",
-                 "scheduled_at": "2026-12-16T09:00", "status": "upcoming",
+                 "scheduled_at": f"{appt_day}T09:00", "status": "upcoming",
                  "owner_visit_id": 10,
                  "note": "由就诊记录 #10 自动创建",
                  "created_at": CREATED, "updated_at": CREATED},
             ],
             "reminders": [
                 {"id": 40, "profile": "妈妈", "title": "复诊：高血压",
-                 "due_at": "2026-12-15", "note": "复诊",
+                 "due_at": due_day, "note": "复诊",
                  "appointment_id": 30, "done": 0,
                  "created_at": CREATED, "updated_at": CREATED},
             ],
@@ -406,7 +414,7 @@ def test_visit_date_change_respects_reminder_tombstone(tmp_path):
         reminder = store.list_reminders(False, "妈妈")[0]
         store.delete_reminder(int(reminder["id"]))
         store.update_visit_record(
-            vid, "妈妈", next_followup_date="2026-12-16"
+            vid, "妈妈", next_followup_date=appt_day
         )
         assert store.list_reminders(False, "妈妈") == []
         visit_row = store.get_visit_record(vid)
