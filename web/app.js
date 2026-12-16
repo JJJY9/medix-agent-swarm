@@ -3309,7 +3309,12 @@ function makeFailureRetry(wrap, retry, label = '重试本次会诊') {
   button.className = 'failure-action';
   button.textContent = label;
   button.addEventListener('click', async () => {
-    if (busy || sendInFlight || retryReconcileInFlight) return;
+    // 第182轮 [6]：历史会话读取在途或新建会诊在途时同样不能开始重试对账，
+    // 否则重试回调与新会话渲染并发，旧患者主诉会落到新会话/新档案
+    if (
+      busy || sendInFlight || retryReconcileInFlight
+      || sessionOpenInFlight || creatingSessionPromise
+    ) return;
     button.disabled = true;
     // 恢复等待期间用户可能切换/新建/删除会话：旧问题不能发到当前会话
     const retrySession = sessionId;
@@ -3340,12 +3345,14 @@ function makeFailureRetry(wrap, retry, label = '重试本次会诊') {
       setVitals('warn', '档案已切换，请确认后再提交');
       return;
     }
-    if (sessionId !== retrySession || openSessionSeq !== retrySeq) {
+    if (
+      sessionId !== retrySession || openSessionSeq !== retrySeq
+      || sessionOpenInFlight || creatingSessionPromise
+    ) {
       // 会话已切换：把旧问题放回输入框，而不是写进另一位患者名下；
-      // 第180轮 [14]：用脱离态文本（同深链接管分支），saveDraft 不会
-      // 把旧会话问题写成当前会话的持久化草稿；等待期间的新输入合并
-      // 保留而不是被覆盖（第180轮复核 [9]）。原会话已被删除
-      // （sessionId 为空）时按无归属草稿落盘，刷新后仍能恢复主诉
+      // 原会话已被删除（sessionId 为空）时按脱离态/无归属草稿落盘，
+      // 刷新后仍能恢复主诉（第180轮 [14]）。等待期间的新输入合并
+      // 保留而不是被覆盖（第180轮复核 [9]）
       const pendingDraft = String(els.input.value || '');
       let restoredText = retry.question;
       if (pendingDraft.trim() && pendingDraft !== retry.question) {
@@ -3362,16 +3369,35 @@ function makeFailureRetry(wrap, retry, label = '重试本次会诊') {
         restoredText = restoredText.slice(0, 2000);
         setVitals('warn', '输入内容超过 2000 字，已截断，请确认后发送');
       }
-      els.input.value = restoredText;
-      detachedComposerText = restoredText;
-      autoGrow();
       if (!sessionId) {
+        els.input.value = restoredText;
+        detachedComposerText = restoredText;
+        autoGrow();
         detachInflightOwnerForDeletedSession();
         persistDeletedTakeoverDraft(true);
-      } else {
-        saveDraft();
+        preserveDraftProfile(retry.profile, retry.question);
+        setVitals('warn', '会话已切换，旧问题已放回输入框');
+        return;
+      }
+      // 第182轮 [6]：切到另一位患者的会话时按带基线归属的普通草稿
+      // 放回输入框：同步写 DRAFT_KEY/DRAFT_PROFILE 为原档案，编辑后
+      // 归属也不会翻新成当前档案，跨档案发送守卫持续拦截
+      els.input.value = restoredText;
+      detachedComposerText = '';
+      autoGrow();
+      try {
+        const ownerProfile = resolveProfileAliasName(
+          retry.profile || ''
+        );
+        safeSessionSet(DRAFT_KEY, restoredText);
+        safeSessionSet(DRAFT_OWNER_KEY, retrySession || sessionId || '');
+        safeSessionSet(DRAFT_PROFILE_KEY, ownerProfile);
+        draftProfileMemory = ownerProfile || null;
+      } catch {
+        // 隐私模式忽略
       }
       preserveDraftProfile(retry.profile, retry.question);
+      saveDraft();
       setVitals('warn', '会话已切换，旧问题已放回输入框');
       return;
     }
@@ -23616,6 +23642,15 @@ function setProfiles(profiles) {
   for (const profile of profiles || []) {
     if (profile && profile.name) profilesCache[profile.name] = profile;
   }
+  // 第182轮复核 [11][12]：真实档案名集合与缓存原子同步（避免改名
+  // await 窗口内旧名仍被当作真实档案），旧名被新档案复用时旧别名
+  // 立即作废，防止新档案之后再消失时把用户解析到改名前那位患者
+  realProfileNames.clear();
+  for (const profileName of Object.keys(profilesCache)) {
+    const key = String(profileName);
+    realProfileNames.add(key);
+    if (profileAliasPairs[key]) delete profileAliasPairs[key];
+  }
 }
 
 async function fetchProfiles() {
@@ -23793,6 +23828,9 @@ async function fetchUsedProfileNames() {
       realProfileNames.clear();
       for (const profileName of Object.keys(readProfiles())) {
         realProfileNames.add(String(profileName));
+        if (profileAliasPairs[String(profileName)]) {
+          delete profileAliasPairs[String(profileName)];
+        }
       }
     }
     if (namesRes.ok) {
@@ -23838,6 +23876,9 @@ function refreshProfileOptions(selected = undefined) {
   realProfileNames.clear();
   for (const profileName of Object.keys(profiles)) {
     realProfileNames.add(String(profileName));
+    if (profileAliasPairs[String(profileName)]) {
+      delete profileAliasPairs[String(profileName)];
+    }
   }
   let desired = selected;
   if (desired === undefined && pendingRenamedProfile) {
@@ -24267,8 +24308,15 @@ async function applySelectedProfile() {
     profileSelectionSeq += 1;
   }
 
-  setActiveProfile(name);
-  if (name && readProfiles()[name]) {
+  // 第182轮 [15]：等待会话创建/断开期间目标档案可能被改名：按别名
+  // 与最新档案列表解析到当前名字，不能拿旧名清空档案选择与补充信息
+  const resolvedName = (
+    name && !readProfiles()[name]
+      ? resolveProfileAliasName(name)
+      : name
+  );
+  setActiveProfile(resolvedName);
+  if (resolvedName && readProfiles()[resolvedName]) {
     // 第180轮 [15]：等待会话创建/断开期间用户若编辑过补充信息，
     // 不能再重放档案旧快照把编辑覆盖（并写回存储）；表单与 await
     // 前应用内容一致时才重放
@@ -24277,9 +24325,9 @@ async function applySelectedProfile() {
       || JSON.stringify(readPatientContext())
         === appliedContextSnapshot
     ) {
-      applyPatientContext(readProfiles()[name].context || {});
+      applyPatientContext(readProfiles()[resolvedName].context || {});
     }
-    els.profileSelect.value = name;
+    els.profileSelect.value = resolvedName;
   } else if (
     // 第180轮复核 [10]：清空档案/档案不存在分支同样遵守快照守卫，
     // 等待期间用户新填写的补充信息不能被 await 后的清空覆盖
