@@ -656,12 +656,34 @@ def test_ipv6_aggregate_backoff_releases_gate_before_sleep(
 
     monkeypatch.setattr(api_server, "_auth_compare_enter", spy_enter)
     monkeypatch.setattr(api_server, "_auth_compare_exit", spy_exit)
-    monkeypatch.setattr(api_server.asyncio, "sleep", fake_sleep)
+    # 第181轮复核 [CI]：只替换认证睡眠包装 _auth_sleep，不替换全局
+    # asyncio.sleep（会打乱 TestClient 事件循环内部等待）；第181轮起
+    # 退避后同来源有冷却，4 次退避请求各用 /64 内不同来源地址，避免
+    # 无时间推进的假睡眠在冷却等待上空转
+    monkeypatch.setattr(api_server, "_auth_sleep", fake_sleep)
     client = TestClient(
         api_server.app,
         base_url="http://[2001:db8:1::1]",
         client=("2001:db8:1::5", 50000),
     )
+    backoff_clients = [
+        client,
+        TestClient(
+            api_server.app,
+            base_url="http://[2001:db8:1::1]",
+            client=("2001:db8:1::7", 50007),
+        ),
+        TestClient(
+            api_server.app,
+            base_url="http://[2001:db8:1::1]",
+            client=("2001:db8:1::8", 50008),
+        ),
+        TestClient(
+            api_server.app,
+            base_url="http://[2001:db8:1::1]",
+            client=("2001:db8:1::9", 50009),
+        ),
+    ]
     neighbor = TestClient(
         api_server.app,
         base_url="http://[2001:db8:1::2]",
@@ -673,9 +695,16 @@ def test_ipv6_aggregate_backoff_releases_gate_before_sleep(
                 "/api/sessions",
                 headers={"X-Medix-Token": "bad-guess"},
             ).status_code
-            for _ in range(104)
+            for _ in range(100)
         ]
-        assert codes[:100] == [401] * 100
+        assert codes == [401] * 100
+        for backoff_client in backoff_clients:
+            codes.append(
+                backoff_client.get(
+                    "/api/sessions",
+                    headers={"X-Medix-Token": "bad-guess"},
+                ).status_code
+            )
         assert codes[100:] == [429] * 4
         sleeps = [
             index for index, event in enumerate(events)
@@ -694,7 +723,8 @@ def test_ipv6_aggregate_backoff_releases_gate_before_sleep(
         assert response.status_code == 200, response.text
     finally:
         api_server._known_token_proofs.clear()
-        client.close()
+        for backoff_client in backoff_clients:
+            backoff_client.close()
         neighbor.close()
         store.close()
 
@@ -906,11 +936,13 @@ def test_child_receiver_result_complement_negation(prefix):
     ) == [], prefix
 
 
-def test_legacy_reschedule_marker_survives_same_day_time_edit(
+def test_legacy_reschedule_marker_same_day_edit_keeps_tombstone(
     client_and_store,
 ):
-    # 第180轮复核 [3]：旧版「1」跨日改期事实迁移到 JSON 后仍保留，
-    # 升级后同日只改时间仍能识别旧计划墓碑并重建提醒
+    # 第181轮 [17] 更新契约：旧版「1」在任何 scheduled_at 变更（含
+    # 同日只改时间）都会写入，不能证明跨日；迁移保留 legacy 标记供
+    # 旧 CSV 导入墓碑兜底（第181轮复核 [3]），但判定以精确的
+    # last_previous 为准，同日只改时间不复活已删提醒
     client, store = client_and_store
     store._now = lambda: T
     store.save_profile("妈妈", {"age": "60"})
@@ -947,8 +979,11 @@ def test_legacy_reschedule_marker_survives_same_day_time_edit(
         f"/api/appointments/{aid}",
         json={"scheduled_at": d2 + "T10:00"},
     ).status_code == 200
-    marker = store.get_app_state(f"appointment_rescheduled_{aid}")
-    assert json.loads(marker).get("legacy_day_changed") is True
+    marker = json.loads(
+        store.get_app_state(f"appointment_rescheduled_{aid}")
+    )
+    assert marker.get("last_previous") == d2
+    assert marker.get("legacy_day_changed") is True
     assert client.patch(
         f"/api/appointments/{aid}", json={"status": "cancelled"}
     ).status_code == 200
@@ -958,8 +993,8 @@ def test_legacy_reschedule_marker_survives_same_day_time_edit(
     pending = [
         r for r in store.list_reminders(False) if not r.get("done")
     ]
-    assert len(pending) == 1, pending
-    assert store.get_app_state(f"reminder_deleted_{aid}") == ""
+    assert pending == [], pending
+    assert store.get_app_state(f"reminder_deleted_{aid}")
 
 
 def test_reschedule_history_cumulative_same_day_edit_keeps_tombstone(

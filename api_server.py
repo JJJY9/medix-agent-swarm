@@ -1981,6 +1981,31 @@ def _ipv6_source_budget_limiter(global_limiter=None):
         except AttributeError:
             pass
     return budget
+#: 第181轮 [6]：单个追加来源最多向「本机代理轮换总预算」贡献的失败数：
+#: 单个 IPv6 /64 聚合桶（100 次失败）不能独占整份轮换预算，把其它
+#: 前缀正确令牌的首次请求 429；多源轮换（伪造不同 IPv4）仍受总预算约束
+_AUTH_ROTATION_SOURCE_BUDGET_LIMIT = 10
+
+
+def _rotation_source_budget_limiter(loopback_limiter=None):
+    limiter_obj = (
+        loopback_limiter
+        if loopback_limiter is not None
+        else auth_failure_limiter_loopback
+    )
+    budget = getattr(limiter_obj, "_rotation_source_budget", None)
+    if budget is None:
+        global_limit = getattr(limiter_obj, "limit", 0) or 0
+        budget_limit = max(
+            _AUTH_ROTATION_SOURCE_BUDGET_LIMIT,
+            int(math.ceil(global_limit / 10.0)),
+        )
+        budget = SlidingWindowLimiter(budget_limit, window=300)
+        try:
+            limiter_obj._rotation_source_budget = budget
+        except AttributeError:
+            pass
+    return budget
 #: 无法证明客户端地址时的令牌比较闸门：同一键用互斥锁真正串行，
 #: 并发请求不能并行比较令牌；排队过深直接拒绝，避免锁被当 DoS 放大器
 _AUTH_COMPARE_GATE_SECONDS = 0.2
@@ -2036,6 +2061,13 @@ def _remember_token_proof(request: Request) -> None:
             _known_token_proofs.popitem(last=False)
 
 
+async def _auth_sleep(seconds):
+    # 第181轮复核 [CI]：认证闸门/退避统一睡眠入口。测试替换本函数即可
+    # 观察睡眠时序，不必替换全局 asyncio.sleep（那会打乱 TestClient
+    # 所在事件循环的内部等待，Linux Python 3.12 上空转刷出千万次调用）
+    await asyncio.sleep(seconds)
+
+
 async def _auth_compare_enter(key: str, source: str = ""):
     """进入同键比较闸门；排队过深返回 None（调用方回 429）。"""
     loop = asyncio.get_running_loop()
@@ -2073,27 +2105,43 @@ async def _auth_compare_enter(key: str, source: str = ""):
                 sources.pop(source, None)
 
     try:
-        await gate["lock"].acquire()
-        acquired = True
-        # 与上一次比较至少间隔 0.2 秒；长时间空闲后的单个请求无需
-        # 等待（round51 语义），并发/连续猜解被真正限速
-        last = gate.get("last")
-        if last is not None:
-            delay = _AUTH_COMPARE_GATE_SECONDS - (
-                time.monotonic() - last
-            )
-            if delay > 0:
-                try:
-                    await asyncio.sleep(delay)
-                except BaseException:
-                    # 客户端断开/任务取消时 sleep 会被取消：锁已获得，
-                    # 必须释放，否则该来源键的后续请求会永久排队。
-                    # 来源槽位由外层 except 统一释放一次，这里不能
-                    # 重复释放（否则单源 32 槽上限会被绕过）
-                    gate["lock"].release()
-                    acquired = False
-                    raise
-        return handle
+        while True:
+            await gate["lock"].acquire()
+            acquired = True
+            # 第181轮 [13] 及复核 [4]：聚合桶退避冷却按「触发退避的
+            # 来源」记账，只延后同一攻击来源的下一次比较；等待在锁外
+            # 进行，避免持锁睡眠阻塞同 /64 其它来源（例如持正确令牌
+            # 但尚无凭证的新设备）
+            if source:
+                cooldowns = gate.get("cooldowns") or {}
+                cooldown_until = cooldowns.get(source)
+                if cooldown_until is not None:
+                    cooldown_delay = cooldown_until - time.monotonic()
+                    if cooldown_delay > 0:
+                        gate["lock"].release()
+                        acquired = False
+                        await _auth_sleep(cooldown_delay)
+                        continue
+                    cooldowns.pop(source, None)
+            # 与上一次比较至少间隔 0.2 秒；长时间空闲后的单个请求无需
+            # 等待（round51 语义），并发/连续猜解被真正限速
+            last = gate.get("last")
+            if last is not None:
+                delay = _AUTH_COMPARE_GATE_SECONDS - (
+                    time.monotonic() - last
+                )
+                if delay > 0:
+                    try:
+                        await _auth_sleep(delay)
+                    except BaseException:
+                        # 客户端断开/任务取消时 sleep 会被取消：锁已获得，
+                        # 必须释放，否则该来源键的后续请求会永久排队。
+                        # 来源槽位由外层 except 统一释放一次，这里不能
+                        # 重复释放（否则单源 32 槽上限会被绕过）
+                        gate["lock"].release()
+                        acquired = False
+                        raise
+            return handle
     except BaseException:
         if acquired:
             try:
@@ -2119,7 +2167,24 @@ def _auth_compare_exit(handle) -> None:
     try:
         gate["lock"].release()
     finally:
-        gate["last"] = time.monotonic()
+        released_at = time.monotonic()
+        gate["last"] = released_at
+        if (
+            isinstance(handle, dict)
+            and handle.get("cooldown")
+            and source
+        ):
+            # 第181轮 [13] 及复核 [4]：退避模式下的比较结束后只推进
+            # 该来源的冷却时间，下次比较在闸门内等待冷却结束
+            cooldowns = gate.setdefault("cooldowns", {})
+            for stale_source in [
+                key for key, until in cooldowns.items()
+                if until <= released_at
+            ]:
+                cooldowns.pop(stale_source, None)
+            if len(cooldowns) >= 256 and source not in cooldowns:
+                cooldowns.clear()
+            cooldowns[source] = released_at + float(handle["cooldown"])
         if source:
             with _auth_compare_gates_lock:
                 sources = gate.get("sources") or {}
@@ -3547,9 +3612,11 @@ async def require_access_token(request: Request, call_next):
                     ))
                 if not known_token:
                     gate_key = prelock_key
-                    gate_source = _peer_key(_bucket_address(
+                    # 第181轮 [12]：单源槽位按真实单个客户端地址计，不合并
+                    # IPv6 /64——同前缀内一台设备 32 并发不能 429 另一台
+                    gate_source = _peer_key(
                         request.client.host if request.client else ""
-                    ))
+                    )
                     gate_handle = await _auth_compare_enter(
                         prelock_key,
                         source=gate_source,
@@ -3654,6 +3721,32 @@ async def require_access_token(request: Request, call_next):
                             )
                         },
                     ))
+                # 第181轮复核 [7]：单源同时受 10 次硬上限约束——IPv6 /64
+                # 聚合桶本身允许 100 次失败，若不在此预检拦截，伪造多个
+                # /64 前缀可利用单源上限绕过轮换总预算（412 次才 429）
+                rotation_source_key = (
+                    f"rotation-src:{rotation_key}:"
+                    f"ip:{_bucket_address(appended_address)}"
+                )
+                source_blocked, source_retry = (
+                    _rotation_source_budget_limiter().is_blocked(
+                        rotation_source_key
+                    )
+                )
+                if source_blocked:
+                    return add_security_headers(JSONResponse(
+                        status_code=429,
+                        content={
+                            "detail": "访问令牌错误次数过多，请稍后再试。",
+                            "code": "auth_rate_limited",
+                            "retry_after": round(source_retry, 1),
+                        },
+                        headers={
+                            "Retry-After": str(
+                                max(1, math.ceil(source_retry))
+                            )
+                        },
+                    ))
             prelock_key = f"ip:{_bucket_address(appended_address)}"
             if _is_ipv6_aggregate_key(prelock_key):
                 global_blocked, global_retry = (
@@ -3675,9 +3768,8 @@ async def require_access_token(request: Request, call_next):
                     ))
                 if not known_token:
                     gate_key = prelock_key
-                    gate_source = _peer_key(
-                        _bucket_address(appended_address)
-                    )
+                    # 第181轮 [12]：单源槽位按单个客户端地址计，不按 /64
+                    gate_source = _peer_key(appended_address)
                     gate_handle = await _auth_compare_enter(
                         prelock_key,
                         source=gate_source,
@@ -3854,7 +3946,8 @@ async def require_access_token(request: Request, call_next):
                         # 用同一闸门键/来源重新进入再执行令牌比较
                         _auth_compare_exit(gate_handle)
                         gate_handle = None
-                        await asyncio.sleep(min(pre_retry, 5.0))
+                        backoff_seconds = min(pre_retry, 5.0)
+                        await _auth_sleep(backoff_seconds)
                         gate_handle = await _auth_compare_enter(
                             gate_key or loopback_bucket_key,
                             source=gate_source,
@@ -3869,6 +3962,11 @@ async def require_access_token(request: Request, call_next):
                                 },
                                 headers={"Retry-After": "1"},
                             ))
+                        if isinstance(gate_handle, dict):
+                            # 第181轮 [13]：本次比较结束后把闸门下轮可比较
+                            # 时间推进 backoff 秒，并发/后续重入请求在闸门
+                            # 内等待该冷却时间，不能并行睡醒后继续 5 次/秒
+                            gate_handle["cooldown"] = backoff_seconds
                         global_retry = _auth_global_budget_retry(
                             request
                         )
@@ -3884,7 +3982,7 @@ async def require_access_token(request: Request, call_next):
                         # 退避结束直接 429，不再执行令牌比较
                         _auth_compare_exit(gate_handle)
                         gate_handle = None
-                        await asyncio.sleep(min(pre_retry, 5.0))
+                        await _auth_sleep(min(pre_retry, 5.0))
                         return add_security_headers(JSONResponse(
                             status_code=429,
                             content={
@@ -4108,9 +4206,18 @@ async def require_access_token(request: Request, call_next):
                     if rotation_budget_key:
                         # 第178轮 [5]：本机代理追加地址的跨地址总失败预算
                         # （100 次/5 分钟）；轮换伪造 XFF 不能无限开新桶
-                        auth_failure_limiter_loopback.check(
-                            rotation_budget_key
+                        # 第181轮 [6]：单源贡献上限，避免单个 IPv6 /64
+                        # 聚合桶打满共享轮换预算 429 其它前缀正确令牌
+                        rotation_source_ok, _ = (
+                            _rotation_source_budget_limiter().check(
+                                f"rotation-src:{rotation_budget_key}:"
+                                f"ip:{_bucket_address(appended_address)}"
+                            )
                         )
+                        if rotation_source_ok:
+                            auth_failure_limiter_loopback.check(
+                                rotation_budget_key
+                            )
                 return add_security_headers(JSONResponse(
                     status_code=401,
                     content={"detail": "需要访问令牌", "code": "auth_required"},
@@ -8514,29 +8621,20 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
                     )
                 except Exception:
                     resched_raw = ""
-                resched_last = ""
-                resched_previous = set()
-                if resched_raw and resched_raw != "1":
-                    try:
-                        resched_data = json.loads(resched_raw)
-                    except (TypeError, ValueError):
-                        resched_data = None
-                    if isinstance(resched_data, dict):
-                        resched_last = str(
-                            resched_data.get("last") or ""
-                        )
-                        resched_previous = {
-                            str(day)[:10]
-                            for day in (resched_data.get("previous") or [])
-                            if day
-                        }
-                # 只有本次改期确实跨日（改期前计划日与当前计划日不同）
-                # 才是「旧计划墓碑」：同日只改时间不能复活用户已删除
-                # 的提醒（第一百七十九轮复核 [9]）
-                plan_day_changed = any(
-                    day != current_plan_day for day in resched_previous
+                # 第181轮 [10]：与 session_store.update_appointment 共用
+                # 判定——旧版 "1"/legacy_day_changed 仅缺 last_previous
+                # 时兜底；同日只改时间不复活用户已删除的提醒
+                from memory.session_store import _reschedule_tomb_decision
+
+                (
+                    _has_resched,
+                    plan_day_changed,
+                    resched_last,
+                    _resched_previous,
+                ) = _reschedule_tomb_decision(
+                    resched_raw, current_plan_day
                 )
-                if resched_raw and plan_day_changed and (
+                if _has_resched and plan_day_changed and (
                     not resched_last
                     or not deleted_marker
                     or deleted_marker < resched_last

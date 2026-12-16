@@ -352,23 +352,26 @@ def test_minute_precision_resave_does_not_rearm_reminder(store):
     from api_server import _schedule_followup_sync
 
     store.save_profile("妈妈", {"sex": "女"})
+    # 第181轮：固定日期随日历平移，避免过期后 _schedule_followup_sync 拒建
+    day = _shift_fixed_dates("2026-12-15")
     visit = store.add_visit_record(
-        "妈妈", visit_date="2026-10-01", diagnosis="高血压",
-        next_followup_date="2026-12-15",
+        "妈妈", visit_date=_shift_fixed_dates("2026-10-01"),
+        diagnosis="高血压",
+        next_followup_date=day,
     )
     first = _schedule_followup_sync(store, visit["id"])
     appointment_id = first["appointment"]["id"]
     reminder_id = first["reminder"]["id"]
     with store._lock, store._conn:
         store._conn.execute(
-            "UPDATE appointments SET scheduled_at = '2026-12-15T09:00:00'"
+            "UPDATE appointments SET scheduled_at = ?"
             " WHERE id = ?",
-            (appointment_id,),
+            (day + "T09:00:00", appointment_id),
         )
     store.complete_reminder(reminder_id)
     store.update_appointment_partial(
         appointment_id, title="复诊：改名",
-        scheduled_at="2026-12-15T09:00",
+        scheduled_at=day + "T09:00",
     )
     pending = [
         item for item in store.list_reminders(True)

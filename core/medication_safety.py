@@ -1530,6 +1530,14 @@ _INTENT_TOPIC_FOOD_RE = re.compile(
     r"奶茶|饮料|饭(?!后|前|店|量)|菜(?!刀|市场)|水果|零食|"
     r"牛奶|豆浆|肉(?!眼)|海鲜|辣条|冷饮|冰淇淋|蛋糕|糖(?!尿))\s*$"
 )
+#: 第181轮复核 [5]：意图词后的直接宾语是生活行为/非药物事项时，
+#: 「以前没吃过布洛芬，现在可以怀孕吗」不是在拟用布洛芬
+_INTENT_OTHER_ACTIVITY_RE = re.compile(
+    r"^(?:怀孕|备孕|要孩子|生孩子|生宝宝|打疫苗|疫苗|喂奶|哺乳|"
+    r"运动|锻炼|健身|跑步|游泳|跳绳|打球|减肥|节食|熬夜|喝酒|"
+    r"饮酒|手术|拔牙|体检|检查|献血|开车|驾驶|坐飞机|旅行|出差|"
+    r"柚子|西柚|葡萄柚)"
+)
 
 
 def _intent_topic_target(text: str, alias_lower: str) -> bool:
@@ -1572,6 +1580,8 @@ def _intent_targets_other(text: str, alias_lower: str) -> bool:
     ):
         return True
     if _INTENT_OTHER_TARGET_RE.match(after) is not None:
+        return True
+    if _INTENT_OTHER_ACTIVITY_RE.match(after) is not None:
         return True
     before_seg = re.split(
         r"[；;，,。.！!？?\n]", source[:match.start()]
@@ -2526,7 +2536,11 @@ def _alias_matches(text: str, alias: str) -> bool:
                         )
                     )
                 )
-                or _PAST_USE_PREFIX.search(prefix)
+                # 第181轮 [9]：「以前没吃过」是否认未用药而非既往用药
+                or (
+                    _PAST_USE_PREFIX.search(prefix)
+                    and not _negated_use_prefix_matches(prefix)
+                )
                 or _PAST_USE_PREFIX_EN.search(prefix)
                 # 英文否定用药带近期时长（I have not taken warfarin
                 # for 3 days/since yesterday）仍按在用处理
@@ -2656,6 +2670,9 @@ def _alias_matches(text: str, alias: str) -> bool:
             )
             or (
                 _PAST_USE_PREFIX.search(prefix)
+                # 第181轮 [9]：「以前没吃过布洛芬，现在能吃吗」是对未用药
+                # 的否认 + 拟用询问，不是既往用药；与相邻否定分支同口径
+                and not _negated_use_prefix_matches(prefix)
                 and not (
                     (
                         _DOSE_CHANGE_CONTINUATION.search(prefix)
@@ -2959,7 +2976,10 @@ _CHILD_RELATIVE_RE = re.compile(
 #: 家属自身用药整句丢弃；否定受益与家属称谓宾语不算患儿服药
 #: （第一百七十七轮 [5]、复核 [2][12]）
 _CHILD_PATIENT_RECEIVER_RE = re.compile(
-    r"(?<!没)(?<!没有)(?<!不)(?<!别)(?<!未)"
+    # 第181轮 [8]：单字「不」否定改在 _search_child_patient_receiver 中
+    # 按「裸双否定（不得不/不能不/不会不/不敢不/不可不/不是不）放行」
+    # 判断，原定长 (?<!不) 会把「不得不给他/不能不喂孩子」直接挡掉
+    r"(?<!没)(?<!没有)(?<!别)(?<!未)"
     # 两字及以上否定前缀同样是「否定受益」（第一百七十八轮 [7][10]）
     r"(?<!不能)(?<!不要)(?<!不可)(?<!不可以)(?<!不准)(?<!不许)"
     r"(?<!禁止)(?<!拒绝)(?<!没法)(?<!无法)(?<!不会)(?<!不肯)"
@@ -2995,10 +3015,22 @@ _CHILD_RECEIVER_NEG_PREFIX_RE = re.compile(
 )
 
 
+#: 第181轮 [8]：紧邻受益动词的单字「不」只有在裸双否定（不得不/
+#: 不能不/不会不/不敢不/不可不/不是不/并非不）结尾时才不算否定受益
+_CHILD_RECEIVER_DOUBLE_NEG_RE = re.compile(
+    r"(?:不得不|不能不|不会不|不敢不|不可不|不是不|并非不)$"
+)
+
+
 def _search_child_patient_receiver(text: str):
     """找到患儿受益动词，且其前没有整段否定短语。"""
     for match in _CHILD_PATIENT_RECEIVER_RE.finditer(text):
-        if _CHILD_RECEIVER_NEG_PREFIX_RE.search(text[:match.start()]):
+        before = text[:match.start()]
+        if before.endswith("不") and not (
+            _CHILD_RECEIVER_DOUBLE_NEG_RE.search(before)
+        ):
+            continue
+        if _CHILD_RECEIVER_NEG_PREFIX_RE.search(before):
             continue
         return match
     return None
