@@ -9036,6 +9036,32 @@ class SessionStore:
                 return False
             return False
 
+        def _backup_expects_open_terminal() -> bool:
+            """备份行本身是否为非终态（待办/在用/待就诊）。
+
+            第183轮复核 [8]：本地终态豁免只适用于备份行原本是非终态、
+            本地演进为终态的情形；备份行本身已终态且终态列取值不同
+            （不同停药日期/原因，取消 vs 完成）时不能跳过比对。
+            """
+            if tail_where is None or not backup_tails:
+                return False
+            expected = backup_tails.get(raw_id)
+            if expected is None:
+                return False
+            tail_columns = IMPORT_TAIL_COLUMNS.get(table) or ()
+            try:
+                if table == "reminders" and "done" in tail_columns:
+                    return expected[tail_columns.index("done")] == "0"
+                if table == "medications" and "active" in tail_columns:
+                    return expected[tail_columns.index("active")] == "1"
+                if table == "appointments" and "status" in tail_columns:
+                    return (
+                        expected[tail_columns.index("status")] == "upcoming"
+                    )
+            except (IndexError, TypeError):
+                return False
+            return False
+
         def _foreign_claim_blocked(candidate: int) -> bool:
             """跨来源候选是否应拒绝认领（继承备份的同一记录除外）。
 
@@ -11290,6 +11316,15 @@ class SessionStore:
                             is_group_last
                             and tail_where is not None
                             and not _tail_matches(sole)
+                            # 第183轮 [10]：本地已完成终态行（updated_at
+                            # 与 created_at 相同未刷新）是本行的完成版本，
+                            # 不再提前判歧义补插旧待办；复核 [8]：要求
+                            # 备份行本身是非终态，终态冲突仍按被删记录补插
+                            and not (
+                                _backup_expects_open_terminal()
+                                and _candidate_local_terminal(sole)
+                                and _tail_matches_except_terminal(sole)
+                            )
                             and (
                                 _tail_prefers_sibling(sole)
                                 or not _candidate_edited(sole)
@@ -11387,9 +11422,11 @@ class SessionStore:
                             # 时仍是本行的完成版本：仅当终态以外的尾
                             # 字段全部命中本备份行时才放行，否则按
                             # 被删记录补插（第一百二十二轮 [10]、
-                            # 第一百二十三轮 [4]）
+                            # 第一百二十三轮 [4]）；第183轮复核 [8]：
+                            # 备份行本身须为非终态
                             and not (
-                                _candidate_local_terminal(sole)
+                                _backup_expects_open_terminal()
+                                and _candidate_local_terminal(sole)
                                 and _tail_matches_except_terminal(sole)
                             )
                         ):
@@ -13208,6 +13245,19 @@ class SessionStore:
             soft_where is not None
             and raw_id <= 0
             and not _soft_matches(sole)
+            # 第183轮 [2]：就诊记录的内容（就诊日期/诊断等）可编辑：
+            # 单行身份组里被编辑过的存活行就是本备份行的版本，不能
+            # 因软字段变化按被删记录补插改前旧副本。复核 [4]：必须
+            # 有行级来源侧车证明该行正是本备份行（合成负键）创建，
+            # 另一份无 id 旧备份的同秒不同记录仍按被删记录补插
+            and not (
+                _candidate_edited(sole)
+                and _candidate_same_profile(sole)
+                and int(backup_group_size or 0) <= 1
+                and int(local_group_size or 0)
+                >= int(backup_group_size or 0)
+                and _row_raw_origin(sole) == raw_id
+            )
         ):
             # 无 id 备份行无法用内容确认归属：软字段对不上本行时按
             # 被删记录补插，不能把同秒另一条记录认领给本行
@@ -13294,10 +13344,12 @@ class SessionStore:
             and not _tail_matches(sole)
             and not _candidate_edited(sole)
             # 本地终态（done=1）不刷新 updated_at 时同样可能是本行
-            # 的完成版本：终态以外的尾字段须全部命中
-            # （第一百二十二轮 [10]、第一百二十三轮 [4]）
+            # 的完成版本：终态以外的尾字段须全部命中（第一百二十二轮
+            # [10]、第一百二十三轮 [4]）；备份行本身须为非终态
+            # （第183轮复核 [8]）
             and not (
-                _candidate_local_terminal(sole)
+                _backup_expects_open_terminal()
+                and _candidate_local_terminal(sole)
                 and _tail_matches_except_terminal(sole)
             )
         ):
@@ -16866,9 +16918,12 @@ class SessionStore:
                     raw_visit_key = _safe_db_id(raw.get("id"))
                     if raw_visit_key and new_visit_id:
                         visit_raw_local_map[raw_visit_key] = new_visit_id
+                    if new_visit_id:
+                        # 第183轮 [2]：无 id 行同样记录合成负键来源，
+                        # 重导时编辑过的存活行可按来源认领而不补插旧副本
                         self._record_import_row_origin(
                             "visit_records", new_visit_id, _import_origin_raw(raw)
-                    )
+                        )
                     if new_visit_id and (
                         mapped_followup_appointment_id
                         or raw_followup_reminder
@@ -23555,6 +23610,86 @@ class SessionStore:
                             " followup_reminder_id = 0 WHERE id = ?",
                             (int(appointment_id), completed_visit),
                         )
+            # 第183轮 [11]：自动复诊预约标记完成（或把已完成预约日期
+            # 更正为另一天）时把实际预约日同步回就诊复诊日；否则再次
+            # 「安排复诊」会因日期不一致忽略这条已完成预约，按就诊旧
+            # 日期新建第二条待就诊预约与提醒
+            if (
+                normalized["status"] == "completed"
+                and normalized["scheduled_at"]
+                and str(previous["scheduled_at"] or "")
+                != normalized["scheduled_at"]
+            ):
+                completed_sync_visit = self._appointment_owner_visit(
+                    previous["note"],
+                    previous["owner_visit_id"],
+                    normalized["profile"],
+                    normalized["scheduled_at"],
+                    check_date=False,
+                )
+                if not completed_sync_visit:
+                    linked_sync = self._conn.execute(
+                        "SELECT id FROM visit_records"
+                        " WHERE followup_appointment_id = ?",
+                        (int(appointment_id),),
+                    ).fetchone()
+                    if linked_sync is not None:
+                        completed_sync_visit = int(linked_sync["id"])
+                if completed_sync_visit:
+                    sync_row = self._conn.execute(
+                        "SELECT followup_appointment_id, visit_date,"
+                        " next_followup_date FROM visit_records"
+                        " WHERE id = ?",
+                        (int(completed_sync_visit),),
+                    ).fetchone()
+                    other_sync_link = self._conn.execute(
+                        "SELECT 1 FROM visit_records"
+                        " WHERE followup_appointment_id = ? AND id != ?"
+                        " LIMIT 1",
+                        (
+                            int(appointment_id),
+                            int(completed_sync_visit),
+                        ),
+                    ).fetchone()
+                    sync_day = str(
+                        normalized["scheduled_at"] or ""
+                    )[:10]
+                    prev_day = str(previous["scheduled_at"] or "")[:10]
+                    visit_day_sync = (
+                        str(sync_row["visit_date"] or "")[:10]
+                        if sync_row is not None else ""
+                    )
+                    if (
+                        sync_row is not None
+                        and other_sync_link is None
+                        and sync_day
+                        and not (visit_day_sync and sync_day < visit_day_sync)
+                    ):
+                        current_link = int(
+                            sync_row["followup_appointment_id"] or 0
+                        )
+                        visit_due = str(
+                            sync_row["next_followup_date"] or ""
+                        )[:10]
+                        # 只同步仍链接本预约的就诊，或复诊日恰为改前
+                        # 预约日的就诊（就诊已改到其它日期时不能覆盖）
+                        if current_link == int(appointment_id) or (
+                            current_link == 0
+                            and visit_due
+                            and prev_day
+                            and visit_due == prev_day
+                        ):
+                            self._conn.execute(
+                                "UPDATE visit_records SET"
+                                " next_followup_date = ?,"
+                                " followup_appointment_id = ?,"
+                                " followup_reminder_id = 0,"
+                                " updated_at = ? WHERE id = ?",
+                                (
+                                    sync_day, int(appointment_id),
+                                    now, int(completed_sync_visit),
+                                ),
+                            )
             # 自动复诊预约被改期后，把新日期同步回就诊记录：否则就诊
             # 仍显示旧日期，再次“安排复诊”会按旧日期新建第二条预约
             if (

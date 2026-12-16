@@ -3181,6 +3181,11 @@ def _client_ip_key(request: Request) -> str:
         # 单跳未声明时不采信转发地址按客户端分桶：透传代理下
         # 客户端可逐请求轮换自带的 XFF 绕过限流键
         forwarded = _forwarded_client_address(request)
+        if not forwarded:
+            # 第183轮 [12]：严格解析失败但代理追加项可证明（宽松回退）
+            # 与 _budget_source_key 同口径，端点限流按真实客户端分桶，
+            # 不再退回代理共享桶（可绕过每客户端限流并污染共享桶）
+            forwarded = _forwarded_appended_address(request)
         if forwarded:
             return f"ip:{_bucket_address(forwarded)}"
     if (
@@ -3226,9 +3231,30 @@ def _shared_failure_auth_key(request: Request, peer_host: str) -> str:
     （第一百一十轮 [17]）。单源封顶仍由全局 shared-src 键承担，
     攻击者换 peer 值也不能扩大总配额。
     """
+    raw_peer_bucket = f"ip:{_bucket_address(peer_host or 'unknown')}"
+    peer_bucket = raw_peer_bucket
+    if (
+        peer_host
+        and not _is_loopback_address(_peer_key(peer_host))
+        and _is_trusted_proxy_peer(peer_host)
+        and _is_ipv6_aggregate_key(raw_peer_bucket)
+    ):
+        # 第183轮 [3]：IPv6 受信代理对端的共享桶用独立命名空间，
+        # 不能与同 /64 客户端的聚合桶同键（否则一名攻击者填满自己
+        # 的 /64 桶就把共享桶/全家新请求锁死）；只限受信代理对端，
+        # 直连/未受信 IPv6 客户端仍按自身 /64 聚合桶（复核 [5]）
+        peer_bucket = f"proxy-peer:{raw_peer_bucket}"
     key = _client_ip_key(request)
     if key == "ip:untrusted-proxy":
-        return f"ip:{_bucket_address(peer_host or 'unknown')}"
+        return peer_bucket
+    if (
+        key == raw_peer_bucket
+        # 只有受信代理后的共享请求才用代理对端命名空间；直连的 IPv6
+        # 客户端按自身 /64 聚合桶计数，不能被改键
+        and _is_trusted_proxy_peer(peer_host)
+    ):
+        # 无可用地址头的共享请求：与 loopback_bucket_key 保持同键
+        return peer_bucket
     return key
 
 
@@ -3530,6 +3556,18 @@ async def require_access_token(request: Request, call_next):
         loopback_bucket_key = (
             f"ip:{_bucket_address(peer_host or 'unknown')}"
         )
+        if (
+            peer_host
+            and not _is_loopback_address(_peer_key(peer_host))
+            and _is_trusted_proxy_peer(peer_host)
+            and _is_ipv6_aggregate_key(loopback_bucket_key)
+        ):
+            # 第183轮 [3]：IPv6 受信代理对端的 /64 聚合桶与同 /64 客户端
+            # 的聚合桶同键：共享桶检查会被该 /64 内攻击者的错误令牌填满，
+            # 100 次后把所有正确令牌新请求硬 429。共享桶键改用独立命名
+            # 空间，客户端聚合桶继续按 5 秒退避逻辑处理（复核 [5]：
+            # 直连/未受信 IPv6 对端不改键）
+            loopback_bucket_key = f"proxy-peer:{loopback_bucket_key}"
         untrusted_forwarded = bool(
             any(
                 _proxy_header_values(request, name)
@@ -3998,7 +4036,7 @@ async def require_access_token(request: Request, call_next):
                     pre_key = (
                         loopback_bucket_key
                         if pre_loopback
-                        else _client_ip_key(request)
+                        else _shared_failure_auth_key(request, peer_host)
                     )
                 pre_blocked, pre_retry = pre_limiter.is_blocked(pre_key)
                 if pre_blocked and pre_retry > 0:
@@ -10698,7 +10736,9 @@ async def _weekly_report_impl(
                 )
             ),
             "max_severity": max_severity,
-            "top": symptom_top,
+            # 第183轮 [18]：家庭范围跨成员合并的症状 Top 会把不同成员的
+            # 次数算到同一个人头上，与平均严重度同策略不下发
+            "top": [] if family_scope else symptom_top,
             "severe_items": severe_items,
             "prev_count": len(previous_symptoms),
             "prev_avg_severity": (
@@ -10874,6 +10914,8 @@ async def _weekly_report_impl(
                     "followup_scheduled": bool(
                         latest_visit.get("followup_scheduled")
                     ),
+                    # 第183轮 [17]：家庭范围最近就诊来自哪一位成员
+                    "profile": latest_visit.get("profile", ""),
                 }
                 if latest_visit else None
             ),
@@ -10911,7 +10953,9 @@ async def _weekly_report_impl(
         },
         "conditions": {
             "active": len(active_conditions),
-            "names": [
+            # 第183轮 [18]：家庭范围慢病名单按成员混在一起会被读成同一人
+            # 同时患多种病，仅保留总数（成员级提示在健康提示里按成员给出）
+            "names": [] if family_scope else [
                 item.get("name") for item in active_conditions[:5]
                 if item.get("name")
             ],
@@ -15303,6 +15347,10 @@ async def family_overview(days: int = 7):
     # 第182轮 [13]：会诊风险与分级/健康提示同用 max(days, 30) 天窗口，
     # 8–30 天前的高危会诊不能只在首页健康提示里出现、却在家庭总览消失
     risk_by_profile: Dict[str, str] = {}
+    # 第183轮 [13]：风险答复的实际日期与是否落在本视图 days 窗口内：
+    # 30 天窗口的旧高危不能拼到「近 N 天 N 次」后面冒充近期结论
+    risk_answered_at: Dict[str, str] = {}
+    risk_in_period: Dict[str, bool] = {}
     risk_answers = await asyncio.to_thread(
         store.recent_risk_answers, grade_cutoff
     )
@@ -15312,6 +15360,11 @@ async def family_overview(days: int = 7):
         # 最近的普通答复不再掩盖同窗口内真正的分级答复；
         # 「未指定档案」的会诊同样要参与家庭风险提示
         risk_by_profile[profile_name] = str(info.get("risk") or "")
+        answered_day = str(info.get("answered_at") or "")[:10]
+        risk_answered_at[profile_name] = answered_day
+        risk_in_period[profile_name] = bool(
+            answered_day and answered_day >= cutoff
+        )
     names = sorted(set(contexts) | set(used_names))
     # 第182轮复核 [10]：30 天内高/紧急风险的档案（含未指定档案与未
     # 保存档案名）也进入总览名单，与首页健康提示口径一致
@@ -16461,6 +16514,9 @@ async def family_overview(days: int = 7):
             "consultations": {
                 **consultation,
                 "risk": risk_by_profile.get(name, ""),
+                "risk_answered_at": risk_answered_at.get(name, ""),
+                "risk_in_period": bool(risk_in_period.get(name, False)),
+                "risk_window_days": max(days, 30),
             },
             "attention": attention,
             "last_activity": last_activity,
@@ -16841,7 +16897,18 @@ async def export_family_overview_csv(days: int = 7):
             csv_safe_cell(symptom_text),
             csv_safe_cell(
                 f"近 {days} 天 {consultations.get('count', 0)} 次"
-                + (f"（{risk_label}）" if risk_label else "")
+                + (
+                    f"（{risk_label}）"
+                    if risk_label and consultations.get("risk_in_period")
+                    else (
+                        f"（近 {int(consultations.get('risk_window_days') or 30)}"
+                        f" 天最近风险：{risk_label}）"
+                        if risk_label
+                        and consultations.get("risk_in_period") is False
+                        and consultations.get("risk_answered_at")
+                        else ""
+                    )
+                )
             ),
             csv_safe_cell(item.get("last_activity", "")),
             csv_safe_cell(vaccination_text),

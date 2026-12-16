@@ -572,6 +572,9 @@ _INTENT_USE_SUFFIX = re.compile(
     # 第182轮 [8]：「现在能用吗/能用一点吗」与能吃同口径
     # 复核 [4]：限定后接语气词/量词/本药意图词，避免「能用退热贴/
     # 血压计/医保吗」这类非药物宾语误触发相互作用告警
+    # 第183轮 [16]：非药物直接宾语（血压计/退热贴/创可贴等，含
+    # 「这个/一点/一片/它」修饰语）统一由 _INTENT_OTHER_ACTIVITY_RE
+    # 识别排除，保留「能用这个退烧药吗/用一片好吗」等真实拟用问句
     r"(?<![不别未])能用(?=$|[吗么嘛呢啊的，。？！?!\s]|一点|一次|一片|一颗|"
     r"这|它|该药|此药|来)|"
     r"能使用(?=$|[吗么嘛呢啊的，。？！?!\s]|一点|一次|这|它|来)|行不行|行吗)"
@@ -1538,11 +1541,19 @@ _INTENT_TOPIC_FOOD_RE = re.compile(
 )
 #: 第181轮复核 [5]：意图词后的直接宾语是生活行为/非药物事项时，
 #: 「以前没吃过布洛芬，现在可以怀孕吗」不是在拟用布洛芬
+#: 第183轮 [16]：同口径覆盖「这个血压计/一点退热贴/一片创可贴/
+#: 它测血压」等带指示词或量词的非药物宾语；带药名宾语（这个退烧药）
+#: 不在此列，仍按拟用本药参与相互作用
 _INTENT_OTHER_ACTIVITY_RE = re.compile(
-    r"^(?:怀孕|备孕|要孩子|生孩子|生宝宝|打疫苗|疫苗|喂奶|哺乳|"
+    r"^(?:(?:这|那)(?:个|种|些|款|台|支|瓶|盒|片|贴|只)|它|它们|"
+    r"一点|一些|一片|一颗|一粒|一次|半片)?\s*"
+    r"(?:怀孕|备孕|要孩子|生孩子|生宝宝|打疫苗|疫苗|喂奶|哺乳|"
     r"运动|锻炼|健身|跑步|游泳|跳绳|打球|减肥|节食|熬夜|喝酒|"
     r"饮酒|手术|拔牙|体检|检查|献血|开车|驾驶|坐飞机|旅行|出差|"
-    r"柚子|西柚|葡萄柚)"
+    r"柚子|西柚|葡萄柚|"
+    r"血压计|血压表|体温计|体温枪|血糖仪|血氧仪|耳温枪|退热贴|"
+    r"创可贴|创口贴|口罩|医保|药箱|消毒|测血压|量血压|测体温|"
+    r"量体温|测血糖|测血氧|测温)"
 )
 
 
@@ -3262,7 +3273,8 @@ def _patient_self_mentioned(clause: str) -> bool:
             r"\b(?:my father|my mother|my dad|my mom|my mum|"
             r"my husband|my wife|my son|my daughter|my brother|"
             r"my sister|my grandfather|my grandmother|my grandma|"
-            r"my grandpa|my parents|my family)\s+and\s+i\b",
+            r"my grandpa|my parents|my family)\b[^,.;!?]{0,40}"
+            r"\band\s+i\b",
             lowered_clause,
         )
     )
@@ -3327,8 +3339,11 @@ def _patient_self_mentioned(clause: str) -> bool:
     )
     if re.search(
         r"(?:^|[\s,;])i\s*'?(?:m|ve)\b"
-        r"|(?:^|[\s,;])i\s+(?:am|have|had|was|were|on|take|took|"
-        r"use|using|taking)\b",
+        # 第183轮 [8]：允许 i 与动词间的 also/still/currently 等副词
+        # （My father takes warfarin and I also take warfarin）
+        r"|(?:^|[\s,;])i\s+(?:(?:also|still|currently|now|always|too|"
+        r"usually|regularly|sometimes|myself)\s+)*"
+        r"(?:am|have|had|was|were|on|take|took|use|using|taking)\b",
         english,
     ):
         return True
