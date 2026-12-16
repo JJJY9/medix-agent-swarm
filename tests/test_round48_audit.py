@@ -487,7 +487,8 @@ def test_frontend_round48_guards():
     app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
 
     # 待重置期间重开当前会话保留现场；深链草稿冲突保留用户编辑
-    assert "const keepPendingReset = sameSession && pendingSessionReset" in app_js
+    # 第183轮复核 [11]：等待期间新设置的待重置标记也要保留（改为 let）
+    assert "let keepPendingReset = sameSession && pendingSessionReset" in app_js
     assert "const deepLinkDraftConflict = deepLinkOpen && Boolean(" in app_js
     assert "preserveComposer" in app_js
     # 待重置与深链的时间戳裁决
