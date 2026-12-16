@@ -2061,6 +2061,13 @@ def _remember_token_proof(request: Request) -> None:
             _known_token_proofs.popitem(last=False)
 
 
+async def _auth_sleep(seconds):
+    # 第181轮复核 [CI]：认证闸门/退避统一睡眠入口。测试替换本函数即可
+    # 观察睡眠时序，不必替换全局 asyncio.sleep（那会打乱 TestClient
+    # 所在事件循环的内部等待，Linux Python 3.12 上空转刷出千万次调用）
+    await asyncio.sleep(seconds)
+
+
 async def _auth_compare_enter(key: str, source: str = ""):
     """进入同键比较闸门；排队过深返回 None（调用方回 429）。"""
     loop = asyncio.get_running_loop()
@@ -2113,7 +2120,7 @@ async def _auth_compare_enter(key: str, source: str = ""):
                     if cooldown_delay > 0:
                         gate["lock"].release()
                         acquired = False
-                        await asyncio.sleep(cooldown_delay)
+                        await _auth_sleep(cooldown_delay)
                         continue
                     cooldowns.pop(source, None)
             # 与上一次比较至少间隔 0.2 秒；长时间空闲后的单个请求无需
@@ -2125,7 +2132,7 @@ async def _auth_compare_enter(key: str, source: str = ""):
                 )
                 if delay > 0:
                     try:
-                        await asyncio.sleep(delay)
+                        await _auth_sleep(delay)
                     except BaseException:
                         # 客户端断开/任务取消时 sleep 会被取消：锁已获得，
                         # 必须释放，否则该来源键的后续请求会永久排队。
@@ -3940,7 +3947,7 @@ async def require_access_token(request: Request, call_next):
                         _auth_compare_exit(gate_handle)
                         gate_handle = None
                         backoff_seconds = min(pre_retry, 5.0)
-                        await asyncio.sleep(backoff_seconds)
+                        await _auth_sleep(backoff_seconds)
                         gate_handle = await _auth_compare_enter(
                             gate_key or loopback_bucket_key,
                             source=gate_source,
@@ -3975,7 +3982,7 @@ async def require_access_token(request: Request, call_next):
                         # 退避结束直接 429，不再执行令牌比较
                         _auth_compare_exit(gate_handle)
                         gate_handle = None
-                        await asyncio.sleep(min(pre_retry, 5.0))
+                        await _auth_sleep(min(pre_retry, 5.0))
                         return add_security_headers(JSONResponse(
                             status_code=429,
                             content={

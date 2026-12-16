@@ -929,25 +929,30 @@ def test_compare_gate_cooldown_serializes_backoff(monkeypatch):
     # 下次比较在闸门内等待冷却（锁外等待不阻塞其它来源），同 /64
     # 其它来源此刻可立即进入比较，不被排在攻击者冷却之后
     key = "ip:round181-cooldown-probe"
+    # 第181轮复核 [CI]：关掉常规比较间隔，避免其它来源的 0.2 秒间隔
+    # 消耗掉部分冷却时间使断言依赖机器快慢
+    monkeypatch.setattr(api_server, "_AUTH_COMPARE_GATE_SECONDS", 0)
     recorded = []
     map_keys = []
     real_sleep = asyncio.sleep
 
+    # 第181轮复核 [CI]：只替换 _auth_sleep，冷却时间取 0.3 秒并真实等待，
+    # 避免替换全局 asyncio.sleep 后假睡眠不推进时钟在冷却循环里空转
     async def fake_sleep(seconds):
         recorded.append(seconds)
-        await real_sleep(0)
+        await real_sleep(seconds)
 
     async def scenario():
         handle = await api_server._auth_compare_enter(
             key, source="2001:db8::1"
         )
-        handle["cooldown"] = 5.0
+        handle["cooldown"] = 0.3
         api_server._auth_compare_exit(handle)
         map_key = (id(asyncio.get_running_loop()), key)
         map_keys.append(map_key)
         gate = api_server._auth_compare_gates[map_key]
         assert gate.get("cooldowns", {}).get("2001:db8::1", 0) > 0
-        monkeypatch.setattr(api_server.asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(api_server, "_auth_sleep", fake_sleep)
         try:
             # 同 /64 另一来源不被冷却阻塞
             before = len(recorded)
@@ -956,8 +961,8 @@ def test_compare_gate_cooldown_serializes_backoff(monkeypatch):
             )
             api_server._auth_compare_exit(other)
             other_sleeps = recorded[before:]
-            assert all(sec < 1.0 for sec in other_sleeps), other_sleeps
-            # 同一攻击来源再次进入需要等待约 5 秒冷却
+            assert other_sleeps == [], other_sleeps
+            # 同一攻击来源再次进入需要等待约 0.3 秒冷却
             before = len(recorded)
             reentered = await api_server._auth_compare_enter(
                 key, source="2001:db8::1"
@@ -965,8 +970,8 @@ def test_compare_gate_cooldown_serializes_backoff(monkeypatch):
             api_server._auth_compare_exit(reentered)
             attacker_sleeps = recorded[before:]
         finally:
-            monkeypatch.setattr(api_server.asyncio, "sleep", real_sleep)
-        assert any(sec > 4.0 for sec in attacker_sleeps), attacker_sleeps
+            monkeypatch.setattr(api_server, "_auth_sleep", real_sleep)
+        assert any(sec > 0.25 for sec in attacker_sleeps), attacker_sleeps
 
     try:
         asyncio.run(scenario())

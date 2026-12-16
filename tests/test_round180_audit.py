@@ -656,12 +656,34 @@ def test_ipv6_aggregate_backoff_releases_gate_before_sleep(
 
     monkeypatch.setattr(api_server, "_auth_compare_enter", spy_enter)
     monkeypatch.setattr(api_server, "_auth_compare_exit", spy_exit)
-    monkeypatch.setattr(api_server.asyncio, "sleep", fake_sleep)
+    # 第181轮复核 [CI]：只替换认证睡眠包装 _auth_sleep，不替换全局
+    # asyncio.sleep（会打乱 TestClient 事件循环内部等待）；第181轮起
+    # 退避后同来源有冷却，4 次退避请求各用 /64 内不同来源地址，避免
+    # 无时间推进的假睡眠在冷却等待上空转
+    monkeypatch.setattr(api_server, "_auth_sleep", fake_sleep)
     client = TestClient(
         api_server.app,
         base_url="http://[2001:db8:1::1]",
         client=("2001:db8:1::5", 50000),
     )
+    backoff_clients = [
+        client,
+        TestClient(
+            api_server.app,
+            base_url="http://[2001:db8:1::1]",
+            client=("2001:db8:1::7", 50007),
+        ),
+        TestClient(
+            api_server.app,
+            base_url="http://[2001:db8:1::1]",
+            client=("2001:db8:1::8", 50008),
+        ),
+        TestClient(
+            api_server.app,
+            base_url="http://[2001:db8:1::1]",
+            client=("2001:db8:1::9", 50009),
+        ),
+    ]
     neighbor = TestClient(
         api_server.app,
         base_url="http://[2001:db8:1::2]",
@@ -673,9 +695,16 @@ def test_ipv6_aggregate_backoff_releases_gate_before_sleep(
                 "/api/sessions",
                 headers={"X-Medix-Token": "bad-guess"},
             ).status_code
-            for _ in range(104)
+            for _ in range(100)
         ]
-        assert codes[:100] == [401] * 100
+        assert codes == [401] * 100
+        for backoff_client in backoff_clients:
+            codes.append(
+                backoff_client.get(
+                    "/api/sessions",
+                    headers={"X-Medix-Token": "bad-guess"},
+                ).status_code
+            )
         assert codes[100:] == [429] * 4
         sleeps = [
             index for index, event in enumerate(events)
@@ -694,7 +723,8 @@ def test_ipv6_aggregate_backoff_releases_gate_before_sleep(
         assert response.status_code == 200, response.text
     finally:
         api_server._known_token_proofs.clear()
-        client.close()
+        for backoff_client in backoff_clients:
+            backoff_client.close()
         neighbor.close()
         store.close()
 
