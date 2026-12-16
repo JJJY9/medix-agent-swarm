@@ -1295,6 +1295,86 @@ def _parts_of_day_daily(text: str) -> Optional[float]:
     return float(slots)
 
 
+#: 第188轮 [14]：时段枚举逐段解析（可无「每日/每天」前缀，可多段各自
+#: 带餐前后缀与剂量：每日早饭前、晚饭后各一次；早一片晚一片）
+_POD_ITEM_RE = re.compile(
+    r"(?P<slot>早中晚|早中|早晚|中晚|晨晚|早晨晚上|早上晚上|三餐|"
+    r"早晨|早上|中午|晚上|早|中|晚|晨)\s*"
+    r"(?:(?:饭?|餐)[前后])?\s*"
+    r"(?P<each>各)?\s*"
+    r"(?P<num>[一二两三四五六七八九十\d]+)?\s*"
+    r"(?P<unit>次|服|片|粒|丸|袋|包|支|滴|毫升|mg|ml)?"
+)
+_POD_CONNECTOR_RE = re.compile(r"\s*(?:、|，|,|和|与|及)?\s*")
+
+
+def _pod_slot_chars(token: str) -> set:
+    token = str(token or "")
+    if token == "三餐":
+        return {"早", "中", "晚"}
+    if token in ("早晨晚上", "早上晚上"):
+        return {"早", "晚"}
+    normalized = (
+        token.replace("早晨", "早")
+        .replace("早上", "早")
+        .replace("中午", "中")
+        .replace("晚上", "晚")
+        # 第188轮复核 [10]：裸「晨」（每日晨晚各一次）归一为早
+        .replace("晨", "早")
+    )
+    return {ch for ch in normalized if ch in "早中晚"}
+
+
+def _parse_parts_of_day_enumeration(text: str) -> Optional[float]:
+    """第188轮 [14]：解析时段枚举频次为每日次数；无时段枚举返回 None。"""
+    s = str(text or "")
+    if not s:
+        return None
+    for first in _POD_ITEM_RE.finditer(s):
+        items = [first]
+        cursor = first.end()
+        while True:
+            conn = _POD_CONNECTOR_RE.match(s, cursor)
+            if conn is None:
+                break
+            nxt = _POD_ITEM_RE.match(s, conn.end())
+            if nxt is None or nxt.end() == conn.end():
+                break
+            items.append(nxt)
+            cursor = nxt.end()
+        slots: set = set()
+        per = 1
+        unit = ""
+        has_each = False
+        for item in items:
+            slots.update(_pod_slot_chars(item.group("slot")))
+            if item.group("each"):
+                has_each = True
+            if item.group("num") and per == 1:
+                parsed = _frequency_count(item.group("num"))
+                if parsed:
+                    per = parsed
+            if item.group("unit") and not unit:
+                unit = item.group("unit")
+        if not slots:
+            continue
+        unit = unit or "次"
+        if unit in ("次", "服"):
+            if (
+                len(items) == 1
+                and not has_each
+                and len(slots) > 1
+                and per > 1
+            ):
+                # 「分早中晚三次服/早晚两次」：无「各」时次数是每日
+                # 总次数，不是每个时段各服 N 次
+                return float(per)
+            return float(len(slots) * per)
+        # 「各2片/各一片」是每次剂量不是次数
+        return float(len(slots))
+    return None
+
+
 def _daily_times(text: str) -> float:
     """频次文本中「每天/每日/一天/一日N次」的每日次数（区间取下限），
     缺省 1（第一百六十轮 [11]）。时段枚举（早晚各一次）同样是
@@ -1630,20 +1710,6 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
     if per_day:
         count = _frequency_count(per_day.group(1))
         return float(count) if count else None
-    parts_of_day = _PARTS_OF_DAY_RE.search(text)
-    if parts_of_day is not None and parts_of_day.group(1):
-        # 「每日早中晚各一次/每日早晚各一次/每日三餐后各一次」：
-        # 时段枚举即每日次数（第一百六十二轮 [7]）；按备选显式
-        # 映射时段数，早晨晚上是早晨+晚上两段而不是三个字
-        # （第一百六十三轮 [12][13]）；连接符与饭后/餐后尾缀同样
-        # 按枚举计（第一百六十四轮 [4]）
-        slots = _parts_of_day_slots(parts_of_day.group(2))
-        per = _frequency_count(parts_of_day.group(3) or "") or 1
-        # 「各2片」是每次剂量不是次数（第一百七十四轮 [10][15]）
-        unit = parts_of_day.group(4) or "次"
-        if unit in ("次", "服"):
-            return float(slots * per)
-        return float(slots)
     bare_week_days = re.search(
         # 裸「一周三天，每天两次」：每周 N 天 × 每天次数
         # （第一百六十二轮 [13]）
@@ -1675,6 +1741,11 @@ def parse_frequency_doses_per_day(frequency: Any) -> Optional[float]:
             if count and second:
                 count = min(count, second)
         return float(count) if count else None
+    # 第188轮 [14]：时段枚举不要求「每日/每天」前缀，并支持每个时段
+    # 各自带餐前后缀/剂量（每日早饭前、晚饭后各一次；早一片晚一片）
+    parts_value = _parse_parts_of_day_enumeration(text)
+    if parts_value is not None:
+        return parts_value
     meals = re.search(
         # 「每日3餐后各1次/每天三顿饭后各一次/每日3餐，每次1片」：
         # 餐次 × 每次剂量（第一百七十二轮 [10]、第一百七十三轮 [9]）。
@@ -8326,7 +8397,20 @@ class SessionStore:
             存活行。无 id 同秒孪生（删除一条、把另一条改挂到其他档案
             并改标题/到期日）重导时，fallback 档案过滤让候选为空；
             行级来源侧车仍是属主的最强证据，应认领而非补插旧副本。"""
-            if raw_id >= 0:
+            # 第188轮 [3][4]：正主键备份行（同秒跨档案孪生改挂并编辑）
+            # 同样有行级来源侧车；只有 raw_id==0（真正无来源键）不适用
+            if raw_id == 0:
+                return None
+            # 第188轮复核：仅提醒表、且候选确已改挂到其它档案（当前
+            # 档案与备份行档案不同）才按来源侧车认领——同档案内被编辑
+            # 成兄弟孪生/改名的场景仍须宁重复勿丢补插旧副本
+            # （round53/160/179/180 契约）
+            if table != "reminders":
+                return None
+            backup_profile_norm = _normalize_profile_name(
+                str(row_profile or "")
+            )
+            if not backup_profile_norm:
                 return None
             try:
                 inverse = _raw_origin_inverse().get(raw_id) or []
@@ -8351,6 +8435,20 @@ class SessionStore:
                 if _note_owned_by_other(candidate):
                     continue
                 if not _candidate_edited(candidate):
+                    continue
+                try:
+                    current_row = self._conn.execute(
+                        f"SELECT profile FROM {table} WHERE id = ?",
+                        (candidate,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    continue
+                if current_row is None:
+                    continue
+                if _normalize_profile_name(
+                    str(current_row["profile"] or "")
+                ) == backup_profile_norm:
+                    # 同档案内被编辑：不能靠来源侧车抢先认领
                     continue
                 pool.append(candidate)
             return pool[0] if len(pool) == 1 else None
@@ -12721,6 +12819,13 @@ class SessionStore:
                 (*ordered, *extra),
             ).fetchall()
             candidates = {int(row["id"]) for row in rows}
+            # 第188轮 [3]：fallback 档案过滤会把已改挂到其它档案的
+            # 已编辑存活行排除；行级来源侧车精确指向本行原始键时
+            # 仍应认领它，不能补插编辑前旧副本
+            if raw_id != 0:
+                origin_owned = _identity_group_origin_owned_edited()
+                if origin_owned is not None:
+                    return _claim(origin_owned, mark_moved=True)
             if candidates:
                 if (
                     backup_group_size > 1
@@ -13440,6 +13545,12 @@ class SessionStore:
                     and backup_group_size > 1
                     and _group_rows_missing()
                 ):
+                    # 第188轮 [3]：缺行判定按备份原档案计数，改挂到其他
+                    # 档案且被编辑的无 id 孪生行不计入；行级来源侧车精确
+                    # 指向本行合成键时仍应认领该存活行而非补插旧副本
+                    origin_owned = _identity_group_origin_owned_edited()
+                    if origin_owned is not None:
+                        return _claim(origin_owned, mark_moved=True)
                     return _ambiguous()
                 try:
                     fresh_rows = self._conn.execute(
@@ -14529,28 +14640,39 @@ class SessionStore:
             _profile_deletion_key(name): created
             for name, created in local_profile_rows.items()
         }
-        # 本地 data-only 档案（无 patient_profiles 行）：按绑定会话与
-        # 用量流水判断是否仍存活
+        # 本地 data-only 档案（无 patient_profiles 行）：任一非用量数据表
+        # （会话/指标/用药/提醒/条件等）仍引用该名字就视为本地仍存活。
+        # 第188轮 [7][12][16]：原来只查绑定会话与用量流水，仅有健康
+        # 记录的 data-only 档案会被外来墓碑误判为已删除。
+        # 第188轮复核 [5]：usage_events 无删除接口且删档不清空，残留
+        # 的旧用量流水必须沿第187轮时间口径处理（删除时间之后仍有用量
+        # 才算存活），否则删除前的旧流水会永久阻止墓碑导入
         hash_to_name: Dict[str, str] = {}
         for name in local_profile_rows:
             key_hash = _profile_deletion_key(name)
             if key_hash:
                 hash_to_name[key_hash] = name
-        bound_session_names: set = set()
-        try:
-            for row in self._conn.execute(
-                "SELECT DISTINCT profile FROM sessions"
-                " WHERE profile != ''"
-            ).fetchall():
-                session_profile = str(row["profile"] or "")
-                if session_profile:
-                    bound_session_names.add(session_profile)
-                    key_hash = _profile_deletion_key(session_profile)
-                    if key_hash:
-                        hash_to_name[key_hash] = session_profile
-        except sqlite3.Error:
-            bound_session_names = set()
+        local_live_names: set = set()
         usage_latest: Dict[str, str] = {}
+        for live_table, live_column in tuple(self._PROFILE_NAME_TABLES) + (
+            ("metric_targets", "profile"),
+        ):
+            try:
+                for row in self._conn.execute(
+                    f"SELECT DISTINCT {live_column} AS name FROM {live_table}"
+                    f" WHERE {live_column} != ''"
+                ).fetchall():
+                    live_name = str(row["name"] or "")
+                    if not live_name:
+                        continue
+                    key_hash = _profile_deletion_key(live_name)
+                    if key_hash:
+                        hash_to_name[key_hash] = live_name
+                    if live_table == "usage_events":
+                        continue
+                    local_live_names.add(live_name)
+            except sqlite3.Error:
+                continue
         try:
             for row in self._conn.execute(
                 "SELECT profile, MAX(created_at) AS latest"
@@ -14587,9 +14709,10 @@ class SessionStore:
                 continue
             local_name = hash_to_name.get(key_hash)
             if local_name and local_name not in local_profile_rows:
-                # data-only 档案仍存活（绑定会话或删除时间后仍有用量）
-                # 时外来墓碑不能把它标成已删除
-                if local_name in bound_session_names:
+                # data-only 档案仍存活（任一非用量数据表含该名字的记录，
+                # 或删除时间之后仍有用量流水）时外来墓碑不能把它标成
+                # 已删除
+                if local_name in local_live_names:
                     continue
                 latest_usage = usage_latest.get(local_name, "")
                 if latest_usage and latest_usage >= deleted_at:
@@ -14632,6 +14755,28 @@ class SessionStore:
                 continue
             local_appt_id = raw_appointment_id_map.get(raw_appt_id, 0)
             if not local_appt_id:
+                continue
+            # 第188轮 [13]：本库该预约仍有未完成的待办提醒（脱钩或
+            # 直挂）时，导入不会删除它；此时写入外来墓碑只会让将来的
+            # 取消→恢复把仍存活的提醒错误压制
+            try:
+                pending_row = self._conn.execute(
+                    "SELECT 1 FROM reminders WHERE done = 0"
+                    " AND appointment_id = ? LIMIT 1",
+                    (int(local_appt_id),),
+                ).fetchone()
+                if pending_row is None:
+                    pending_row = self._conn.execute(
+                        "SELECT 1 FROM visit_records v"
+                        " JOIN reminders r"
+                        " ON r.id = v.followup_reminder_id"
+                        " WHERE v.followup_appointment_id = ?"
+                        " AND r.done = 0 LIMIT 1",
+                        (int(local_appt_id),),
+                    ).fetchone()
+            except sqlite3.Error:
+                pending_row = None
+            if pending_row is not None:
                 continue
             for field, key_prefix in (
                 ("deleted", "reminder_deleted_"),
@@ -28201,6 +28346,10 @@ class SessionStore:
                             WHERE l.medication_id = medications.id
                               AND l.skipped = 0
                               AND l.taken_at >= ? AND l.taken_at < ?
+                              AND (
+                                  medications.resumed_at = ''
+                                  OR l.taken_at >= medications.resumed_at
+                              )
                        ) AS today_count,
                        (
                            SELECT COUNT(*) FROM medication_logs l
@@ -28227,12 +28376,20 @@ class SessionStore:
                             WHERE l.medication_id = medications.id
                               AND l.skipped = 1
                               AND l.taken_at >= ? AND l.taken_at < ?
+                              AND (
+                                  medications.resumed_at = ''
+                                  OR l.taken_at >= medications.resumed_at
+                              )
                        ) AS skipped_today,
                        (
                            SELECT COUNT(*) FROM medication_logs l
                             WHERE l.medication_id = medications.id
                               AND l.skipped = 1
                               AND l.taken_at >= ? AND l.taken_at < ?
+                              AND (
+                                  medications.resumed_at = ''
+                                  OR l.taken_at >= medications.resumed_at
+                              )
                        ) AS skipped_range,
                        (
                            SELECT MAX(taken_at) FROM medication_logs l
@@ -30690,7 +30847,8 @@ class SessionStore:
                             plan_day = appt_plan_day
                 else:
                     linked_targets = self._conn.execute(
-                        "SELECT DISTINCT followup_appointment_id"
+                        "SELECT followup_appointment_id,"
+                        " next_followup_date"
                         " FROM visit_records WHERE followup_reminder_id = ?"
                         " AND followup_appointment_id != 0",
                         (int(reminder_id),),
@@ -30700,6 +30858,17 @@ class SessionStore:
                         for row in linked_targets
                         if int(row["followup_appointment_id"] or 0)
                     )
+                    for row in linked_targets:
+                        linked_appt_id = int(
+                            row["followup_appointment_id"] or 0
+                        )
+                        linked_visit_day = str(
+                            row["next_followup_date"] or ""
+                        )[:10]
+                        if linked_appt_id and linked_visit_day:
+                            visit_plan_days[linked_appt_id] = (
+                                linked_visit_day
+                            )
                     # 链接未写回的半挂接就诊（fa=0）：按 owner/备注
                     # 归属反查其待就诊自动预约，同样写墓碑，否则改期
                     # 会重建用户刚删除的提醒（第一百零二轮 [10]）
@@ -30995,14 +31164,48 @@ class SessionStore:
                                 " WHERE id = ?",
                                 (int(target_id),),
                             ).fetchone()
-                            if target_row is not None:
-                                target_plan_day = str(
-                                    target_row["scheduled_at"] or ""
-                                )[:10]
-                            if not target_plan_day:
-                                target_plan_day = visit_plan_days.get(
-                                    int(target_id), ""
-                                )
+                            appt_plan_text = (
+                                str(target_row["scheduled_at"] or "")[:10]
+                                if target_row is not None else ""
+                            )
+                            visit_plan_text = visit_plan_days.get(
+                                int(target_id), ""
+                            )
+                            # 第188轮 [19]：备注为空/无日期的脱钩提醒，
+                            # 到期日+1 对齐就诊当前复诊日时写当前复诊日；
+                            # 无对齐时半挂接遗留预约也优先取就诊当前复诊日
+                            # （旧预约日会被安排复诊改期，写旧日会让墓碑
+                            # 判为旧计划而复活已删提醒）
+                            due_aligned_text = ""
+                            due_text_raw = str(
+                                doomed_row["due_at"] or ""
+                            )[:10]
+                            if due_text_raw:
+                                try:
+                                    due_aligned_text = (
+                                        datetime.strptime(
+                                            due_text_raw, "%Y-%m-%d"
+                                        )
+                                        + timedelta(days=1)
+                                    ).strftime("%Y-%m-%d")
+                                except (ValueError, TypeError):
+                                    due_aligned_text = ""
+                            if (
+                                due_aligned_text
+                                and visit_plan_text
+                                and due_aligned_text == visit_plan_text
+                            ):
+                                target_plan_day = visit_plan_text
+                            elif (
+                                due_aligned_text
+                                and appt_plan_text
+                                and due_aligned_text == appt_plan_text
+                            ):
+                                target_plan_day = appt_plan_text
+                            elif visit_plan_text:
+                                target_plan_day = visit_plan_text
+                            elif appt_plan_text:
+                                target_plan_day = appt_plan_text
                         if target_plan_day:
                             # 墓碑对应的计划日（侧车键）：安排复诊复用
                             # 遗留预约时只有同日计划的脱钩提醒才按

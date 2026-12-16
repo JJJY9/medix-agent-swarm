@@ -10659,12 +10659,16 @@ async def _weekly_report_impl(
         for item in medications
     }
     doses_by_medication: dict = {}
+    total_taken_doses = 0
     for log in taken_logs:
         start_text = med_start_by_id.get(log["medication_id"], "")
         if start_text and str(log.get("taken_at") or "") < start_text:
             # 旧疗程打卡不计入当前疗程依从率（完整时间戳，与家庭总览
             # 的 SQL 口径一致）
             continue
+        # 第188轮 [20]：周报总打卡次数与逐药次数/依从率同口径，
+        # 不再计入恢复用药前的旧疗程打卡
+        total_taken_doses += 1
         key = log["medication_id"]
         entry = doses_by_medication.setdefault(key, {
             "medication_id": key,
@@ -10716,6 +10720,16 @@ async def _weekly_report_impl(
         if start_text and str(log.get("taken_at") or "") < start_text:
             continue
         adherence_taken += 1
+    # 第188轮复核 [11]：恢复用药前的旧疗程漏服日志与打卡日志同口径
+    # 剔除，周报未服统计与家庭总览/用药接口一致
+    skip_logs = [
+        log for log in skip_logs
+        if not (
+            med_start_by_id.get(log["medication_id"], "")
+            and str(log.get("taken_at") or "")
+            < med_start_by_id.get(log["medication_id"], "")
+        )
+    ]
     skip_reason_counts: dict = {}
     for log in skip_logs:
         reason = str(log.get("skip_reason") or "other")
@@ -11135,8 +11149,10 @@ async def _weekly_report_impl(
         },
         "medications": {
             "active": len(active_meds),
-            "doses": len(taken_logs),
+            "doses": total_taken_doses,
             "by_medication": medication_rows,
+            # 第188轮复核 [8]：上期打卡数仍按上一窗口原始日志计数，
+            # 不能用当前疗程 resumed_at 回溯裁剪（上期趋势会被清零）
             "prev_doses": len(previous_taken_logs),
             "skips": len(skip_logs),
             "prev_skips": len(previous_skip_logs),
