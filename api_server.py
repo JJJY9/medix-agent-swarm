@@ -2568,11 +2568,104 @@ def _ipv6_prefix_budget_key(client_key: str) -> str:
     return f"{prefix_part}ip48:{network}"
 
 
-def _endpoint_rate_check(limiter, client_key: str):
-    """端点限流检查：IPv6 来源同时累计 /48 聚合次级预算。"""
+def _endpoint_rotation_budget(limiter):
+    """第185轮 [16]：端点限流器挂接的本机代理轮换聚合预算。
+
+    第185轮复核 [11]：每次按当前 limiter.limit 同步预算上限（运行中
+    修改 MEDIX_RATE_LIMIT 后不失真）；预算与已见地址表挂在限流器上，
+    clear() 时一并清空。
+    """
+    base_limit = int(getattr(limiter, "limit", 0) or 0)
+    base_window = float(getattr(limiter, "window", 60.0) or 60.0)
+    budget_limit = max(10, base_limit * 2)
+    budget = getattr(limiter, "_loopback_rotate_budget", None)
+    if (
+        budget is None
+        or float(getattr(budget, "window", 0.0) or 0.0) != base_window
+    ):
+        budget = SlidingWindowLimiter(budget_limit, window=base_window)
+        try:
+            limiter._loopback_rotate_budget = budget
+            limiter._loopback_rotate_seen = {}
+        except AttributeError:
+            pass
+    else:
+        budget.limit = budget_limit
+    return budget
+
+
+def _endpoint_rate_check(limiter, client_key: str, request=None):
+    """端点限流检查：IPv6 来源同时累计 /48 聚合次级预算。
+
+    第185轮 [16]：受信本机代理（回环对端）下转发地址可被同机进程/
+    隧道伪造逐请求轮换；除按转发地址分外再按代理对端聚合一层新地址
+    预算，轮换地址不能无限获得新额度。第185轮复核 [2]：只有窗口内
+    首次出现的转发地址才计入聚合预算，同一合法客户端的正常请求不
+    重复扣除全家共享额度；限流关闭（limit<=0）时不启用该预算。
+    """
+    rotation_key = ""
+    rotation_budget = None
+    rotation_addr = ""
+    rotation_seen = None
+    rotation_new = False
+    window = float(getattr(limiter, "window", 60.0) or 60.0)
+    if (
+        request is not None
+        and int(getattr(limiter, "limit", 0) or 0) > 0
+    ):
+        rotation_key = _proxy_appended_rotation_key(request)
+        if rotation_key:
+            peer = request.client.host if request.client else ""
+            peer_bucket = f"ip:{_bucket_address(peer or '127.0.0.1')}"
+            raw_key = _client_ip_key(request)
+            if not raw_key or raw_key == peer_bucket:
+                rotation_key = ""
+            else:
+                rotation_budget = _endpoint_rotation_budget(limiter)
+                rotation_addr = raw_key
+                rotation_seen = getattr(
+                    limiter, "_loopback_rotate_seen", None
+                )
+                if not isinstance(rotation_seen, dict):
+                    rotation_seen = {}
+                    try:
+                        limiter._loopback_rotate_seen = rotation_seen
+                    except AttributeError:
+                        pass
+    if rotation_budget is not None:
+        moment = time.monotonic()
+        last_seen = rotation_seen.get(rotation_addr)
+        rotation_new = last_seen is None or (moment - last_seen) >= window
+        if rotation_new:
+            blocked, retry = rotation_budget.is_blocked(
+                f"rotate-endpoint:{rotation_key}"
+            )
+            if blocked:
+                return False, retry
+
+    def _finish(allowed, retry_after):
+        if allowed and rotation_new and rotation_budget is not None:
+            rot_ok, rot_retry = rotation_budget.check(
+                f"rotate-endpoint:{rotation_key}"
+            )
+            if not rot_ok:
+                return rot_ok, rot_retry
+            moment_now = time.monotonic()
+            rotation_seen[rotation_addr] = moment_now
+            if len(rotation_seen) > 1000:
+                cutoff = moment_now - window
+                for stale_addr in [
+                    addr_key
+                    for addr_key, seen_at in rotation_seen.items()
+                    if seen_at < cutoff
+                ]:
+                    rotation_seen.pop(stale_addr, None)
+        return allowed, retry_after
+
     ipv6_key = _ipv6_prefix_budget_key(client_key)
     if not ipv6_key:
-        return limiter.check(client_key)
+        allowed, retry_after = limiter.check(client_key)
+        return _finish(allowed, retry_after)
     # 第184轮复核 [14]：先只读预检两个桶，任一枚拒都不消耗另一桶额度；
     # 否则被 /48 拒绝的请求会白白填满客户端自己的 /64 桶
     for check_key in (client_key, ipv6_key):
@@ -2582,7 +2675,10 @@ def _endpoint_rate_check(limiter, client_key: str):
     allowed, retry_after = limiter.check(client_key)
     if not allowed:
         return allowed, retry_after
-    return limiter.check(ipv6_key)
+    allowed, retry_after = limiter.check(ipv6_key)
+    if not allowed:
+        return allowed, retry_after
+    return _finish(allowed, retry_after)
 
 
 _PROXY_HEADER_NAMES = ("x-forwarded-for", "forwarded", "x-real-ip")
@@ -3077,8 +3173,23 @@ def _forwarded_appended_address(request: Request) -> str:
             # 可控的 for=（否则可伪造预锁定地址/绕过 10 次锁定）
             # （第八十三/八十四轮）
             last_segment = header.rsplit(",", 1)[-1]
+            # 第185轮 [15]：最后一段自身引号未闭合时不是合法的代理追加
+            # 项，不能从畸形头里宽松提取伪造地址
+            unclosed = False
+            escaped_quote = False
+            for quote_char in last_segment:
+                if escaped_quote:
+                    escaped_quote = False
+                    continue
+                if quote_char == "\\" and unclosed:
+                    escaped_quote = True
+                    continue
+                if quote_char == '"':
+                    unclosed = not unclosed
+            if unclosed:
+                return ""
             loose = re.search(
-                r'for\s*=\s*"?([^;,"\s]+)',
+                r'(?:^|[;,\s])for\s*=\s*"?([^;,"\s]+)(?:"|\s*;|\s*$)',
                 last_segment,
                 re.IGNORECASE,
             )
@@ -3746,6 +3857,10 @@ async def require_access_token(request: Request, call_next):
             not _is_loopback_client(request)
             and not shared_bucket
             and not forwarded_resolved
+            # 第185轮 [15]：严格解析失败但宽松回退取得代理追加地址时，
+            # 必须走 appended_address 分支的轮换预算/单源预检查，不能
+            # 落进只按单个地址 10 次预锁定的直连分支
+            and not appended_address
         ):
             prelock_key = _client_ip_key(request)
             if (
@@ -4473,7 +4588,7 @@ async def require_access_token(request: Request, call_next):
     if path in CHAT_PATHS:
         chat_limiter.limit = get_rate_limit()
         client_key = _rate_limit_key(request)
-        allowed, retry_after = _endpoint_rate_check(chat_limiter, client_key)
+        allowed, retry_after = _endpoint_rate_check(chat_limiter, client_key, request)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -4487,7 +4602,7 @@ async def require_access_token(request: Request, call_next):
 
     if path in DIAGNOSE_PATHS:
         client_key = _rate_limit_key(request)
-        allowed, retry_after = _endpoint_rate_check(diagnose_limiter, client_key)
+        allowed, retry_after = _endpoint_rate_check(diagnose_limiter, client_key, request)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -4505,7 +4620,7 @@ async def require_access_token(request: Request, call_next):
     )
     if knowledge_write:
         client_key = _rate_limit_key(request)
-        allowed, retry_after = _endpoint_rate_check(knowledge_limiter, client_key)
+        allowed, retry_after = _endpoint_rate_check(knowledge_limiter, client_key, request)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -4519,7 +4634,7 @@ async def require_access_token(request: Request, call_next):
 
     if path == "/api/attachments/export.zip":
         client_key = _rate_limit_key(request)
-        allowed, retry_after = _endpoint_rate_check(attachment_export_limiter, client_key)
+        allowed, retry_after = _endpoint_rate_check(attachment_export_limiter, client_key, request)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -4533,7 +4648,7 @@ async def require_access_token(request: Request, call_next):
 
     if path == "/api/attachments" and request.method == "POST":
         client_key = _rate_limit_key(request)
-        allowed, retry_after = _endpoint_rate_check(attachment_limiter, client_key)
+        allowed, retry_after = _endpoint_rate_check(attachment_limiter, client_key, request)
         if not allowed:
             return add_security_headers(JSONResponse(
                 status_code=429,
@@ -10850,9 +10965,42 @@ async def _weekly_report_impl(
                 text = f"{member}：{text}"
             critical_items.append(text)
 
-    streak = _streak_info(
-        await asyncio.to_thread(store.recorded_days, profile, 3650)
-    )
+    if family_scope:
+        # 第185轮 [18]：家庭范围的连续记录不能把不同成员的记录日期并集
+        # 当成同一个人的连续天数——逐成员计算后取当前连续最长的成员
+        # 并附 by_member 明细
+        recorded_by_profile = await asyncio.to_thread(
+            store.recorded_days_by_profile, 3650
+        )
+        streaks_by_member = {
+            str(name): _streak_info(list(days or []))
+            for name, days in (recorded_by_profile or {}).items()
+        }
+        unassigned_days = await asyncio.to_thread(
+            store.recorded_days, "", 3650
+        )
+        if unassigned_days:
+            streaks_by_member[""] = _streak_info(list(unassigned_days))
+        if streaks_by_member:
+            best_name, best_streak = max(
+                streaks_by_member.items(),
+                key=lambda item: (
+                    item[1]["current"],
+                    item[1]["best"],
+                    item[1]["days_last_30"],
+                ),
+            )
+            streak = {
+                **best_streak,
+                "member": best_name,
+                "by_member": streaks_by_member,
+            }
+        else:
+            streak = _streak_info([])
+    else:
+        streak = _streak_info(
+            await asyncio.to_thread(store.recorded_days, profile, 3650)
+        )
 
     return {
         "profile": profile or "",
@@ -11797,6 +11945,7 @@ def _build_health_insights(
     # 合并依从率会把一种从未打卡的药稀释到 60% 以上：家庭与单档案
     # 都按「每种药单独判断」取最差打卡率
     worst = None
+    low_rows = []
     exempt_expected = 0
     exempt_doses = 0
     for row in (report.get("medications") or {}).get(
@@ -11819,22 +11968,38 @@ def _build_health_insights(
                 continue
             # 每周一次的低频药完全没打卡同样是 0%，不能被 >=3 阈值
             # 过滤后返回 all_clear
+            # 第185轮 [17]：家庭范围保留全部低依从成员（每药一条），
+            # 不能只显示全员最差一条而静默丢弃其他成员
+            if family_scope and rate < 60:
+                low_rows.append((rate, row))
             if worst is None or rate < worst[0]:
                 worst = (rate, row)
-    if worst is not None and worst[0] < 60:
-        rate = int(worst[0])
-        row = worst[1]
-        member = row.get("profile") or ""
-        if family_scope:
+    if family_scope and low_rows:
+        for low_rate, low_row in sorted(
+            low_rows, key=lambda item: item[0]
+        ):
+            rate = int(low_rate)
+            member = low_row.get("profile") or ""
             label = "·".join(
                 part for part in (
-                    member, row.get("name") or ""
+                    member, low_row.get("name") or ""
                 ) if part
             ) or "药物"
             if not member:
-                label = f"未指定档案 · {row.get('name') or '药物'}"
-        else:
-            label = row.get("name") or "药物"
+                label = f"未指定档案 · {low_row.get('name') or '药物'}"
+            insights.append(_health_insight(
+                "adherence",
+                "warning" if rate < 40 else "info",
+                f"{label} 近 {days} 天打卡 {rate}%",
+                f"应服 {low_row.get('expected')} 次，"
+                f"已打卡 {low_row.get('doses')} 次。",
+                "漏服较多时可调整用药提醒或与医生确认服药方案。",
+                "medication",
+            ))
+    elif worst is not None and worst[0] < 60:
+        rate = int(worst[0])
+        row = worst[1]
+        label = row.get("name") or "药物"
         insights.append(_health_insight(
             "adherence",
             "warning" if rate < 40 else "info",
@@ -12348,6 +12513,8 @@ def _build_health_insights(
             24,
             8 * max(len(family_members), 1) + member_alert_total,
             member_alert_total + 24,
+            # 第185轮复核 [13]：逐药依从性告警同样计入上限，不能被截断
+            member_alert_total + len(low_rows) + 24,
         )
     else:
         limit = 8
@@ -17232,11 +17399,32 @@ async def family_compare(metric: str = "weight", days: int = 30):
             series = await asyncio.to_thread(
                 store.metric_daily_series, name, metric, days
             )
-            if not series:
-                continue
-            totals = [row["total"] for row in series]
             target = summary.get("target")
             target_lb = summary.get("target_lower_bound")
+            if not series:
+                # 第185轮 [20]：无记录成员同样保留一行（count=0），
+                # 与非每日分支一致，不能从家庭对比里消失
+                rows.append({
+                    "name": name,
+                    "count": 0,
+                    "day_count": 0,
+                    "avg_value1": None,
+                    "avg_value2": None,
+                    "min_value1": None,
+                    "max_value1": None,
+                    "latest": None,
+                    "within_target": None,
+                    "target_lower_bound": target_lb,
+                    "target": target,
+                    "daily_total": summary.get("daily_total"),
+                    "daily_count": summary.get("daily_count"),
+                    "daily_within_target": summary.get(
+                        "daily_within_target"
+                    ),
+                    "daily_metric": True,
+                })
+                continue
+            totals = [row["total"] for row in series]
             within = None
             if target is not None:
                 try:
@@ -17252,7 +17440,10 @@ async def family_compare(metric: str = "weight", days: int = 30):
             latest_day = series[-1]
             rows.append({
                 "name": name,
-                "count": len(series),
+                # 第185轮 [20]：count 为记录条数（与非每日指标语义一致），
+                # 天数单独放在 day_count（前端/CSV 对每日累计指标按天展示）
+                "count": int(summary.get("count") or 0),
+                "day_count": len(series),
                 "avg_value1": round(sum(totals) / len(totals), 1),
                 "avg_value2": None,
                 "min_value1": min(totals),
@@ -17333,10 +17524,24 @@ async def export_family_compare_csv(metric: str = "weight", days: int = 30):
             return str(value)
         return str(int(number)) if number.is_integer() else f"{number:g}"
 
-    rows = [[
-        "档案", "指标", "单位", "天数", "平均", "最低", "最高",
-        "次数", "达标次数", "最近日期", "最近值", "今日累计",
-    ]]
+    from memory.session_store import DAILY_ACCUMULATING_METRICS
+
+    daily_metric = (
+        str(data.get("metric") or "") in DAILY_ACCUMULATING_METRICS
+    )
+    if daily_metric:
+        # 第185轮 [20]：每日累计指标按天展示（记录天数/日均），
+        # 不再把天数标成「次数」
+        rows = [[
+            "档案", "指标", "单位", "天数", "日均", "最低日均",
+            "最高日均", "记录天数", "达标天数", "最近日期",
+            "最近日均", "今日累计",
+        ]]
+    else:
+        rows = [[
+            "档案", "指标", "单位", "天数", "平均", "最低", "最高",
+            "次数", "达标次数", "最近日期", "最近值", "今日累计",
+        ]]
     for item in data["profiles"]:
         avg = fmt(item.get("avg_value1"))
         if item.get("avg_value2") is not None:
@@ -17353,7 +17558,10 @@ async def export_family_compare_csv(metric: str = "weight", days: int = 30):
             csv_safe_cell(avg),
             csv_safe_cell(fmt(item.get("min_value1"))),
             csv_safe_cell(fmt(item.get("max_value1"))),
-            str(int(item.get("count") or 0)),
+            str(int(
+                (item.get("day_count") if daily_metric
+                 else item.get("count")) or 0
+            )),
             csv_safe_cell(fmt(item.get("within_target"))),
             csv_safe_cell(latest.get("measured_at", "")),
             csv_safe_cell(latest_value),

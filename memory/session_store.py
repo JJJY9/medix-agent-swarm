@@ -6444,8 +6444,10 @@ class SessionStore:
                 # 外来源备份导入：本地新建行不能认领备份记录
                 # （第一百四十九轮 [3][7]）
                 return None
-            if raw_id > 0:
-                claim_owner[candidate] = raw_id
+            # 第185轮 [11]：无 id/去重行的负合成键 raw_id 同样记录认领
+            # 归属，否则 _other_backup_row_survives 的 claim_owner 口径
+            # 查不到本轮被兄弟行认领的存活行，二次导入重复补插
+            claim_owner[candidate] = raw_id
             if mark_moved:
                 moved.add(candidate)
             matched.add(candidate)
@@ -7080,13 +7082,104 @@ class SessionStore:
             不能被当前成员用「本地编辑过」认领，否则另一成员被删的
             记录丢失、改挂前的旧副本会在原成员名下复活。
             """
-            if (
-                not backup_ids
-                or not backup_profiles
-                or raw_id <= 0
-                or candidate == raw_id
-                or candidate not in backup_ids
-            ):
+            if not backup_profiles or candidate == raw_id:
+                return False
+            current_profile = str(row_profile or "")
+            if not current_profile and columns and columns[0] == "profile":
+                current_profile = str(values[0])
+            if not current_profile:
+                return False
+            if raw_id <= 0 or candidate not in backup_ids:
+                # 第185轮 [12]：主键漂移/无 id 备份时候选本地 id 不在
+                # backup_ids：按 created_at + 档案 + 软字段在备份元数据里
+                # 查找候选所属的另一成员备份行（如妈妈 A/n3 被本地改成
+                # note n1 的存活行），命中即不得被本行认领
+                if not backup_ids:
+                    return False
+                if not _candidate_edited(candidate):
+                    return False
+                try:
+                    local_row = self._conn.execute(
+                        f"SELECT profile FROM {table} WHERE id = ?",
+                        (candidate,),
+                    ).fetchone()
+                except sqlite3.Error:
+                    local_row = None
+                if local_row is None:
+                    return False
+                local_profile = _normalize_profile_name(
+                    str(local_row["profile"] or "")
+                )
+                wanted_profile = _normalize_profile_name(current_profile)
+                if not local_profile or local_profile == wanted_profile:
+                    return False
+                created_key = str(created_at_value or "")
+                soft_columns = IMPORT_SOFT_COLUMNS.get(table)
+                local_soft = None
+                if soft_columns and backup_softs:
+                    try:
+                        soft_row = self._conn.execute(
+                            f"SELECT {', '.join(soft_columns)}"
+                            f" FROM {table} WHERE id = ?",
+                            (candidate,),
+                        ).fetchone()
+                    except sqlite3.Error:
+                        soft_row = None
+                    if soft_row is not None:
+                        local_soft = self._db_content_fingerprint(
+                            soft_row, soft_columns
+                        )
+                for other_id, other_profile in backup_profiles.items():
+                    if other_id in (raw_id, 0):
+                        continue
+                    if _normalize_profile_name(
+                        other_profile or ""
+                    ) != local_profile:
+                        continue
+                    if (
+                        backup_created
+                        and created_key
+                        and backup_created.get(other_id) != created_key
+                    ):
+                        continue
+                    if (
+                        soft_columns
+                        and backup_softs
+                        and local_soft is not None
+                        and backup_softs.get(other_id) is not None
+                        and backup_softs.get(other_id) != local_soft
+                    ):
+                        continue
+                    # 第185轮复核 [9]：候选内容列还须属于该兄弟备份行；
+                    # 内容（如到期日）明显不同说明候选是本行改挂版本
+                    if content_columns and backup_contents:
+                        expected_content = backup_contents.get(other_id)
+                        if expected_content is not None:
+                            try:
+                                content_row = self._conn.execute(
+                                    f"SELECT {', '.join(content_columns)}"
+                                    f" FROM {table} WHERE id = ?",
+                                    (candidate,),
+                                ).fetchone()
+                            except sqlite3.Error:
+                                content_row = None
+                            if (
+                                content_row is None
+                                or self._db_content_fingerprint(
+                                    content_row, content_columns
+                                ) != expected_content
+                            ):
+                                continue
+                    # 兄弟备份行已另有独立本地存活行时，候选不是它的
+                    # 版本（避免误阻止本行认领改挂存活行）
+                    if _other_backup_row_survives(
+                        int(other_id),
+                        count_own_claims=True,
+                        exclude_local=int(candidate),
+                        include_primary_id=True,
+                    ):
+                        continue
+                    return True
                 return False
             other_profile = backup_profiles.get(candidate)
             if other_profile is None:
@@ -7097,11 +7190,6 @@ class SessionStore:
                 # 同秒读数会被反复补插（第八十五轮）。认领者口径与
                 # 主键撞号检查一致：被该备份记录本轮自己认领的恢复
                 # 副本仍是它的存活行（第一百零四轮 [8]）
-                return False
-            current_profile = str(row_profile or "")
-            if not current_profile and columns and columns[0] == "profile":
-                current_profile = str(values[0])
-            if not current_profile:
                 return False
             if not _same_backup_origin():
                 return False
@@ -7977,6 +8065,9 @@ class SessionStore:
                         row["profile"] or ""
                     )
                     != expected_profile
+                    # 第185轮 [10]：本轮已认领/改挂给该兄弟备份行的
+                    # 存活行档案可能与备份档案不同，仍是它的存活证据
+                    and claim_owner.get(local_id) != other_id
                 ):
                     continue
                 if (
@@ -8048,6 +8139,14 @@ class SessionStore:
                     # （第一百三十五轮 [6]）
                     return True
             created_key = str(created_at_value or "")
+            # 第185轮 [10]：只把与本行同档案、或同软字段+内容指纹
+            # （如提醒同标题+同到期日）相关的同秒备份行当作备注归属
+            # 候选；无关成员的偶然同备注（n1）不能把候选判给兄弟
+            row_profile_key = _normalize_profile_name(
+                row_profile or ((backup_profiles or {}).get(raw_id) or "")
+            )
+            own_soft = (backup_softs or {}).get(raw_id)
+            own_content = (backup_contents or {}).get(raw_id)
             for other_id in (backup_contents or {}):
                 if other_id == raw_id:
                     continue
@@ -8055,6 +8154,23 @@ class SessionStore:
                     backup_created
                     and backup_created.get(other_id) != created_key
                 ):
+                    continue
+                other_same_profile = bool(
+                    backup_profiles
+                    and row_profile_key
+                    and _normalize_profile_name(
+                        (backup_profiles or {}).get(other_id) or ""
+                    )
+                    == row_profile_key
+                )
+                other_related = bool(
+                    backup_softs
+                    and own_soft is not None
+                    and (backup_softs or {}).get(other_id) == own_soft
+                    and own_content is not None
+                    and backup_contents.get(other_id) == own_content
+                )
+                if not (other_same_profile or other_related):
                     continue
                 other_note = _expected_note_key(other_id)
                 if other_note is None:
@@ -13908,6 +14024,29 @@ class SessionStore:
                             and local_created >= renamed_at
                         ):
                             resolved = target
+                    if exported_at and resolved == name:
+                        # 第185轮 [8]：删除并重建同名档案后恢复删除前的旧
+                        # 备份：本地同名档案在导出之后才新建、备份内档案早于
+                        # 导出，且本地有该名删除墓碑——备份记录属于已删除的
+                        # 旧患者，恢复到归档标识，不能并入新患者档案
+                        snapshot_created = live_created.get(
+                            normalized_name, ""
+                        )
+                        local_created = self._local_profile_created_at(name)
+                        deleted_at = self.profile_deleted_at(name)
+                        if (
+                            snapshot_created
+                            and snapshot_created < exported_at
+                            and local_created
+                            and local_created > exported_at
+                            and deleted_at
+                            and local_created >= deleted_at
+                        ):
+                            resolved = (
+                                self._stable_archived_profile_key_locked(
+                                    name
+                                )
+                            )
                     cache[name] = resolved or name
                 except Exception:
                     cache[name] = name
@@ -13943,7 +14082,10 @@ class SessionStore:
             for item in profiles:
                 if isinstance(item, dict) and item.get("name"):
                     replacement = mapped(item.get("name"))
-                    if replacement != item.get("name"):
+                    if (
+                        replacement != item.get("name")
+                        and not _is_archived_profile_name(replacement)
+                    ):
                         item = {**item, "name": replacement}
                         changed = True
                 new_profiles.append(item)
@@ -21023,20 +21165,12 @@ class SessionStore:
             profiles.append(item)
         return profiles
 
-    def _archive_retained_profile_data_locked(self, name: str) -> str:
-        """第184轮 [8]：同名重建前把墓碑名下旧患者数据迁到归档标识。
+    def _archived_profile_key_locked(self, name: str) -> str:
+        """第185轮 [8]：同名重建档案的归档标识（「（已删除）」/「（已删除 N）」）。
 
         归档键按 MAX_PROFILE_NAME_LENGTH 预留后缀长度截断基础名，
-        保证读路径 _normalize_profile_name 后仍能精确匹配；复核 [8][11]
-        修复长档案名归档键超过 40 字被截断/串到新档案。
+        保证读路径 _normalize_profile_name 后仍能精确匹配。
         """
-        tombstone = self._conn.execute(
-            "SELECT 1 FROM profile_deletions"
-            " WHERE profile_hash = ? LIMIT 1",
-            (_profile_deletion_key(name),),
-        ).fetchone()
-        if tombstone is None:
-            return ""
         max_len = MAX_PROFILE_NAME_LENGTH
         index = 1
         while True:
@@ -21057,8 +21191,76 @@ class SessionStore:
                     used = True
                     break
             if not used:
-                break
+                return archive_key
             index += 1
+
+    def _tombstone_archive_state_key(self, name: str) -> str:
+        """第185轮复核 [1]：墓碑（最近一次删除时间）→归档标识的稳定侧车键。"""
+        key_hash = _profile_deletion_key(name)
+        if not key_hash:
+            return ""
+        row = self._conn.execute(
+            "SELECT MAX(deleted_at) AS deleted_at FROM profile_deletions"
+            " WHERE profile_hash = ?",
+            (key_hash,),
+        ).fetchone()
+        deleted_at = str(row["deleted_at"] or "") if row is not None else ""
+        if not deleted_at:
+            return ""
+        return f"profile_archive_key:{key_hash}:{deleted_at}"
+
+    def _remember_archived_profile_key_locked(
+        self, name: str, archive_key: str
+    ) -> None:
+        state_key = self._tombstone_archive_state_key(name)
+        if not state_key or not archive_key:
+            return
+        try:
+            self._conn.execute(
+                "INSERT INTO app_state(key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (state_key, archive_key),
+            )
+        except sqlite3.Error:
+            pass
+
+    def _stable_archived_profile_key_locked(self, name: str) -> str:
+        """第185轮复核 [1]：同一删除墓碑始终映射到同一归档标识，
+        重复导入同一旧备份时不再每次生成新后缀而整批复制记录。"""
+        state_key = self._tombstone_archive_state_key(name)
+        if state_key:
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM app_state WHERE key = ?",
+                    (state_key,),
+                ).fetchone()
+            except sqlite3.Error:
+                row = None
+            stored = str(row["value"] or "") if row is not None else ""
+            if stored:
+                return stored
+        archive_key = self._archived_profile_key_locked(name)
+        self._remember_archived_profile_key_locked(name, archive_key)
+        return archive_key
+
+    def _archive_retained_profile_data_locked(self, name: str) -> str:
+        """第184轮 [8]：同名重建前把墓碑名下旧患者数据迁到归档标识。
+
+        归档键按 MAX_PROFILE_NAME_LENGTH 预留后缀长度截断基础名，
+        保证读路径 _normalize_profile_name 后仍能精确匹配；复核 [8][11]
+        修复长档案名归档键超过 40 字被截断/串到新档案。
+        """
+        tombstone = self._conn.execute(
+            "SELECT 1 FROM profile_deletions"
+            " WHERE profile_hash = ? LIMIT 1",
+            (_profile_deletion_key(name),),
+        ).fetchone()
+        if tombstone is None:
+            return ""
+        archive_key = self._archived_profile_key_locked(name)
+        # 第185轮复核 [1]：记录本次墓碑对应的归档标识，后续旧备份恢复
+        # 映射到同一归档桶，保证重复导入幂等
+        self._remember_archived_profile_key_locked(name, archive_key)
         for archive_table, archive_col in self._PROFILE_NAME_TABLES:
             if archive_table in ("patient_profiles", "sessions"):
                 continue
@@ -21786,10 +21988,12 @@ class SessionStore:
 
         # 步数/饮水的目标是每日总量：给出今日累计与达标情况，
         # 单条记录不参与这条判定（历史「达标条数」语义保持不变）
+        # 第185轮 [9]：未指定档案（profile=None 全员范围）时不能把不同
+        # 成员的步数/饮水相加成一个人的「今日累计」，置空由按成员统计承担
         daily_total = None
         daily_count = 0
         daily_within_target = None
-        if metric in DAILY_ACCUMULATING_METRICS:
+        if metric in DAILY_ACCUMULATING_METRICS and profile is not None:
             today_start = now.replace(
                 hour=0, minute=0, second=0, microsecond=0
             )
@@ -21824,6 +22028,8 @@ class SessionStore:
             "metric": metric,
             "count": count,
             "days": days,
+            # 第185轮 [9]：未指定档案时明确标注为全员聚合
+            "all_profiles": profile is None,
             "value1": value1,
             "value2": value2,
             "latest": (
@@ -21985,6 +22191,23 @@ class SessionStore:
                         f"UPDATE reminders SET {', '.join(updates)}"
                         " WHERE id = ?",
                         update_params,
+                    )
+                if profile_changed:
+                    # 第185轮 [13]：已完成接种提醒是历史，同样随疫苗改档案
+                    # 迁移（不刷新 updated_at，避免击穿已删提醒墓碑），
+                    # 与 update_medication/update_appointment 同口径
+                    self._conn.execute(
+                        """
+                        UPDATE reminders
+                           SET profile = ?
+                         WHERE vaccination_id = ? AND done = 1
+                           AND profile != ?
+                        """,
+                        (
+                            normalized["profile"],
+                            int(vaccination_id),
+                            normalized["profile"],
+                        ),
                     )
             # 只有下一剂日期变化才同步接种提醒；只改备注/剂次不能把
             # 用户手动推迟的提醒拨回原日期。清空日期表示系列结束
@@ -29915,6 +30138,84 @@ class SessionStore:
                     except sqlite3.Error:
                         linked_visit_days = set()
                     linked_visit_days.discard("")
+                    # 第185轮 [14]：备注本身是否系统自动复诊计划日格式
+                    # （复诊 2026-11-30）：这种备注的日期就是旧计划日，
+                    # 不能当作无关日期
+                    auto_plan_match = _AUTO_REMINDER_PLAN_RE.match(
+                        note_text
+                    )
+                    auto_plan_day = (
+                        auto_plan_match.group(1)
+                        if auto_plan_match is not None else ""
+                    )
+                    # 第185轮复核 [10]：备注日期与提醒自身到期日/次日一致
+                    # 时同样说明备注写的是旧计划日（自定义文案如「复查
+                    # 2026-11-30」），不能当作无关日期写当前计划墓碑
+                    own_plan_dates = set()
+                    if auto_plan_day:
+                        own_plan_dates.add(auto_plan_day)
+                    due_day_text = str(
+                        doomed_row["due_at"] or ""
+                    )[:10]
+                    if due_day_text:
+                        own_plan_dates.add(due_day_text)
+                        try:
+                            own_plan_dates.add(
+                                (
+                                    datetime.strptime(
+                                        due_day_text, "%Y-%m-%d"
+                                    ) + timedelta(days=1)
+                                ).strftime("%Y-%m-%d")
+                            )
+                        except (ValueError, TypeError):
+                            pass
+                    # 第185轮 [14]：目标预约的当前计划日与已知历史计划日
+                    # （改期记录 previous/last_previous）。备注首日期不在
+                    # 其中说明是化验单日期等无关日期，不是旧计划
+                    known_plan_days = set(linked_visit_days)
+                    for target_id in marker_targets:
+                        known_row = self._conn.execute(
+                            "SELECT scheduled_at FROM appointments"
+                            " WHERE id = ?",
+                            (int(target_id),),
+                        ).fetchone()
+                        if known_row is not None:
+                            known_day = str(
+                                known_row["scheduled_at"] or ""
+                            )[:10]
+                            if known_day:
+                                known_plan_days.add(known_day)
+                        if visit_plan_days.get(int(target_id)):
+                            known_plan_days.add(
+                                visit_plan_days[int(target_id)]
+                            )
+                        try:
+                            resched_raw = str(
+                                self.get_app_state(
+                                    "appointment_rescheduled_"
+                                    f"{int(target_id)}"
+                                ) or ""
+                            )
+                        except sqlite3.Error:
+                            resched_raw = ""
+                        if resched_raw and resched_raw != "1":
+                            try:
+                                state_data = json.loads(resched_raw)
+                            except (TypeError, ValueError):
+                                state_data = None
+                            if isinstance(state_data, dict):
+                                known_plan_days.update(
+                                    str(day)[:10]
+                                    for day in (
+                                        state_data.get("previous") or []
+                                    )
+                                    if day
+                                )
+                                last_prev = str(
+                                    state_data.get("last_previous") or ""
+                                )[:10]
+                                if last_prev:
+                                    known_plan_days.add(last_prev)
                     for target_id in marker_targets:
                         appt_row = self._conn.execute(
                             "SELECT scheduled_at, status FROM appointments"
@@ -29958,6 +30259,19 @@ class SessionStore:
                                 + r"(?!\d)",
                                 note_text,
                             ):
+                                day_targets.add(int(target_id))
+                                plan_day_overrides[int(target_id)] = (
+                                    candidate_day
+                                )
+                            elif (
+                                candidate_day
+                                and plan_day not in known_plan_days
+                                and plan_day not in own_plan_dates
+                            ):
+                                # 第185轮 [14]：备注首日期既不是当前计划日
+                                # 也不是任何已知旧计划日（化验单等无关日期）
+                                # 时，仍按当前计划写墓碑，删除后改期不能把
+                                # 用户刚删除的复诊提醒复活
                                 day_targets.add(int(target_id))
                                 plan_day_overrides[int(target_id)] = (
                                     candidate_day

@@ -876,18 +876,61 @@ _STOP_QUESTION_SUFFIX = re.compile(
     r"^\s*(?:可以吗|行吗|好吗|行不行|可以么|能行吗|能不能|可不可以|"
     r"好不好|能停吗|可以吧|可以停药吗|是否|吗|么)"
 )
+# 第185轮 [3]：停药动词后接疑问/担忧谓语（停药有风险吗/停用需要注意
+# 什么/停药可以吃布洛芬吗/停用注意事项有哪些）是询问而非陈述已停药，
+# 按仍在用药处理
+_STOP_QUERY_PREDICATE_RE = re.compile(
+    r"(?:有(?:什么|啥)?风险|有哪些风险|风险大吗|有危险|危险吗|"
+    r"有影响|会影响|要紧吗|需要注意|注意(?:什么|哪些|事项)|要注意|"
+    r"有什么(?:危害|影响|副作用)|怎么办|怎么停|"
+    r"可以吃|可以服|能吃|能服|能不能吃|可不可以吃|能否吃|"
+    r"会不会|是否)"
+    r"|[吗么][？?]?\s*$|[？?]\s*$"
+)
+#: 第185轮复核 [8]：分句内含明确停药时长（两年了呢/两年后可以吃）
+#: 时是已停药的陈述，不能把语气词或对另一药的「能吃」当停药疑问
+_STOP_DURATION_IN_CLAUSE_RE = re.compile(
+    r"(?:半年|大半年|好几年|好久|很久|"
+    r"[0-9一二两三四五六七八九十半几]+\s*(?:个)?\s*"
+    r"(?:月|天|日|周|星期|年))"
+)
+
+
+def _stop_suffix_asks_question(suffix: str) -> bool:
+    clause = re.split(
+        r"[，。；;,.!?！？\n]", str(suffix or ""), maxsplit=1
+    )[0]
+    if not clause:
+        return False
+    if _STOP_DURATION_IN_CLAUSE_RE.search(clause) is not None:
+        return False
+    return _STOP_QUERY_PREDICATE_RE.search(clause) is not None
+
 #: 药名之后的换药语序：「华法林两年前就改成氯吡格雷了」：本药已被
 #: 换掉，不应按在用药物参与相互作用检查（第一百零九轮 [16]）。
 #: 只有换药目标确实是另一种已知药物时才算换药：剂量/频次/剂型/
 #: 服法变化（改成吃半片、改为隔天一次、换成肠溶片）仍在服用
 #: （第一百一十轮 [1][7][11]）。
+#: 第185轮 [7]：长备选（换成了/改成了）必须排在短备选（换成/改成）
+#: 之前，否则 group(1) 会多出「了」；补齐改用/改吃/改服/换用/换吃/换服
 _SWITCH_VERB_SUFFIX_RE = re.compile(
-    r"^[^，。；,.!?！？\n]{0,12}?(?:改为|改成|换成|换为|换成了|改成了)"
+    r"^[^，。；,.!?！？\n]{0,12}?(?:换成了|改成了|换为了|改为了|"
+    r"改用|改吃|改服|换用|换吃|换服|改为|改成|换成|换为)"
     r"\s*(.{1,20})"
 )
 #: 换药目标里可先剥掉的口语服法/程度前缀
 _SWITCH_TARGET_PREFIX_RE = re.compile(
-    r"^(?:吃了?|服用|口服|含服|嚼服|继续|仍|还|只|每次|每天|改吃)\s*"
+    r"^(?:了|为|吃了?|服用|口服|含服|嚼服|继续|仍|还|只|每次|每天|"
+    r"改吃|改用|改服|换吃|换用|换服)\s*"
+)
+#: 第185轮 [7]：英文换药语序（switched/changed from X to Y）
+_EN_SWITCH_VERB_PREFIX_RE = re.compile(
+    r"\b(?:switched|changed|moved|transitioned)\s+from\s+[^.;,!?]{0,30}?$",
+    re.IGNORECASE,
+)
+_EN_SWITCH_TO_SUFFIX_RE = re.compile(
+    r"^\s*(?:over\s+)?to\s+(.{1,40})",
+    re.IGNORECASE,
 )
 
 
@@ -911,9 +954,33 @@ def _switch_target_is_known_drug(target: str) -> bool:
     return False
 
 
-def _switched_away_to_drug(suffix: str) -> bool:
+#: 第185轮复核 [0]：换药疑问/意向语境（能否改服/可以改用/打算换成…）
+#: 仍是询问，当前仍在服用原药，不能按已换药停用
+_SWITCH_INTENT_MARKER_RE = re.compile(
+    r"能否|能不能|可不可以|可以|可否|要不要|该不该|应不应该|是否|"
+    r"打算|准备|计划|考虑|想|怎么|如何|何时|什么时候|"
+    r"吗|么|[？?]"
+)
+
+
+def _switched_away_to_drug(suffix: str, prefix: str = "") -> bool:
     """suffix 是否以「改为/换成 <另一已知药物>」表示已换药。"""
-    match = _SWITCH_VERB_SUFFIX_RE.match(str(suffix or ""))
+    text = str(suffix or "")
+    match = _SWITCH_VERB_SUFFIX_RE.match(text)
+    if match is None:
+        return False
+    if _SWITCH_INTENT_MARKER_RE.search(text) is not None:
+        return False
+    if _SWITCH_INTENT_MARKER_RE.search(str(prefix or "")) is not None:
+        return False
+    return _switch_target_is_known_drug(match.group(1))
+
+
+def _switched_away_to_drug_en(prefix: str, suffix: str) -> bool:
+    """第185轮 [7]：英文「switched/changed from X to Y」换药。"""
+    if _EN_SWITCH_VERB_PREFIX_RE.search(str(prefix or "")) is None:
+        return False
+    match = _EN_SWITCH_TO_SUFFIX_RE.match(str(suffix or ""))
     if match is None:
         return False
     return _switch_target_is_known_drug(match.group(1))
@@ -2440,7 +2507,10 @@ def _recent_stop_across_comma_zh(prefix: str, suffix: str, long_suffix: str) -> 
     rest = long_suffix or ""
     if suffix and rest.startswith(suffix):
         rest = rest[len(suffix):]
-    tail = re.sub(r"^[，。；,.!?！？\s]+", "", rest)
+    # 第185轮 [6]：只跨逗号边界，不跨句号；句号后的时长属于下一句
+    if re.match(r"\s*[。；;！!？?.]", rest or "") is not None:
+        return False
+    tail = re.sub(r"^[，,\s]+", "", rest)
     first = re.split(r"[，。；,.!?！？\n]", tail, maxsplit=1)[0]
     return _RECENT_STOP_FOLLOW_ZH_RE.match(first.strip()) is not None
 
@@ -2548,11 +2618,15 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or _NEGATED_STOP_PREFIX_EN.search(prefix)
                 or _INTENT_STOP_PREFIX.search(prefix)
                 or _INTENT_STOP_SUFFIX.search(suffix)
-                # 停用X可以吗：宾语后置的情态疑问仍是询问，按仍在
-                # 用药处理（第一百零一轮 [11]）
+                # 停用X可以吗：宾语后置的情态疑问仍是询问，按仍在用药
+                # 处理（第一百零一轮 [11]）；第185轮 [3]：停药动词后接
+                # 担忧/疑问谓语（有风险吗/需要注意什么）同样按在用
                 or (
                     _STOPPED_USE_PREFIX.search(prefix)
-                    and _STOP_QUESTION_SUFFIX.search(suffix)
+                    and (
+                        _STOP_QUESTION_SUFFIX.search(suffix)
+                        or _stop_suffix_asks_question(suffix)
+                    )
                 )
                 or _NEGATED_STOP_SUFFIX.search(suffix)
                 or _CONTINUOUS_USE_PREFIX.search(prefix)
@@ -2615,8 +2689,10 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or _STOPPED_USE_PREFIX_LONG.search(prefix)
                 # 药名后置的既往否定 + 拟用询问（布洛芬没吃过，
                 # 想吃一片可以吗）按拟用处理（第一百五十五轮 [4]）
+                # 第185轮 [3]：同分句疑问/担忧谓语（停药有风险吗）不是已停药
                 or (
                     _STOPPED_USE_SUFFIX.search(suffix)
+                    and not _stop_suffix_asks_question(suffix)
                     and not (
                         _INTENT_USE_SUFFIX.search(long_suffix)
                         and not _intent_targets_other(
@@ -2625,6 +2701,7 @@ def _alias_matches(text: str, alias: str) -> bool:
                     )
                 )
                 or _dose_stop_suffix(suffix, alias_lower) == "stopped"
+                or _switched_away_to_drug_en(prefix, suffix)
                 or (
                     _BRACKET_STOP_SUFFIX.search(suffix)
                     and not _bracket_stop_is_recent(suffix)
@@ -2699,10 +2776,14 @@ def _alias_matches(text: str, alias: str) -> bool:
             or _NEGATED_STOP_SUFFIX.search(suffix)
             or _INTENT_STOP_SUFFIX.search(suffix)
             # 停用X可以吗：宾语后置的情态疑问仍是询问，按仍在用药
-            # 处理（第一百零一轮 [11]）
+            # 处理（第一百零一轮 [11]）；第185轮 [3]：停药动词后接
+            # 担忧/疑问谓语（有风险吗/需要注意什么）同样按在用
             or (
                 _STOPPED_USE_PREFIX.search(prefix)
-                and _STOP_QUESTION_SUFFIX.search(suffix)
+                and (
+                    _STOP_QUESTION_SUFFIX.search(suffix)
+                    or _stop_suffix_asks_question(suffix)
+                )
             )
             or _INTENT_STOP_PREFIX.search(prefix)
             or (
@@ -2757,8 +2838,10 @@ def _alias_matches(text: str, alias: str) -> bool:
             or _STOPPED_USE_PREFIX_LONG.search(prefix)
             # 药名后置的既往否定 + 拟用询问（布洛芬没吃过，想吃一片
             # 可以吗）按拟用处理（第一百五十五轮 [4]）
+            # 第185轮 [3]：同分句疑问/担忧谓语（停药有风险吗）不是已停药
             or (
                 _STOPPED_USE_SUFFIX.search(suffix)
+                and not _stop_suffix_asks_question(suffix)
                 and not (
                     _INTENT_USE_SUFFIX.search(long_suffix)
                     and not _intent_targets_other(long_suffix, alias_lower)
@@ -2768,7 +2851,7 @@ def _alias_matches(text: str, alias: str) -> bool:
             # 「华法林两年前就改成氯吡格雷了」：本药已被换掉；剂量/
             # 频次/服法变化（改成吃半片/隔天一次）不算换药
             # （第一百零九轮 [16]、第一百一十轮 [1][7]）
-            or _switched_away_to_drug(suffix)
+            or _switched_away_to_drug(suffix, prefix)
             or (
                 _BRACKET_STOP_SUFFIX.search(suffix)
                 and not _bracket_stop_is_recent(suffix)
@@ -3474,15 +3557,17 @@ def _patient_self_mentioned(clause: str) -> bool:
         clause.lower(),
     )
     if re.search(
-        r"(?:^|[\s,;])i\s*'?(?:m|ve)\b"
+        r"(?:(?:^|[\s,;])i\s*'?(?:m|ve)\b"
         # 第183轮 [8]：允许 i 与动词间的 also/still/currently 等副词
         # （My father takes warfarin and I also take warfarin）
         r"|(?:^|[\s,;])i\s+(?:(?:also|still|currently|now|always|too|"
         r"usually|regularly|sometimes|myself)\s+)*"
-        r"(?:am|have|had|was|were|on|take|took|use|using|taking)\b"
+        r"(?:am|have|had|was|were|on|take|took|use|using|taking)\b)"
         # 第184轮复核 [6]：排除 I was wondering / I have a question
-        # 等为家属发问的框架
-        r"(?!\s+(?:to\s+know|wondering|worried|concerned|asking|"
+        # 等为家属发问的框架；第185轮 [8]：负向前瞻必须作用于两个分支
+        # （I'm wondering/I'm asking/I've been wondering 同样排除）
+        r"(?!\s+(?:(?:also|still|just|really|currently|now|been)\s+)*"
+        r"(?:to\s+know|wondering|worried|concerned|asking|"
         r"curious|a\s+question))",
         english,
     ):
@@ -3529,18 +3614,50 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
     source_text = _normalize_menstrual_nicknames(text)
     # ASCII 句点同样是分句边界（小数除外）：英文家属分句只丢
     # 自身一句，不能吞掉后面的患者提问（第一百三十三轮 [4]）
-    clauses = re.split(
-        r"[，,。；;！!？?\n]|(?<!\d)\.|\.(?!\d)", source_text
+    # 第185轮 [6]：保留下来的分句按原分隔符拼接（不再统一改写成
+    # 逗号），句号后的另一句不能被跨句桥接到停药动词
+    pieces = re.split(
+        r"([，,。；;！!？?\n]|(?<!\d)\.|\.(?!\d))", source_text
     )
+    clauses = pieces[0::2]
+    seps = pieces[1::2]
     child_patient = _child_patient_context(context)
     kept: List[str] = []
+    pending_sep = ""
     drop_next = False
+
+    def _sep_after(idx: int) -> str:
+        return seps[idx] if idx < len(seps) else ""
+
+    def _merge_sep(first: str, second: str) -> str:
+        # 第185轮复核 [7]：丢弃中间分句时保留强句界（句号/分号/问号），
+        # 不能只沿用前一个保留分句后的逗号
+        strong = ("。", "；", ";", "！", "!", "？", "?", "\n", ".")
+        if first in strong:
+            return first
+        if second in strong:
+            return second
+        return first or second or "，"
+
+    def _keep(text: str, idx: int) -> None:
+        nonlocal pending_sep
+        if kept:
+            kept.append(pending_sep or "，")
+        kept.append(text)
+        pending_sep = _sep_after(idx)
+
+    def _drop(idx: int) -> None:
+        nonlocal pending_sep
+        pending_sep = _merge_sep(pending_sep, _sep_after(idx))
+
     for index, clause in enumerate(clauses):
         current = clause.strip()
         if not current:
+            _drop(index)
             continue
         if drop_next and _FAMILY_STOP_FOLLOW_RE.match(current):
             drop_next = False
+            _drop(index)
             continue
         drop_next = False
         lowered = current.lower()
@@ -3561,7 +3678,7 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
                 # 只保留受益动作之后的文本：受益动作之前的家属
                 # 自身用药不能计入患儿（第一百七十七轮 [5]、
                 # 复核 [11]）
-                kept.append(current[receiver.start():])
+                _keep(current[receiver.start():], index)
                 continue
             if (
                 child_patient
@@ -3571,12 +3688,12 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
                 )
             ):
                 # 患儿档案：孩子就是患者本人，不能当家属过滤
-                kept.append(current)
+                _keep(current, index)
                 continue
             if _patient_self_mentioned(current):
                 # 并列主语（我和我爸都吃华法林）：患者本人的用药与
                 # 过敏描述仍在分句里，保守保留整句
-                kept.append(current)
+                _keep(current, index)
                 continue
             narration = _FAMILY_RELAY_RE.search(current)
             if narration is not None:
@@ -3599,17 +3716,18 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
                 ) and not captured.lower().startswith("my "):
                     # 「给我家宝宝」的捕获段是家属，不是患者本人
                     # （第一百三十六轮 [13]）
-                    kept.append(captured)
+                    _keep(captured, index)
                     continue
             if _patient_continuation_follows(clauses, index, current):
                 # 「我爸吃华法林，我也在吃」：后一分句是患者本人的
                 # 同一药物/过敏原续用，不能把家属分句整句丢弃
-                kept.append(current)
+                _keep(current, index)
                 continue
             drop_next = True
+            _drop(index)
             continue
-        kept.append(current)
-    return "，".join(kept)
+        _keep(current, index)
+    return "".join(kept)
 
 
 def check_medication_safety(

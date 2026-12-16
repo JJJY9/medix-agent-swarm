@@ -412,6 +412,7 @@ def test_preserve_draft_profile_keeps_other_owner():
         ROOT / "web" / "app.js"
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     start = source.index("function preserveDraftProfile(profile, text) {")
-    block = source[start:start + 900]
+    # 第185轮 [22]/复核 [12] 新增已删除哨兵转换，窗口放宽
+    block = source[start:start + 1900]
     assert "existingOwner" in block
     assert "existingOwner !== profile" in block

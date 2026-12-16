@@ -2956,6 +2956,78 @@ _WORRY_DIAGNOSIS_RE = re.compile(
     r"胰腺癌|肿瘤|白血病|淋巴瘤|癌(?!变))"
 )
 
+# 第185轮 [1]：担忧问句的症状主语与 detect_red_flags 同口径：精确短语表
+# 之外，插入修饰/口语变体（胸口闷痛/心口窝疼/说话含糊/嘴角有点歪/一侧
+# 手脚发麻/半边身子发麻/吐了一口血/痰中带血）同样是症状主语，不能因为
+# 不在短语表里就把整句急症主诉当科普丢弃
+_SPUTUM_BLOOD_RE = re.compile(
+    r"痰(?:中|里|里面|内)(?:带|有|混有|带点|有点|夹)?血"
+)
+
+
+def _variant_positive_mention(text: str, start: int, end: int) -> bool:
+    """第185轮复核 [5]：变体匹配是否未被否定（复用红旗否定判定）。"""
+    prefix = _clause_prefix(text, start)
+    suffix = _clause_suffix(text, end)
+    return (
+        not _is_negated(prefix, suffix)
+        and not _trailing_negation_in_clause(text, end, prefix)
+    )
+
+
+def _worry_variant_positive(text: str, pattern) -> bool:
+    for match in pattern.finditer(text):
+        if _variant_positive_mention(text, match.start(), match.end()):
+            return True
+    return False
+
+
+def _worry_stroke_variant_positive(text: str) -> bool:
+    stroke_labels = {
+        "mouth": "mouth_gap",
+        "limb": "limb_gap",
+        "speech": "speech_gap",
+    }
+    for variant in _STROKE_VARIANT_RE.finditer(text):
+        groups = variant.groupdict()
+        for kind, gap_name in stroke_labels.items():
+            if groups.get(kind) is None:
+                continue
+            gap = groups.get(gap_name) or ""
+            if _stroke_gap_negated(gap):
+                continue
+            if kind == "mouth" and (
+                re.search(r"(?:气|笑|吓|惊|冻)", gap)
+                or re.search(
+                    r"(?:气|笑|吓|惊|冻)"
+                    r"[^，。；,.!?！？\n]{0,3}得"
+                    r"[^，。；,.!?！？\n]{0,2}$",
+                    text[max(0, variant.start() - 8):variant.start()],
+                )
+            ):
+                continue
+            if _variant_positive_mention(
+                text, variant.start(), variant.end()
+            ):
+                return True
+    return False
+
+
+def _worry_subject_has_symptom(prefix: str) -> bool:
+    text = str(prefix or "")
+    if not text:
+        return False
+    if _SYMPTOM_WORRY_SUBJECT_RE.search(text) is not None:
+        return True
+    return bool(
+        _worry_variant_positive(text, _CHEST_PAIN_VARIANT_RE)
+        or _worry_stroke_variant_positive(text)
+        or _worry_variant_positive(text, _DYSPNEA_VARIANT_RE)
+        or _worry_variant_positive(text, _SEIZURE_VARIANT_RE)
+        or _worry_variant_positive(text, _HEMORRHAGE_VARIANT_RE)
+        or _worry_variant_positive(text, _SPUTUM_BLOOD_RE)
+    )
+
 
 _BARE_WORRY_DIAGNOSIS_LEAD_RE = re.compile(
     r"^\s*(?:会不会|会是|会|是不是)(?:是|得)?(?:急性)?(?:心梗|心肌梗|"
@@ -2991,7 +3063,30 @@ def _symptom_worry_subject(clause: str) -> bool:
     match = _WORRY_DIAGNOSIS_RE.search(clause)
     if match is None:
         return False
-    return _SYMPTOM_WORRY_SUBJECT_RE.search(clause[:match.start()]) is not None
+    return _worry_subject_has_symptom(clause[:match.start()])
+
+
+def _negated_worry_prefix_only(clause: str) -> bool:
+    """第185轮复核 [5]：担忧诊断前只有被否定的症状前缀（嘴角没歪/
+    半边身子没有麻木）时不享受「会不会是」担忧问句豁免。"""
+    match = _WORRY_DIAGNOSIS_RE.search(clause)
+    if match is None:
+        return False
+    prefix = clause[:match.start()]
+    if not prefix:
+        return False
+    return re.search(r"(?:没|未|无|不|否认|排除)", prefix) is not None
+
+
+def _worry_follow_clause_has_symptom(clause: str) -> bool:
+    """第185轮 [4]：裸担忧续句的前一分句是否有症状证据（不是纯病名
+    定义问句）。「胸痛是什么病」有；「什么是高血压/高血压是什么病」无。"""
+    text = str(clause or "")
+    if not text:
+        return False
+    return _is_red_flag_text(text) or any(
+        word in text for word in _COLLOQUIAL_SYMPTOM_WORDS
+    )
 
 
 def _clean_complaint_clause(
@@ -3367,11 +3462,19 @@ def _clean_complaint_clause(
             # 重症病名/ACS 修饰与担忧问句：胸痛伴大汗会不会是心梗、
             # 咯血会不会是肺癌、抽搐会不会是癫痫（第一百二十七轮 [1][5]）
             r"大汗|冷汗|放射|压榨|"
-            r"会不会是|会不会得|会是(?:心梗|心绞痛|心肌梗|夹层|"
-            r"肺栓塞|卒中|中风|脑梗|癌|癫痫|哮喘|心衰|宫外孕)|"
             r"(?:自己)?(?:好|缓解|恢复)",
             clause,
         ) is None
+        # 第185轮复核 [5]：被否认的症状前缀（嘴角没歪会不会是脑出血）
+        # 不再享受「会不会是」担忧问句豁免，按科普问句丢弃
+        and (
+            _negated_worry_prefix_only(clause)
+            or re.search(
+                r"会不会是|会不会得|会是(?:心梗|心绞痛|心肌梗|夹层|"
+                r"肺栓塞|卒中|中风|脑梗|癌|癫痫|哮喘|心衰|宫外孕)",
+                clause,
+            ) is None
+        )
         # 第183轮 [1]：有症状主语的担忧问句（胸痛会不会心梗/我爸咯血会是
         # 肺癌吗/抽搐会癫痫吗）是真实主诉；病名+病名的病因科普（高血压会
         # 脑出血吗）不豁免（第183轮复核 [7]）
@@ -3840,6 +3943,9 @@ _COLLOQUIAL_SYMPTOM_WORDS = (
     "乏力", "没劲", "无力", "头晕", "头疼", "头痛", "恶心", "呕吐",
     "咳嗽", "气喘", "胸闷", "心慌", "腹痛", "肚子疼", "腹泻", "便秘",
     "发烧", "发热", "抽搐", "咯血", "出血", "皮疹", "水肿", "疼", "痛",
+    # 第185轮 [2]：常见口语症状/躯体反应，同样建立患者症状语境
+    # （冒冷汗，胸痛是什么病；拉肚子，抽搐是什么病）
+    "冒冷汗", "冷汗", "出冷汗", "虚汗", "拉肚子", "拉稀", "闹肚子",
 )
 
 
@@ -3857,6 +3963,9 @@ def _symptom_context_clause(clause: str) -> bool:
     """已保留分句是否含症状样证据（用于建立患者语境）。"""
     text = str(clause or "")
     if not text:
+        return False
+    # 第185轮复核 [6]：否定铺垫（没有拉肚子/没有冒冷汗）不建立症状语境
+    if _NEGATED_CONTEXT_LEAD.match(text):
         return False
     return (
         _is_red_flag_text(text)
@@ -4097,6 +4206,7 @@ def patient_complaint_text(text: str) -> str:
     context_seen = False
     symptom_context_seen = False
     quote_context = False
+    prev_definition_question = False
     for position, clause in enumerate(clauses):
         # 求助/病程线索可能隔着一两个中间分句（「胸痛是什么病，
         # 现在还疼，需要去医院吗」）：扫描全部后续分句而不是只看
@@ -4173,8 +4283,17 @@ def patient_complaint_text(text: str) -> str:
                 ) is not None
                 # 第184轮 [1]：裸语序「会不会心梗/会心梗吗」与同分句的
                 # _WORRY_DIAGNOSIS_RE 同口径（胸痛是什么病，会不会心梗）；
-                # 复核 [1]：病名+病名科普（高血压会脑出血吗）不豁免
-                or _bare_worry_diagnosis_clause(text_follow)
+                # 复核 [1]：病名+病名科普（高血压会脑出血吗）不豁免；
+                # 第185轮 [4]：裸担忧续句还要求本句或前一分句有症状证据，
+                # 纯病名定义问句后的裸「会不会脑出血」是科普
+                # （什么是高血压，会不会脑出血）
+                or (
+                    _bare_worry_diagnosis_clause(text_follow)
+                    and (
+                        _symptom_worry_subject(text_follow)
+                        or _worry_follow_clause_has_symptom(clause)
+                    )
+                )
             )
             for text_follow in patient_follows
         )
@@ -4214,6 +4333,28 @@ def patient_complaint_text(text: str) -> str:
                 or worry_follows,
                 symptom_context_seen,
             )
+        # 第185轮 [4]：前一分句是纯定义问句（什么是高血压/高血压是什么病）
+        # 时，后置无主语的裸担忧问句（会不会脑出血/会脑出血吗）是科普续问，
+        # 不能单独作为患者主诉触发急症；有患者/症状语境时仍按主诉保留
+        is_definition_question = bool(
+            stripped_clause
+            and (
+                _DEFINITION_PREFIX_RE.match(stripped_clause) is not None
+                or _DEFINITION_SUFFIX_RE.match(stripped_clause) is not None
+                or _DEFINITION_MID_RE.search(stripped_clause) is not None
+                or _DEFINITION_LEAD_Q_RE.match(stripped_clause) is not None
+                or _EDUCATIONAL_PREFIX_RE.match(stripped_clause) is not None
+            )
+        )
+        if (
+            cleaned
+            and prev_definition_question
+            and not context_seen
+            and not symptom_context_seen
+            and _bare_worry_diagnosis_clause(stripped_clause)
+            and not _symptom_worry_subject(stripped_clause)
+        ):
+            cleaned = ""
         quote_context = quote_continuation or new_quote_context
         if cleaned:
             kept.append(cleaned)
@@ -4300,6 +4441,7 @@ def patient_complaint_text(text: str) -> str:
                 # 「手脚发麻，说话不清是什么病」不能只留下前半句。
                 # 「没有胸痛，抽搐是什么病」这类否定铺垫除外
                 context_seen = True
+        prev_definition_question = is_definition_question and not cleaned
     return "，".join(kept)
 
 

@@ -182,7 +182,9 @@ def test_family_compare_uses_daily_totals(client_and_store):
     ).json()
 
     row = next(item for item in data["profiles"] if item["name"] == "妈妈")
-    assert row["count"] == 1
+    # 第185轮 [20]：count 为记录条数，天数移到 day_count
+    assert row["count"] == 2
+    assert row["day_count"] == 1
     assert row["avg_value1"] == 9000
     assert row["within_target"] == 1
     assert row["latest"]["value1"] == 9000
@@ -284,7 +286,8 @@ def test_open_session_clears_deleted_persisted_id():
     # 相应放宽，函数尾部（sessionDeleted 清理）仍在切片内；
     # 第一百五十四轮 [15] 在函数开头新增在途草稿标记清理，再放宽；
     # 第一百五十七轮 [15] 标记判定为目标绑定与 seq 门控，继续放宽
-    body = app_js[start:start + 7400]
+    # 第185轮 [23]：openSession 新增异步档案列表刷新，窗口再放宽
+    body = app_js[start:start + 9000]
     assert "error.sessionDeleted = true" in body
     # 清理逻辑抽到 clearDeletedSession，与启动/深链恢复路径共用
     assert "clearDeletedSession(" in body

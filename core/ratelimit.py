@@ -92,3 +92,13 @@ class SlidingWindowLimiter:
     def clear(self) -> None:
         with self._lock:
             self._hits.clear()
+        # 第185轮复核 [11]：挂在限流器上的本机代理轮换预算/已见地址表
+        # 同属该限流器状态，clear() 时一并清空
+        for attr in ("_loopback_rotate_budget", "_loopback_rotate_seen"):
+            attached = getattr(self, attr, None)
+            if attached is None:
+                continue
+            if hasattr(attached, "clear"):
+                attached.clear()
+            elif isinstance(attached, dict):
+                attached.clear()
