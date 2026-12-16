@@ -781,13 +781,18 @@ def _normalize_metric(
 
 
 def _normalize_tags(tags: Any) -> List[str]:
-    """整理标签：去重、去控制字符、限制数量与长度。"""
+    """整理标签：去重、去控制字符、限制数量与长度。
+
+    第186轮复核 [4]：内部删档标记（__deleted_profile__/__deleted_live__）
+    不占用户标签配额，也不因 MAX_TAGS 截断被丢掉（否则 4-5 个用户标签
+    的会话上看不到删档标记，改绑守卫与活跃标记都会失效）。"""
     if isinstance(tags, str):
         tags = [tags]
     if not isinstance(tags, (list, tuple)):
         return []
 
     result: List[str] = []
+    internal: List[str] = []
     seen = set()
     for raw in tags:
         text = " ".join(str(raw or "").split())
@@ -798,15 +803,75 @@ def _normalize_tags(tags: Any) -> List[str]:
         key = text.casefold()
         if key in seen:
             continue
+        if text in _INTERNAL_SESSION_TAGS:
+            seen.add(key)
+            internal.append(text)
+            continue
+        if len(result) >= MAX_TAGS:
+            continue
         seen.add(key)
         result.append(text)
-        if len(result) >= MAX_TAGS:
-            break
-    return result
+    return result + internal
 
 
 #: 因档案被删除而解绑的会话标记：统计时跳过，避免归入「未指定」
 DELETED_PROFILE_SESSION_TAG = "__deleted_profile__"
+#: 第186轮 [7]：已删档解绑会话在删除之后又被继续提问的标记：新问答
+#: 不能继承删除标记而从家庭/未指定统计中消失；删除标记本身保留，
+#: 用于禁止改绑同名重建档案（第186轮 [9]）
+DELETED_PROFILE_SESSION_ACTIVE_TAG = "__deleted_live__"
+#: 第186轮 [19]：不向用户展示/统计的内部标记
+_INTERNAL_SESSION_TAGS = (
+    DELETED_PROFILE_SESSION_TAG,
+    DELETED_PROFILE_SESSION_ACTIVE_TAG,
+)
+
+
+def is_deleted_profile_session(tags: Any) -> bool:
+    """第186轮 [7][9]：会话是否属于「已删档且未再继续」的归档会话
+    （家庭/未指定统计跳过）。删除后被继续提问的会话带活跃标记，
+    重新计入统计；删除标记仍在，阻止改绑同名重建档案。"""
+    if isinstance(tags, str):
+        return (
+            DELETED_PROFILE_SESSION_TAG in tags
+            and DELETED_PROFILE_SESSION_ACTIVE_TAG not in tags
+        )
+    if isinstance(tags, (list, tuple, set)):
+        return (
+            DELETED_PROFILE_SESSION_TAG in tags
+            and DELETED_PROFILE_SESSION_ACTIVE_TAG not in tags
+        )
+    return False
+
+
+def public_session_tags(tags: Any) -> List[str]:
+    """第186轮复核 [10]：面向用户展示/编辑的会话标签去掉内部标记。"""
+    if isinstance(tags, str):
+        parsed = _parse_tags(tags)
+    elif isinstance(tags, (list, tuple)):
+        parsed = list(tags)
+    else:
+        parsed = []
+    return [
+        tag for tag in parsed
+        if str(tag) not in _INTERNAL_SESSION_TAGS
+    ]
+
+
+def _deleted_live_message_clause(
+    session_alias: str = "s", message_alias: str = "m"
+) -> str:
+    """第186轮复核 [6]：删档后被继续提问的会话（活跃标记）只纳入
+    删除时间之后的消息与元数据（侧车 deleted_live_at:<session_id>），
+    已删档案时期的历史消息/急症元数据不能因一次新问答重新计入
+    未指定/家庭统计。"""
+    return (
+        f"({session_alias}.tags NOT LIKE '%__deleted_profile__%'"
+        f" OR ({session_alias}.tags LIKE '%__deleted_live__%'"
+        f" AND {message_alias}.created_at >= COALESCE((SELECT value"
+        f" FROM app_state WHERE key = 'deleted_live_at:'"
+        f" || {session_alias}.id), '')))"
+    )
 
 
 def _parse_tags(raw: Any) -> List[str]:
@@ -4022,9 +4087,13 @@ class SessionStore:
             return False
         tags = _parse_tags(row["tags"])
         if DELETED_PROFILE_SESSION_TAG in tags:
+            if self.profile_tombstone_exists(profile):
+                # 第186轮 [9]：已删除档案解绑的旧会话不能被同名重建
+                # （或曾删除过）的档案重新认领，避免旧患者病史并入新患者
+                return False
             tags = [
                 tag for tag in tags
-                if tag != DELETED_PROFILE_SESSION_TAG
+                if tag not in _INTERNAL_SESSION_TAGS
             ]
         self._conn.execute(
             "UPDATE sessions SET profile = ?, tags = ?"
@@ -4068,6 +4137,10 @@ class SessionStore:
             tags = _parse_tags(row["tags"])
             if DELETED_PROFILE_SESSION_TAG in tags:
                 return True
+            tags = [
+                tag for tag in tags
+                if tag != DELETED_PROFILE_SESSION_ACTIVE_TAG
+            ]
             tags.append(DELETED_PROFILE_SESSION_TAG)
             self._conn.execute(
                 "UPDATE sessions SET tags = ? WHERE id = ?",
@@ -4564,7 +4637,7 @@ class SessionStore:
                     return True
             row = self._conn.execute(
                 "SELECT 1 FROM sessions s WHERE s.profile = ''"
-                " AND s.tags NOT LIKE '%__deleted_profile__%'"
+                " AND (s.tags NOT LIKE '%__deleted_profile__%' OR s.tags LIKE '%__deleted_live__%')"
                 " AND substr(COALESCE(s.updated_at, s.created_at), 1, 10)"
                 " >= ?"
                 " AND substr(COALESCE(s.updated_at, s.created_at), 1, 10)"
@@ -4636,6 +4709,28 @@ class SessionStore:
             )
             # 第一轮补上标题；后续轮次只更新时间；继续旧会话时自动移出归档。
             # 档案只在会话尚未绑定时补齐，避免把已绑定的会话改到别的患者。
+            existing_row = self._conn.execute(
+                "SELECT profile, tags FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            existing_profile = (
+                str(existing_row["profile"] or "")
+                if existing_row is not None else ""
+            )
+            existing_tags = (
+                _parse_tags(existing_row["tags"])
+                if existing_row is not None else []
+            )
+            deleted_tagged = DELETED_PROFILE_SESSION_TAG in existing_tags
+            # 第186轮 [9]：已删档解绑的旧会话不能改绑到同名重建（或
+            # 曾删除过）的档案；本次问答按未指定档案记在会话上
+            rebind_blocked = bool(
+                deleted_tagged
+                and not existing_profile
+                and profile_value
+                and self.profile_tombstone_exists(profile_value)
+            )
+            effective_profile = "" if rebind_blocked else profile_value
             self._conn.execute(
                 """
                 UPDATE sessions
@@ -4647,9 +4742,9 @@ class SessionStore:
                        END
                  WHERE id = ?
                 """,
-                (now, title, profile_value, session_id),
+                (now, title, effective_profile, session_id),
             )
-            if profile_value:
+            if profile_value and not rebind_blocked:
                 # 会话从「未指定」改绑到新档案时清除删除档案标记，
                 # 否则新会诊会被所有「未指定」统计过滤掉
                 bound = self._conn.execute(
@@ -4666,7 +4761,7 @@ class SessionStore:
                     if isinstance(parsed_tags, list):
                         parsed_tags = [
                             tag for tag in parsed_tags
-                            if str(tag) != DELETED_PROFILE_SESSION_TAG
+                            if str(tag) not in _INTERNAL_SESSION_TAGS
                         ]
                         self._conn.execute(
                             "UPDATE sessions SET tags = ? WHERE id = ?",
@@ -4678,6 +4773,33 @@ class SessionStore:
                                 session_id,
                             ),
                         )
+            if deleted_tagged and (
+                not profile_value or rebind_blocked
+            ):
+                # 第186轮 [7]：已删档会话以未指定档案继续提问（或改绑
+                # 被拒）时，新问答不能继承删除标记而从家庭/未指定统计
+                # 消失：打上活跃标记让本会话重新计入统计
+                if DELETED_PROFILE_SESSION_ACTIVE_TAG not in existing_tags:
+                    active_tags = existing_tags + [
+                        DELETED_PROFILE_SESSION_ACTIVE_TAG
+                    ]
+                    self._conn.execute(
+                        "UPDATE sessions SET tags = ? WHERE id = ?",
+                        (
+                            json.dumps(
+                                _normalize_tags(active_tags),
+                                ensure_ascii=False,
+                            ),
+                            session_id,
+                        ),
+                    )
+                # 第186轮复核 [6]：记录首次删除后继续提问的时间，
+                # 统计查询只纳入此刻之后的消息/元数据
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO app_state(key, value)"
+                    " VALUES (?, ?)",
+                    (f"deleted_live_at:{session_id}", now),
+                )
             self._conn.execute(
                 """
                 INSERT INTO messages(session_id, role, content, created_at)
@@ -4892,7 +5014,7 @@ class SessionStore:
         include_empty=True 时也返回未指定档案的最近会话，供周报按
         “未指定”筛选时计算风险等级。
         """
-        tag_filter = "tags NOT LIKE '%__deleted_profile__%'"
+        tag_filter = "(tags NOT LIKE '%__deleted_profile__%' OR tags LIKE '%__deleted_live__%')"
         profile_filter = (
             f"WHERE {tag_filter}"
             if include_empty
@@ -5007,7 +5129,7 @@ class SessionStore:
                    -- 模板化的「风险等级：不确定」无法解析，不应挤占
                    -- 回溯窗口把更早的真正分级答复挤出候选
                    AND m.content NOT LIKE '%风险等级：不确定%'
-                   AND s.tags NOT LIKE '%__deleted_profile__%'
+                   AND {_deleted_live_message_clause('s', 'm')}
                    {day_clause}
             )
             SELECT profile, session_id, content, answered_at, message_id
@@ -5035,7 +5157,7 @@ class SessionStore:
         conditions = [
             "m.created_at >= ?",
             "m.created_at < ?",
-            "s.tags NOT LIKE '%__deleted_profile__%'",
+            _deleted_live_message_clause("s", "m"),
         ]
         params: List[Any] = [str(start), str(end)]
         if profile is not None:
@@ -5091,7 +5213,7 @@ class SessionStore:
             "EXISTS (SELECT 1 FROM messages m"
             " WHERE m.session_id = sessions.id)",
             # 删除档案时解绑的会话不能算作「未指定」成员的记录
-            "tags NOT LIKE '%__deleted_profile__%'",
+            "(tags NOT LIKE '%__deleted_profile__%' OR tags LIKE '%__deleted_live__%')",
         ]
         session_params: List[Any] = [cutoff]
         if profile is not None:
@@ -5107,7 +5229,7 @@ class SessionStore:
         # 不能只取被刷新到今天的 updated_at
         message_conditions = [
             "m.created_at >= ?",
-            "s.tags NOT LIKE '%__deleted_profile__%'",
+            _deleted_live_message_clause("s", "m"),
         ]
         message_params: List[Any] = [cutoff]
         if profile is not None:
@@ -5161,7 +5283,7 @@ class SessionStore:
             " 1, 10) AS day"
             " FROM sessions WHERE profile != ''"
             " AND substr(COALESCE(updated_at, created_at), 1, 10) >= ?"
-            " AND tags NOT LIKE '%__deleted_profile__%'"
+            " AND (tags NOT LIKE '%__deleted_profile__%' OR tags LIKE '%__deleted_live__%')"
             " AND EXISTS (SELECT 1 FROM messages m"
             " WHERE m.session_id = sessions.id)"
         )
@@ -5171,7 +5293,7 @@ class SessionStore:
             "SELECT s.profile, substr(m.created_at, 1, 10) AS day"
             " FROM sessions s JOIN messages m ON m.session_id = s.id"
             " WHERE s.profile != '' AND m.created_at >= ?"
-            " AND s.tags NOT LIKE '%__deleted_profile__%'"
+            " AND (s.tags NOT LIKE '%__deleted_profile__%' OR s.tags LIKE '%__deleted_live__%')"
         )
         params.append(cutoff)
         sql = (
@@ -5238,6 +5360,16 @@ class SessionStore:
                 (session_id,),
             ).fetchone()
         return dict(row) if row else None
+
+    def get_session_tags(self, session_id: str) -> List[str]:
+        """第186轮 [9]：读取会话标签（含内部删档标记），供上层判断
+        已删档解绑会话能否改绑同名档案。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tags FROM sessions WHERE id = ?",
+                (str(session_id or "").strip(),),
+            ).fetchone()
+        return _parse_tags(row["tags"]) if row is not None else []
 
     def get_messages(self, session_id: str, limit: int = 100) -> List[Dict[str, Any]]:
         """返回最近 limit 条消息，按时间正序；附带解析后的 metadata。"""
@@ -5588,9 +5720,12 @@ class SessionStore:
         # 家庭范围），并排除删档解绑会话，与 daily_usage/list_tags 同口径
         has_profile = profile is not None
         profile = _normalize_profile_name(profile)
+        # 第186轮 [19]：删档解绑会话（未再继续）在全部视野同样排除，
+        # 与家庭总览/周报/未指定档案口径一致
+        # 第186轮复核 [6]：续聊过的删档会话只纳入删除后的消息/元数据
+        sql += " AND " + _deleted_live_message_clause("s", "m")
         if has_profile:
             sql += " AND s.profile = ?"
-            sql += " AND s.tags NOT LIKE '%__deleted_profile__%'"
             params.append(profile)
 
         with self._lock:
@@ -5718,9 +5853,12 @@ class SessionStore:
         # 家庭范围），并排除删档解绑会话，与 daily_usage/list_tags 同口径
         has_profile = profile is not None
         profile = _normalize_profile_name(profile)
+        # 第186轮 [19]：删档解绑会话（未再继续）在全部视野同样排除，
+        # 与家庭总览/周报/未指定档案口径一致
+        # 第186轮复核 [6]：续聊过的删档会话只纳入删除后的消息/元数据
+        sql += " AND " + _deleted_live_message_clause("s", "m")
         if has_profile:
             sql += " AND s.profile = ?"
-            sql += " AND s.tags NOT LIKE '%__deleted_profile__%'"
             params.append(profile)
 
         with self._lock:
@@ -5928,11 +6066,12 @@ class SessionStore:
         # 第181轮 [14]：显式 profile="" 是筛选「未指定档案」，不是不过滤
         has_profile = profile is not None
         profile = _normalize_profile_name(profile)
+        # 第186轮 [19]：删档解绑会话（未再继续）在全部视野同样排除，
+        # 与家庭总览/周报/未指定档案口径一致
+        # 第186轮复核 [6]：续聊过的删档会话只纳入删除后的消息/元数据
+        sql += " AND " + _deleted_live_message_clause("s", "m")
         if has_profile:
             sql += " AND s.profile = ?"
-            # 第181轮复核 [6]：删档解绑的会话（profile='' 且带内部标记）
-            # 不能计入「未指定档案」用量
-            sql += " AND s.tags NOT LIKE '%__deleted_profile__%'"
             params.append(profile)
 
         with self._lock:
@@ -6590,6 +6729,17 @@ class SessionStore:
             （第一百五十一轮 [3]、第一百五十二轮 [3][11]）。
             """
             return _load_raw_origins().get(int(candidate))
+
+        def _candidate_origin_from_sibling(candidate: int) -> bool:
+            """第186轮 [5]：候选的来源侧车显示它由本次备份的兄弟行
+            创建（无 id 同秒孪生删一改一）。此时不能按内容命中直接
+            认领，否则先处理的无 id 行抢占被编辑的存活行，被删记录
+            永久缺失、兄弟行旧副本复活。"""
+            origin = _row_raw_origin(candidate)
+            if origin is None or origin == raw_id:
+                return False
+            ids = backup_ids or set()
+            return origin in ids
 
         def _cross_profile_twin_candidate() -> Optional[int]:
             """本行在原档案已无存活行时，可互换认领的跨档案同秒孪生。
@@ -12637,6 +12787,9 @@ class SessionStore:
                             and _candidate_content_matches_backup(
                                 min(candidates)
                             )
+                            and not _candidate_origin_from_sibling(
+                                min(candidates)
+                            )
                             and not _content_owned_by_other(
                                 min(candidates)
                             )
@@ -13996,10 +14149,13 @@ class SessionStore:
                         and resolved != name
                         and live_created.get(
                             normalized_name, ""
-                        ) >= exported_at
+                        ) > exported_at
                     ):
                         # 快照内该旧名仍由一位新成员存活（改名后重建）：
-                        # 改名记录已体现在快照里，不能把新成员并过去
+                        # 改名记录已体现在快照里，不能把新成员并过去。
+                        # 第186轮 [14]：必须严格晚于导出时间——同秒
+                        # 创建并导出的档案已体现在快照里，导出后的改名
+                        # 应跟随解析，不能因 created_at == exported_at 复活旧名
                         resolved = name
                     elif resolved == name and exported_at:
                         # 旧名仍被本地使用可能只是改名后重建的新成员：
@@ -14026,25 +14182,39 @@ class SessionStore:
                             resolved = target
                     if exported_at and resolved == name:
                         # 第185轮 [8]：删除并重建同名档案后恢复删除前的旧
-                        # 备份：本地同名档案在导出之后才新建、备份内档案早于
+                        # 备份：本地同名档案在导出之后才新建、备份内档案不晚于
                         # 导出，且本地有该名删除墓碑——备份记录属于已删除的
                         # 旧患者，恢复到归档标识，不能并入新患者档案
+                        # 第186轮 [4]：同秒创建并导出（created_at ==
+                        # exported_at）同样属于导出前已存在
+                        # 第186轮 [10]：data-only 档案的备份没有 profiles 行，
+                        # 快照创建时间缺失时不能因此绕过归档隔离
+                        # 第186轮 [13][23]：多次删除重建时映射回备份所属
+                        # 那一代（导出后最早一次删除）的归档桶，而非最新墓碑
                         snapshot_created = live_created.get(
                             normalized_name, ""
                         )
                         local_created = self._local_profile_created_at(name)
                         deleted_at = self.profile_deleted_at(name)
                         if (
-                            snapshot_created
-                            and snapshot_created < exported_at
+                            (
+                                not snapshot_created
+                                or snapshot_created <= exported_at
+                            )
                             and local_created
                             and local_created > exported_at
                             and deleted_at
                             and local_created >= deleted_at
                         ):
+                            era_deleted_at = (
+                                self._profile_deletion_era(
+                                    name, exported_at, snapshot_created
+                                )
+                                or deleted_at
+                            )
                             resolved = (
                                 self._stable_archived_profile_key_locked(
-                                    name
+                                    name, era_deleted_at
                                 )
                             )
                     cache[name] = resolved or name
@@ -21023,6 +21193,12 @@ class SessionStore:
                 # 删除档案的内部标记不能被用户编辑标签清掉，否则
                 # 已删除成员的会诊会重新被统计为「未指定」
                 normalized.append(DELETED_PROFILE_SESSION_TAG)
+            if (
+                DELETED_PROFILE_SESSION_ACTIVE_TAG in raw_current
+                and DELETED_PROFILE_SESSION_ACTIVE_TAG not in normalized
+            ):
+                # 第186轮 [7]：删除后继续提问的活跃标记同样不可被清掉
+                normalized.append(DELETED_PROFILE_SESSION_ACTIVE_TAG)
             self._conn.execute(
                 "UPDATE sessions SET tags = ? WHERE id = ?",
                 (json.dumps(normalized, ensure_ascii=False), session_id),
@@ -21041,13 +21217,17 @@ class SessionStore:
         if archived is not None:
             conditions.append("archived = ?")
             params.append(1 if archived else 0)
+        # 第186轮 [19]：删档解绑会话（未再继续）在全部视野一律不计入
+        # 标签统计，与家庭总览/周报/未指定档案口径一致
+        conditions.append(
+            "(tags NOT LIKE '%__deleted_profile__%'"
+            " OR tags LIKE '%__deleted_live__%')"
+        )
         # 第181轮 [14]：显式 profile="" 筛选未指定档案（与 daily_usage 同口径）
         has_profile = profile is not None
         profile = _normalize_profile_name(profile)
         if has_profile:
             conditions.append("profile = ?")
-            # 第181轮复核 [6]：排除删档解绑会话及其内部标记
-            conditions.append("tags NOT LIKE '%__deleted_profile__%'")
             params.append(profile)
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
@@ -21059,6 +21239,9 @@ class SessionStore:
         display: Dict[str, str] = {}
         for row in rows:
             for tag in _parse_tags(row["tags"]):
+                # 第186轮 [19]：内部删档标记不向用户展示/统计
+                if tag in _INTERNAL_SESSION_TAGS:
+                    continue
                 # 与 _normalize_tags 的 casefold 语义保持一致，
                 # HTN 与 htn 统计为同一个标签
                 key = tag.casefold()
@@ -21194,25 +21377,56 @@ class SessionStore:
                 return archive_key
             index += 1
 
-    def _tombstone_archive_state_key(self, name: str) -> str:
-        """第185轮复核 [1]：墓碑（最近一次删除时间）→归档标识的稳定侧车键。"""
+    def _profile_deletion_era(
+        self, name: str, after: str, snapshot_created: str = ""
+    ) -> str:
+        """第186轮 [13][23]：after（快照导出时间）之后该档案名最早一次
+        删除的时间——旧备份属于这一代患者，应映射回该墓碑对应的归档桶。
+        第186轮复核 [7]：同秒发生的上一代墓碑（早于快照内该代档案的
+        创建时间）不算，纪元必须晚于 snapshot_created。"""
+        key_hash = _profile_deletion_key(name)
+        after = str(after or "").strip()[:40]
+        snapshot_created = str(snapshot_created or "").strip()[:40]
+        if not key_hash or not after:
+            return ""
+        query = (
+            "SELECT MIN(deleted_at) AS deleted_at FROM profile_deletions"
+            " WHERE profile_hash = ? AND deleted_at >= ?"
+        )
+        params: List[Any] = [key_hash, after]
+        if snapshot_created:
+            query += " AND deleted_at > ?"
+            params.append(snapshot_created)
+        with self._lock:
+            row = self._conn.execute(query, tuple(params)).fetchone()
+        return str((row["deleted_at"] if row else "") or "")
+
+    def _tombstone_archive_state_key(
+        self, name: str, deleted_at: str = ""
+    ) -> str:
+        """第185轮复核 [1]：墓碑（删除时间）→归档标识的稳定侧车键；
+        第186轮 [13][23]：可按指定墓碑纪元查询（默认最近一次删除）。"""
         key_hash = _profile_deletion_key(name)
         if not key_hash:
             return ""
-        row = self._conn.execute(
-            "SELECT MAX(deleted_at) AS deleted_at FROM profile_deletions"
-            " WHERE profile_hash = ?",
-            (key_hash,),
-        ).fetchone()
-        deleted_at = str(row["deleted_at"] or "") if row is not None else ""
+        deleted_at = str(deleted_at or "").strip()[:40]
+        if not deleted_at:
+            row = self._conn.execute(
+                "SELECT MAX(deleted_at) AS deleted_at FROM profile_deletions"
+                " WHERE profile_hash = ?",
+                (key_hash,),
+            ).fetchone()
+            deleted_at = (
+                str(row["deleted_at"] or "") if row is not None else ""
+            )
         if not deleted_at:
             return ""
         return f"profile_archive_key:{key_hash}:{deleted_at}"
 
     def _remember_archived_profile_key_locked(
-        self, name: str, archive_key: str
+        self, name: str, archive_key: str, deleted_at: str = ""
     ) -> None:
-        state_key = self._tombstone_archive_state_key(name)
+        state_key = self._tombstone_archive_state_key(name, deleted_at)
         if not state_key or not archive_key:
             return
         try:
@@ -21224,10 +21438,13 @@ class SessionStore:
         except sqlite3.Error:
             pass
 
-    def _stable_archived_profile_key_locked(self, name: str) -> str:
+    def _stable_archived_profile_key_locked(
+        self, name: str, deleted_at: str = ""
+    ) -> str:
         """第185轮复核 [1]：同一删除墓碑始终映射到同一归档标识，
-        重复导入同一旧备份时不再每次生成新后缀而整批复制记录。"""
-        state_key = self._tombstone_archive_state_key(name)
+        重复导入同一旧备份时不再每次生成新后缀而整批复制记录。
+        第186轮 [13][23]：deleted_at 指定墓碑纪元（该代患者自己的归档桶）。"""
+        state_key = self._tombstone_archive_state_key(name, deleted_at)
         if state_key:
             try:
                 row = self._conn.execute(
@@ -21240,7 +21457,9 @@ class SessionStore:
             if stored:
                 return stored
         archive_key = self._archived_profile_key_locked(name)
-        self._remember_archived_profile_key_locked(name, archive_key)
+        self._remember_archived_profile_key_locked(
+            name, archive_key, deleted_at
+        )
         return archive_key
 
     def _archive_retained_profile_data_locked(self, name: str) -> str:
@@ -25415,6 +25634,20 @@ class SessionStore:
                                 new_profile, new_title,
                             ),
                         )
+            if old_profile != new_profile and not (
+                old_shared or new_shared
+            ):
+                # 第186轮 [21]：已完成复查提醒是历史，随复查计划改档案
+                # 只迁移档案不刷新 updated_at（与用药/预约/疫苗同口径），
+                # 避免留在旧档案并从旧成员导出/统计泄漏
+                self._conn.execute(
+                    """
+                    UPDATE reminders
+                       SET profile = ?
+                     WHERE done = 1 AND profile = ? AND title = ?
+                    """,
+                    (new_profile, old_profile, old_title),
+                )
         return self.get_care_item(care_id)
 
     def get_care_item(self, care_id: int) -> Optional[Dict[str, Any]]:
@@ -30232,6 +30465,41 @@ class SessionStore:
                         visit_day = visit_plan_days.get(
                             int(target_id), ""
                         )
+                        # 第186轮 [16]：到期日/其次日恰是当前计划的标准
+                        # 提醒日（计划日前一天，正常复诊提醒 due=计划日-1）
+                        # 时不能作为「备注写的是旧计划日」的豁免——用户把
+                        # 备注改成含该到期日的无关文案后删除，必须写当前
+                        # 计划墓碑，改期/安排复诊不能复活已删提醒
+                        target_own_dates = set(own_plan_dates)
+                        if due_day_text:
+                            try:
+                                due_date = datetime.strptime(
+                                    due_day_text, "%Y-%m-%d"
+                                ).date()
+                            except (ValueError, TypeError):
+                                due_date = None
+                            if due_date is not None:
+                                due_next = (
+                                    due_date + timedelta(days=1)
+                                ).strftime("%Y-%m-%d")
+                                for plan_text in (appt_day, visit_day):
+                                    if not plan_text:
+                                        continue
+                                    try:
+                                        plan_date = datetime.strptime(
+                                            plan_text, "%Y-%m-%d"
+                                        ).date()
+                                    except (ValueError, TypeError):
+                                        continue
+                                    if due_date == (
+                                        plan_date - timedelta(days=1)
+                                    ):
+                                        target_own_dates.discard(
+                                            due_day_text
+                                        )
+                                        target_own_dates.discard(
+                                            due_next
+                                        )
                         if appt_day == plan_day or (
                             # 半挂接遗留预约：计划日等于就诊当前复诊日
                             # 时安排复诊会改期该预约，墓碑同样有效
@@ -30266,7 +30534,7 @@ class SessionStore:
                             elif (
                                 candidate_day
                                 and plan_day not in known_plan_days
-                                and plan_day not in own_plan_dates
+                                and plan_day not in target_own_dates
                             ):
                                 # 第185轮 [14]：备注首日期既不是当前计划日
                                 # 也不是任何已知旧计划日（化验单等无关日期）

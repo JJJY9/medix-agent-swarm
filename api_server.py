@@ -2598,10 +2598,11 @@ def _endpoint_rate_check(limiter, client_key: str, request=None):
     """端点限流检查：IPv6 来源同时累计 /48 聚合次级预算。
 
     第185轮 [16]：受信本机代理（回环对端）下转发地址可被同机进程/
-    隧道伪造逐请求轮换；除按转发地址分外再按代理对端聚合一层新地址
-    预算，轮换地址不能无限获得新额度。第185轮复核 [2]：只有窗口内
-    首次出现的转发地址才计入聚合预算，同一合法客户端的正常请求不
-    重复扣除全家共享额度；限流关闭（limit<=0）时不启用该预算。
+    隧道伪造逐请求轮换；除按转发地址分外再按代理对端聚合预算，轮换
+    地址不能无限获得新额度。第186轮 [6]：聚合预算按请求记账（不再只
+    在窗口内首次见到地址时记 1 次）——否则先播种 2×limit 个地址再
+    各用满每地址额度，总请求量会放大到 limit×地址数；限流关闭
+    （limit<=0）时不启用该预算。
     """
     rotation_key = ""
     rotation_budget = None
@@ -2636,15 +2637,16 @@ def _endpoint_rate_check(limiter, client_key: str, request=None):
         moment = time.monotonic()
         last_seen = rotation_seen.get(rotation_addr)
         rotation_new = last_seen is None or (moment - last_seen) >= window
-        if rotation_new:
-            blocked, retry = rotation_budget.is_blocked(
-                f"rotate-endpoint:{rotation_key}"
-            )
-            if blocked:
-                return False, retry
+        # 第186轮 [6]：聚合预算每个请求都预检并记账，轮换地址不能把
+        # 总请求量放大到「地址数 × 每地址额度」
+        blocked, retry = rotation_budget.is_blocked(
+            f"rotate-endpoint:{rotation_key}"
+        )
+        if blocked:
+            return False, retry
 
     def _finish(allowed, retry_after):
-        if allowed and rotation_new and rotation_budget is not None:
+        if allowed and rotation_budget is not None:
             rot_ok, rot_retry = rotation_budget.check(
                 f"rotate-endpoint:{rotation_key}"
             )
@@ -2917,14 +2919,53 @@ def _forwarded_for_values(header: str) -> List[Optional[str]]:
         elements.append("".join(current))
     values: List[Optional[str]] = []
     for element in elements:
+        # 第186轮 [17]：参数分隔必须尊重 quoted-string 与 quoted-pair，
+        # 引号内的 ;for=... 不是真实参数；引号未闭合 fail closed
+        parts = _forwarded_element_params(element)
+        if parts is None:
+            return []
         value: Optional[str] = None
-        for part in str(element).split(";"):
+        for part in parts:
             key, _sep, raw_value = part.strip().partition("=")
             if key.strip().lower() == "for" and raw_value.strip():
                 value = _normalize_forwarded_address(raw_value)
                 break
         values.append(value)
     return values
+
+
+def _forwarded_element_params(element: str) -> Optional[List[str]]:
+    """按 RFC 7239 拆分一个 Forwarded 元素的参数。
+
+    只在引号外遇到分号才切分；quoted-pair（反斜杠转义）不改变引号
+    状态。引号未闭合返回 None（元素不可解析，调用方 fail closed）。
+    """
+    parts: List[str] = []
+    current: List[str] = []
+    in_quotes = False
+    escaped = False
+    for char in str(element or ""):
+        if escaped:
+            escaped = False
+            current.append(char)
+            continue
+        if char == "\\" and in_quotes:
+            escaped = True
+            current.append(char)
+            continue
+        if char == '"':
+            in_quotes = not in_quotes
+            current.append(char)
+            continue
+        if char == ";" and not in_quotes:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    if in_quotes or escaped:
+        return None
+    parts.append("".join(current))
+    return parts
 
 
 def _parse_forwarded_header(header: str) -> str:
@@ -4904,6 +4945,21 @@ async def create_session():
     return SessionResponse(session_id=session_id)
 
 
+def _public_session_tags(tags: Any) -> List[str]:
+    """第186轮复核 [10]：面向用户展示/导出的会话标签去掉内部删档标记。"""
+    from memory.session_store import public_session_tags
+
+    return public_session_tags(tags or [])
+
+
+def _public_session_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """第186轮复核 [10]：会话列表返回给前端的标签去掉内部删档标记。"""
+    for item in items:
+        if "tags" in item:
+            item["tags"] = _public_session_tags(item.get("tags"))
+    return items
+
+
 @app.get("/api/sessions")
 async def list_sessions(
     limit: int = 50,
@@ -5018,7 +5074,10 @@ async def list_sessions(
                 if helpful + unhelpful else None,
             },
         }
-        return {"sessions": sessions, "summary": summary}
+        return {
+            "sessions": _public_session_items(sessions),
+            "summary": summary,
+        }
     sessions, total, combined = await asyncio.gather(
         asyncio.to_thread(
             store.list_sessions,
@@ -5079,7 +5138,10 @@ async def list_sessions(
         item["llm_calls"] = stat["llm_calls"]
         item["turns"] = stat["turns"]
 
-    return {"sessions": sessions, "summary": summary}
+    return {
+        "sessions": _public_session_items(sessions),
+        "summary": summary,
+    }
 
 
 @app.get("/api/usage/daily")
@@ -5277,7 +5339,9 @@ async def export_sessions_csv(
             csv_safe_cell(item.get("id", "")),
             csv_safe_cell(item.get("title", "")),
             csv_safe_cell(item.get("profile", "")),
-            csv_safe_cell("、".join(item.get("tags") or [])),
+            csv_safe_cell(
+                "、".join(_public_session_tags(item.get("tags")))
+            ),
             "是" if item.get("favorite") else "否",
             "是" if item.get("archived") else "否",
             item.get("message_count", 0),
@@ -9897,11 +9961,11 @@ async def _weekly_report_impl(
         profile, session_window_start, f"{end}T23:59:59", 100000,
         by_updated=True,
     )
-    from memory.session_store import DELETED_PROFILE_SESSION_TAG
+    from memory.session_store import is_deleted_profile_session
 
     raw_sessions = [
         item for item in raw_sessions
-        if DELETED_PROFILE_SESSION_TAG not in (item.get("tags") or [])
+        if not is_deleted_profile_session(item.get("tags") or [])
     ]
     sessions = [
         item for item in raw_sessions
@@ -13014,11 +13078,11 @@ async def health_timeline(
         store.list_sessions_for_timeline,
         profile, start, session_end, source_limit("consultation"), True,
     )
-    from memory.session_store import DELETED_PROFILE_SESSION_TAG
+    from memory.session_store import is_deleted_profile_session
 
     raw_sessions = [
         item for item in raw_sessions
-        if DELETED_PROFILE_SESSION_TAG not in (item.get("tags") or [])
+        if not is_deleted_profile_session(item.get("tags") or [])
     ]
     targets = await asyncio.to_thread(store.list_metric_targets, None)
     target_map = {
@@ -14275,11 +14339,11 @@ async def health_calendar(profile: Optional[str] = None, month: str = ""):
         store.list_sessions_for_timeline,
         profile, start, f"{end}T23:59:59", 100000, True,
     )
-    from memory.session_store import DELETED_PROFILE_SESSION_TAG
+    from memory.session_store import is_deleted_profile_session
 
     raw_sessions = [
         item for item in raw_sessions
-        if DELETED_PROFILE_SESSION_TAG not in (item.get("tags") or [])
+        if not is_deleted_profile_session(item.get("tags") or [])
     ]
     targets = await asyncio.to_thread(store.list_metric_targets, None)
     target_map = {
@@ -14518,10 +14582,46 @@ async def export_health_calendar_csv(
 
 @app.get("/api/health/streak")
 async def health_streak(profile: Optional[str] = None):
-    """健康记录连续天数：当前连续、最长连续与近 30 天记录天数。"""
+    """健康记录连续天数：当前连续、最长连续与近 30 天记录天数。
+
+    第186轮 [18]：不传 profile（家庭范围）时逐成员计算后取当前连续
+    最长的成员并附 by_member，与家庭周报/family_overview 同口径，
+    不再把全家成员记录日期的并集当成同一个人的连续天数。
+    """
     from memory import get_session_store
 
     store = get_session_store()
+    if profile is None:
+        recorded_by_profile = await asyncio.to_thread(
+            store.recorded_days_by_profile, 3650
+        )
+        streaks_by_member = {
+            str(name): _streak_info(list(days or []))
+            for name, days in (recorded_by_profile or {}).items()
+        }
+        unassigned_days = await asyncio.to_thread(
+            store.recorded_days, "", 3650
+        )
+        if unassigned_days:
+            streaks_by_member[""] = _streak_info(list(unassigned_days))
+        if streaks_by_member:
+            best_name, best_streak = max(
+                streaks_by_member.items(),
+                key=lambda item: (
+                    item[1]["current"],
+                    item[1]["best"],
+                    item[1]["days_last_30"],
+                ),
+            )
+            info = {
+                **best_streak,
+                "member": best_name,
+                "by_member": streaks_by_member,
+            }
+        else:
+            info = _streak_info([])
+        info["profile"] = ""
+        return info
     days = await asyncio.to_thread(store.recorded_days, profile, 3650)
     info = _streak_info(days)
     info["profile"] = profile or ""
@@ -15747,11 +15847,11 @@ async def family_overview(days: int = 7):
         None, cutoff, f"{today}T23:59:59", 100000,
         by_updated=True,
     )
-    from memory.session_store import DELETED_PROFILE_SESSION_TAG
+    from memory.session_store import is_deleted_profile_session
 
     sessions = [
         item for item in sessions
-        if DELETED_PROFILE_SESSION_TAG not in (item.get("tags") or [])
+        if not is_deleted_profile_session(item.get("tags") or [])
     ]
     # 「最近活动」不能只看窗口内列表：窗口外的症状/化验/会诊才是
     # 成员的真正最近记录
@@ -15784,9 +15884,9 @@ async def family_overview(days: int = 7):
     ):
         if int(item.get("message_count") or 0) <= 0:
             continue
-        from memory.session_store import DELETED_PROFILE_SESSION_TAG
+        from memory.session_store import is_deleted_profile_session
 
-        if DELETED_PROFILE_SESSION_TAG in (item.get("tags") or []):
+        if is_deleted_profile_session(item.get("tags") or []):
             continue
         profile = item.get("profile") or ""
         at = str(item.get("updated_at") or item.get("created_at") or "")
@@ -19772,11 +19872,11 @@ async def export_health_dossier(
         100000, True,
         by_updated=True,
     )
-    from memory.session_store import DELETED_PROFILE_SESSION_TAG
+    from memory.session_store import is_deleted_profile_session
 
     sessions = [
         item for item in sessions
-        if DELETED_PROFILE_SESSION_TAG not in (item.get("tags") or [])
+        if not is_deleted_profile_session(item.get("tags") or [])
     ]
     streak = _streak_info(
         await asyncio.to_thread(store.recorded_days, profile_key, 3650)
@@ -21501,7 +21601,11 @@ async def set_session_tags(session_id: str, request: TagsRequest):
     except Exception as e:
         logger.warning(f"清理历史标签审计失败: {e}")
     await record_audit("session.tags", session_id, f"count={len(tags)}")
-    return {"ok": True, "session_id": session_id, "tags": tags}
+    return {
+        "ok": True,
+        "session_id": session_id,
+        "tags": _public_session_tags(tags),
+    }
 
 
 @app.patch("/api/sessions/{session_id}")
@@ -22513,6 +22617,26 @@ async def _resolve_memory_profile(session_id: str, requested: str) -> str:
         with _PROFILE_CLAIMS_LOCK:
             _PROFILE_CLAIMS.pop(session_id, None)
         return bound
+    if requested:
+        # 第186轮 [9]：删除档案时解绑的旧会话（带删除标记）不能改绑到
+        # 同名重建（或曾删除过）的档案，避免旧患者病史并入新患者
+        try:
+            from memory.session_store import DELETED_PROFILE_SESSION_TAG
+
+            tags = await asyncio.to_thread(
+                store.get_session_tags, session_id
+            )
+            if (
+                DELETED_PROFILE_SESSION_TAG in tags
+                and await asyncio.to_thread(
+                    store.profile_tombstone_exists, requested
+                )
+            ):
+                with _PROFILE_CLAIMS_LOCK:
+                    _PROFILE_CLAIMS.pop(session_id, None)
+                return ""
+        except Exception:
+            pass
     with _PROFILE_CLAIMS_LOCK:
         claimed = _PROFILE_CLAIMS.get(session_id) or ""
         if claimed:

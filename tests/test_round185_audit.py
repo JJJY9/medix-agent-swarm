@@ -948,8 +948,10 @@ def test_review_custom_note_old_plan_no_tombstone(tmp_path):
 def test_review_endpoint_rotation_budget_only_counts_new_addresses(
     monkeypatch,
 ):
-    # 复核 [2]：同一合法客户端的重复请求不重复扣聚合预算，
-    # 三个客户端各自额度内全部放行
+    # 第186轮 [6] 契约调整：聚合预算改为按请求记账（不再只按新地址
+    # 记 1 次），否则先播种 2×limit 个地址再各自用满每地址额度会把
+    # 总请求量放大到 limit×地址数。diagnose limit=5 → 预算上限
+    # max(10, 5*2)=10 个请求；3 个地址合计前 10 个放行、其余 429
     monkeypatch.setenv("MEDIX_ACCESS_TOKEN", TOKEN)
     monkeypatch.setenv("MEDIX_TRUST_PROXY_HEADERS", "1")
     monkeypatch.setenv("MEDIX_PROXY_SINGLE_HOP", "1")
@@ -976,7 +978,8 @@ def test_review_endpoint_rotation_budget_only_counts_new_addresses(
                         "X-Forwarded-For": xff,
                     },
                 ).status_code)
-        assert 429 not in codes, codes
+        assert 429 not in codes[:10], codes
+        assert codes[10:] == [429, 429], codes
     finally:
         api_server.diagnose_limiter = old_limiter
         api_server._known_token_proofs.clear()
