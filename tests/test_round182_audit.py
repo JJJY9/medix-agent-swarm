@@ -263,7 +263,9 @@ def test_note_fallback_does_not_claim_sibling_title(tmp_path):
         first = st.import_data(backup)
         second = st.import_data(backup)
         third = st.import_data(backup)
-        assert first.get("reminders") == 1, first
+        # 第185轮 [10]：无关跨档案空备注不再把同档案同标题同到期日的
+        # 编辑存活行判给兄弟备份行，raw3 正常认领本地编辑行、无需补插
+        assert first.get("reminders") == 0, first
         assert second.get("reminders") == 0, second
         assert third.get("reminders") == 0, third
         row = st._conn.execute(

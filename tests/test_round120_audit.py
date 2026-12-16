@@ -438,7 +438,8 @@ def test_web_open_session_restores_owned_draft():
     source = _app_js()
     start = source.index("async function openSession(")
     # 第一百五十七轮 [15] 函数首部新增在途标记目标判定，窗口放宽
-    block = source[start:start + 4200]
+    # 第185轮 [23] openSession 新增异步档案列表刷新，窗口再放宽
+    block = source[start:start + 6400]
     assert "incomingDraftText" in block
 
 

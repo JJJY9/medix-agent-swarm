@@ -3646,6 +3646,9 @@ async function startNewSession() {
     if (creatingSessionPromise === creationPromise) {
       creatingSessionPromise = null;
     }
+    // 第185轮 [21]：新建失败/被接管作废在途 openSession 后，挂起的
+    // 删除档案清理不能永久残留，这里补做结算（成功路径已在上面结算）
+    if (seq === openSessionSeq) finalizePendingDeletedProfileCleanup();
   }
 }
 
@@ -5480,8 +5483,11 @@ function renderStoredMessages(messages, activeSessionId = sessionId, profile = '
   if (!options.skipProfile) {
     // 第184轮复核 [13]：记录当前渲染会话服务端返回的档案名，
     // 改名与在途 openSession 竞态时据此判断是否恢复新档案名
+    // 第185轮 [23]：服务端返回的档案名先按改名别名解析，
+    // 避免旧名被 setActiveProfile 当未知档案清空选择
+    const resolvedSessionProfile = resolveProfileAliasName(profile || '');
     openedSessionProfile = String(profile || '');
-    setActiveProfile(profile || '');
+    setActiveProfile(resolvedSessionProfile);
   } else if (activeProfileName) {
     // 跳过档案应用（短期记忆回退的档案未知）：空快照可能已把
     // 下拉重置为空，与内存中的选择保持同步（第一百一十一轮 [12]）
@@ -5617,6 +5623,37 @@ async function openSession(id) {
       || openProfileSeq !== profileSelectionSeq
       || busy
     ) return false;
+    // 第185轮 [23]：服务端返回的档案名按改名别名归一；本地档案缓存
+    // 可能落后（另一标签页改名/新建），原始档案名不在缓存时先刷新
+    // 一次（只更新缓存，不产生 UI/存储副作用）。复核 [3][4]：await 后
+    // 立即校验序号，刷新后始终按原始名重新解析（setProfiles 已按服务器
+    // 最新真实档案名作废旧名复用时的别名）
+    const rawSessionProfile = String(data.profile || '');
+    let resolvedSessionProfile = resolveProfileAliasName(
+      rawSessionProfile
+    );
+    let profileCacheRefreshed = false;
+    if (
+      rawSessionProfile
+      && Object.keys(readProfiles()).length > 0
+      && !readProfiles()[rawSessionProfile]
+    ) {
+      try {
+        await fetchProfiles();
+        profileCacheRefreshed = true;
+      } catch {
+        // 刷新失败保留原样继续
+      }
+      if (
+        seq !== openSessionSeq
+        || openProfileSeq !== profileSelectionSeq
+        || busy
+      ) return false;
+    }
+    resolvedSessionProfile = resolveProfileAliasName(rawSessionProfile);
+    if (resolvedSessionProfile !== rawSessionProfile) {
+      data.profile = resolvedSessionProfile;
+    }
     // 等待期间用户可能刚编辑了补充信息：与 restoreCurrentSession
     // 一致，冲突标志必须在响应返回后重新读取，不能在 await 前固化
     const draftConflictNow = deepLinkOpen && Boolean(
@@ -5703,6 +5740,15 @@ async function openSession(id) {
     const preserveComposer = (
       keepPendingReset || draftConflict || pendingNewDraft
     );
+    if (profileCacheRefreshed) {
+      // 刷新过档案缓存后重建下拉选项；保留现场分支维持当前选择，
+      // 不能把用户正在编辑的档案改成会话档案
+      refreshProfileOptions(
+        preserveComposer
+          ? (els.profileSelect.value || activeProfileName || '')
+          : resolvedSessionProfile
+      );
+    }
     renderStoredMessages(
       data.messages || [], id, data.profile || '',
       preserveComposer
@@ -18828,7 +18874,14 @@ function renderFamilyCompare(data) {
     const meta = document.createElement('span');
     meta.className = 'compare-meta';
     if (Number(row.count) > 0 && row.avg_value1 !== null) {
-      const hasRange = row.avg_value2 === null && Number(row.count) > 1
+      // 第185轮 [20]：每日累计指标按天展示（day_count 天），
+      // 记录条数不再冒充「次数」
+      const dayMetric = Boolean(row.daily_metric)
+        || DAILY_ACCUMULATING_METRICS.has(data.metric);
+      const shownCount = dayMetric
+        ? Number(row.day_count ?? row.count)
+        : Number(row.count);
+      const hasRange = row.avg_value2 === null && shownCount > 1
         && row.min_value1 !== null && row.max_value1 !== null
         && Number(row.min_value1) !== Number(row.max_value1);
       const rangeText = hasRange
@@ -18845,8 +18898,10 @@ function renderFamilyCompare(data) {
           targetText = ` · 达标 ${row.within_target}/${row.count}`;
         }
       }
-      meta.textContent = `平均 ${formatCompareValue(row, data.unit)}`
-        + `${rangeText} · ${row.count} 次${targetText}`;
+      const avgLabel = dayMetric ? '日均' : '平均';
+      const countUnit = dayMetric ? '天' : '次';
+      meta.textContent = `${avgLabel} ${formatCompareValue(row, data.unit)}`
+        + `${rangeText} · ${shownCount} ${countUnit}${targetText}`;
       if (row.target) {
         const targetValue2 = row.target.value2 !== null
           && row.target.value2 !== undefined
@@ -24256,13 +24311,33 @@ async function deletePatientProfile() {
     }
     // 路由未命中（如含路径分隔符的旧档案名）同样返回 404：必须
     // 重新确认档案确实消失，否则个人资料会静默残留
-    const listing = await fetch('/api/profiles');
-    const listingData = await listing.json().catch(() => ({}));
-    const remaining = (listingData.profiles || []).map(
-      (item) => item.name
-    );
-    if (listing.ok && remaining.includes(name)) {
-      throw new Error('档案未能删除，请刷新页面后重试');
+    // 第185轮 [24]：404 的复核必须 fail closed——列表请求非 2xx 或
+    // 响应缺少 profiles 数组时不能误判删除成功并清理本地状态
+    if (!res.ok) {
+      let listingOk = false;
+      let remaining = [];
+      try {
+        const listing = await fetch('/api/profiles');
+        const listingData = await listing.json().catch(() => null);
+        listingOk = Boolean(
+          listing.ok
+          && listingData
+          && Array.isArray(listingData.profiles)
+        );
+        if (listingOk) {
+          remaining = listingData.profiles.map(
+            (item) => item && item.name
+          );
+        }
+      } catch {
+        listingOk = false;
+      }
+      if (!listingOk) {
+        throw new Error('无法确认删除结果，请刷新页面后重试');
+      }
+      if (remaining.includes(name)) {
+        throw new Error('档案未能删除，请刷新页面后重试');
+      }
     }
     const wasSelected = els.profileSelect.value === name;
     delete profilesCache[name];
@@ -25222,7 +25297,20 @@ function preserveDraftProfile(profile, text) {
   // 重命名竞态里提交快照仍是旧名：按新名写回，避免把已不存在的
   // 旧档案名写进草稿归属、让跨档案守卫永久拦截
   // （第一百六十五轮 [15]）
-  profile = resolveProfileAliasName(profile);
+  const originalProfile = resolveProfileAliasName(profile);
+  profile = originalProfile;
+  // 第185轮 [22]：档案已被删除（缓存已加载但没有该档案）时，恢复
+  // 路径不能把已删旧名写回草稿归属；写入已删除哨兵，让发送守卫
+  // 走改挂确认流程而不是把旧名重新粘死
+  if (
+    Object.keys(readProfiles()).length > 0
+    && !readProfiles()[profile]
+    && profile !== '__mixed_draft__'
+    && profile !== '__unassigned_draft__'
+    && profile !== DELETED_DRAFT_PROFILE
+  ) {
+    profile = DELETED_DRAFT_PROFILE;
+  }
   // 合并前已有另一档案的草稿归属：输入框里混有上一位患者的文本，
   // 不能整体改挂成本轮档案，否则跨患者拦截会在下一次回车失效
   // （第九十轮 [13]）
@@ -25237,6 +25325,13 @@ function preserveDraftProfile(profile, text) {
   if (
     existingOwner
     && existingOwner !== profile
+    // 第185轮复核 [12]：仅同一已删档案的旧名才合并成已删除哨兵；
+    // 混合/未归属哨兵或其他已删档案仍按混合草稿硬拦截，不能被覆盖
+    && !(
+      profile === DELETED_DRAFT_PROFILE
+      && existingOwner === originalProfile
+      && !readProfiles()[existingOwner]
+    )
     && els.input.value.includes(String(text || '').trim())
   ) {
     // 输入框里混有两位患者的文本：写混合哨兵（永不匹配任何档案），
