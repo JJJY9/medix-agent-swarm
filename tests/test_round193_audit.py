@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """第一百九十三轮审查修复的回归测试。"""
+import asyncio
 import copy
 import os
 import json
@@ -732,3 +733,56 @@ def test_recent_feedback_uses_live_title_for_deleted_profile_session(
             assert items[0]["session_title"] == "今天有点头晕", items
     finally:
         st.close()
+
+
+# ---------------------------------------------------------------- CI
+def test_auth_compare_gate_ignores_stale_gate_from_closed_loop(monkeypatch):
+    # 第193轮 CI：_auth_compare_gates 以 id(loop) 为键，旧事件循环关闭后
+    # id 可能被新循环复用；若不校验闸门归属循环，新循环会继承残留的
+    # 冷却/最小间隔。第180轮 test_ipv6_aggregate_backoff_releases_gate_
+    # before_sleep 在 CI 上复用到旧闸门冷却，假睡眠不推进时钟导致空转
+    # 540 万次。新循环进入同键必须拿到全新闸门。
+    key = "ip:2001:db8:1::/64"
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(api_server, "_auth_sleep", fake_sleep)
+    monkeypatch.setattr(api_server, "_AUTH_COMPARE_GATE_SECONDS", 0)
+
+    async def stale_loop():
+        handle = await api_server._auth_compare_enter(
+            key, source="2001:db8:1::5"
+        )
+        handle["cooldown"] = 0.5
+        handle["shared_interval"] = 0.5
+        api_server._auth_compare_exit(handle)
+        return (id(asyncio.get_running_loop()), key)
+
+    stale_map_key = asyncio.run(stale_loop())
+    cleanup_keys = []
+    try:
+        async def fresh_loop():
+            stale_gate = api_server._auth_compare_gates.pop(stale_map_key)
+            assert stale_gate.get("cooldowns"), stale_gate
+            current_key = (id(asyncio.get_running_loop()), key)
+            cleanup_keys.append(current_key)
+            # 模拟 id 复用：把旧循环的闸门挂到新循环的键上
+            api_server._auth_compare_gates[current_key] = stale_gate
+            before = len(sleeps)
+            handle = await api_server._auth_compare_enter(
+                key, source="2001:db8:1::5"
+            )
+            api_server._auth_compare_exit(handle)
+            gate = api_server._auth_compare_gates[current_key]
+            assert gate is not stale_gate
+            assert sleeps[before:] == [], sleeps[before:]
+            assert gate["waiting"] == 0
+            assert "cooldowns" not in gate or not gate["cooldowns"]
+
+        asyncio.run(fresh_loop())
+    finally:
+        for cleanup_key in cleanup_keys:
+            api_server._auth_compare_gates.pop(cleanup_key, None)
+        api_server._auth_compare_gates.pop(stale_map_key, None)

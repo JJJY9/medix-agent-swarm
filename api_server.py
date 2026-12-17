@@ -26,6 +26,7 @@ import hmac
 import secrets
 import ipaddress
 import uuid
+import weakref
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta
@@ -2099,8 +2100,20 @@ async def _auth_compare_enter(key: str, source: str = ""):
         if len(_auth_compare_gates) > _AUTH_COMPARE_GATE_MAX_KEYS:
             _auth_compare_gates.clear()
         gate = _auth_compare_gates.get(map_key)
+        # 第193轮 CI：闸门以 id(loop) 为键，旧事件循环关闭后 id 可能
+        # 被新循环复用（TestClient 未进入上下文时每个请求新建事件
+        # 循环）；必须确认闸门属于当前存活的循环，否则新循环会继承
+        # 残留的冷却/最小间隔并在冷却等待上空转
+        if gate is not None:
+            gate_loop_ref = gate.get("loop_ref")
+            if gate_loop_ref is None or gate_loop_ref() is not loop:
+                gate = None
         if gate is None:
-            gate = {"lock": asyncio.Lock(), "waiting": 0}
+            gate = {
+                "lock": asyncio.Lock(),
+                "waiting": 0,
+                "loop_ref": weakref.ref(loop),
+            }
             _auth_compare_gates[map_key] = gate
         if gate["waiting"] >= _AUTH_COMPARE_GATE_MAX_WAITING:
             return None
