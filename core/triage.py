@@ -553,7 +553,14 @@ _DYSPNEA_VARIANT_RE = re.compile(
 #: 回应」是疗效/通讯语境，都不是意识或应答丧失。
 _ACUTE_DYSPNEA_NEGATOR_RE = re.compile(
     r"无法(?:呼吸|喘气)|不能(?:呼吸|喘气)|呼吸不了|呼吸不过来|"
-    r"呼吸不上来|喘不了气|喘不过来(?:气)?"
+    r"呼吸不上来|喘不了气|喘不过来(?:气)?|"
+    # 第189轮 [4]：生命体征缺失（没有呼吸/无呼吸/呼吸停止/骤停）
+    # 第189轮复核 [3][10]：排除系统/道/衰竭/窘迫/音/机/暂停等
+    # 复合词，避免「没有呼吸系统疾病」等真否定被当急症
+    r"(?:没有?|无)呼吸(?!急促|加快|增快|过快|困难|费力|不畅|顺畅|"
+    r"均匀|道|系统|衰竭|窘迫|音|机|暂停|感染|内科|科|功能|监测|"
+    r"支持|症状|疾病|病史|问题|异常|不适|不舒服|障碍)|"
+    r"呼吸(?:已)?(?:停止|骤停)|呼吸心跳骤停"
 )
 _ACUTE_SPEECH_NEGATOR_RE = re.compile(
     r"说不出话来?|说不出话|说不了话|讲不出话|讲不了话|"
@@ -562,7 +569,14 @@ _ACUTE_SPEECH_NEGATOR_RE = re.compile(
 )
 _ACUTE_CONSCIOUSNESS_NEGATOR_RE = re.compile(
     r"(?:没有?|无)意识(?!到|地|模糊|不清|障碍|丧失|异常|恢复|清醒)|"
-    r"失去意识"
+    r"失去(?:了)?意识|"
+    # 第189轮 [4]：心跳/脉搏缺失与心跳骤停同属意识丧失类急症
+    # 第189轮复核 [3][10]：排除血氧/仪/监测/感觉/骤停/病史等
+    r"(?:没有?|无)(?:心跳|脉搏)(?!加快|增快|过快|过速|太快|快|慢|"
+    r"过缓|不齐|不规则|有力|无力|血氧|仪|监测|设备|机器|感觉|"
+    r"骤停|停止|疾病|病史|问题|异常|不适)|"
+    r"摸不到(?:脉搏|心跳)|"
+    r"心跳(?:已)?(?:停止|骤停)"
 )
 _ACUTE_RESPONSE_NEGATOR_RE = re.compile(
     r"(?:没有?|无)反应(?!迟钝|慢|减退|低下|变慢|变差|过)|"
@@ -686,6 +700,41 @@ def _acute_message_exempt(raw: str, match, prefix: str) -> bool:
     return True
 
 
+#: 第189轮 [9]：事件前的否定/劝阻词（没有发烧/没有抽搐过/没摔过…）
+_ACUTE_ONSET_NEGATED_PREFIX_RE = re.compile(
+    # 第189轮复核 [1]：「不小心」是正向前缀，不能把其中的「小心」
+    # 当作劝阻词（不小心吞了硬币仍须取消发育豁免）
+    r"(?:没有|没|无|未|不曾|不|否认|非|别|勿|避免|防止?|(?<!不)小心)\s*"
+    r"(?:(?:再|曾|过|出现|发生|有|任何|明显)\s*)*$"
+)
+
+
+def _acute_onset_present(raw: str) -> bool:
+    """第189轮 [9]：文本中是否有真实（非否定、非检查）急性事件线索。
+
+    第188轮的整段子串搜索会把「没有发烧」「抽血检查」「没有抽搐过」
+    「没有摔过」误当急性起病事件并取消儿童发育豁免。"""
+    for match in _ACUTE_SUDDEN_ONSET_RE.finditer(raw):
+        term = match.group(0)
+        if term == "抽":
+            after = raw[match.end(): match.end() + 2]
+            if after.startswith(("血", "了个血", "个血", "了血")):
+                # 抽血/抽个血/抽了血是检查不是抽搐
+                continue
+        prefix = raw[max(0, match.start() - 10): match.start()]
+        cut = -1
+        for ch in "，。；！？,.!?;\n":
+            pos = prefix.rfind(ch)
+            if pos > cut:
+                cut = pos
+        if cut >= 0:
+            prefix = prefix[cut + 1:]
+        if _ACUTE_ONSET_NEGATED_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
 def _speech_dev_benign(raw: str, match) -> bool:
     """第188轮 [8]：儿童发育语境的「还不能说话」按非急症处理。
 
@@ -697,7 +746,8 @@ def _speech_dev_benign(raw: str, match) -> bool:
     ):
         # 「说不出话/说不了话/讲不出话」等仍是急性失语
         return False
-    if _ACUTE_SUDDEN_ONSET_RE.search(raw):
+    # 第189轮 [9]：只认真实（非否定、非检查）的急性事件线索
+    if _acute_onset_present(raw):
         return False
     clause = _clause_around(raw, match.start(), match.end())
     if not _ACUTE_CHILD_WORD_RE.search(clause):
@@ -1868,13 +1918,20 @@ def _uncertain_bleeding_window(window: str) -> bool:
         r"|红蛋白|红素|细胞|尿))"
     )
     for blood in bleeding_re.finditer(sample):
-        before_blood = sample[: blood.start()][-6:]
+        before_blood = sample[: blood.start()][-10:]
         before_blood = re.sub(
             r"(?:见|见到|出现|发现)\s*$", "", before_blood
         )
+        # 第189轮 [8]：否定词与出血词之间可隔部位词（没有阴道出血）
+        # 或量词，先剥离部位词再判否定；「有没有阴道出血」仍非否定
+        before_blood = re.sub(
+            r"(?:阴道|产道|下体|下面|下身)(?:的)?\s*$", "", before_blood
+        )
         if re.search(
             # 「有没有」里的「没有」不是否定
-            r"(?<!有)(?:没有|没|无|未|不|否认|非)\s*$", before_blood
+            r"(?<!有)(?:没有|没|无|未|不|否认|非)\s*"
+            r"(?:(?:任何|一点|一点点|一丁点|半点|见|出现|发现|明显)\s*)*$",
+            before_blood,
         ) is None:
             # 存在未被否认的出血词：按待排查处理
             # （第一百一十九轮 [5][11]、第一百二十轮 [6]）
@@ -8703,7 +8760,15 @@ _FAMILY_NAME_ALT = "|".join(
 )
 _FAMILY_PASSIVE_INJURY_RE = re.compile(
     r"被(?:我|俺)?(?:的)?(?:" + _FAMILY_NAME_ALT + r")(?:给|把)?\s*"
-    r"(?:撞|磕|砸|打|推|踢|碰|扇|抡|揍|踩|踹|抓|挠)"
+    # 第189轮 [1]：家属称谓与撞击动词之间允许常见状语/工具成分
+    # （被我妈不小心撞到头/用手机砸到头/从后面撞到头/猛地撞到头）；
+    # 第189轮 [5]：被儿子传染/感染同样把症状算到患者本人
+    # 第189轮复核 [2][9]：修饰语改为定长可选、工具窗排除用/拿并限
+    # 4 字，避免吞入后文家属主语与嵌套量词回溯（ReDoS）
+    r"(?:不小心|一下|猛地|狠狠地?|从后面|从侧面|从旁边)?\s*"
+    r"(?:(?:用|拿)[^，。；用拿]{0,4})?\s*"
+    r"(?:推倒)?"
+    r"(?:撞|磕|砸|打|推|踢|碰|扇|抡|揍|踩|踹|抓|挠|传染|感染)"
 )
 _FAMILY_COMPANION_RE = re.compile(
     r"(?:和|跟|与)(?:我|俺)?(?:的)?(?:" + _FAMILY_NAME_ALT + r")"
@@ -8721,6 +8786,30 @@ def _family_injury_patient_clause(clause: str) -> bool:
             if any(marker in before for marker in _FAMILY_HISTORY_MARKERS):
                 # 施事/陪同者之前已有家属主体（我爸被我妈撞到）
                 continue
+            # 第189轮复核 [2]：匹配段内部（除施事/陪同家属本身）不得
+            # 再出现另一家属称谓（被我妈拿走手机后我爸撞到头）
+            matched_text = match.group(0)
+            earliest_pos = -1
+            earliest_marker = ""
+            for marker in _FAMILY_HISTORY_MARKERS:
+                pos = matched_text.find(marker)
+                if pos != -1 and (
+                    earliest_pos == -1
+                    or pos < earliest_pos
+                    or (pos == earliest_pos and len(marker) > len(earliest_marker))
+                ):
+                    earliest_pos = pos
+                    earliest_marker = marker
+            if earliest_pos != -1:
+                stripped_match = (
+                    matched_text[:earliest_pos]
+                    + matched_text[earliest_pos + len(earliest_marker):]
+                )
+                if any(
+                    marker in stripped_match
+                    for marker in _FAMILY_HISTORY_MARKERS
+                ):
+                    continue
             rest = clause[match.end():]
             if not any(marker in rest for marker in _FAMILY_HISTORY_MARKERS):
                 return True
@@ -8777,6 +8866,10 @@ def _patient_only_text(
             elif _has_patient_subject(clause):
                 # 「我妈说宝宝发烧」「我和我爸都发烧」：句中有明确的
                 # 患者主体，不能因为家属称谓整句丢弃
+                pass
+            elif _family_injury_patient_clause(clause):
+                # 第189轮 [5]：家属是施事/陪同者（和外婆玩时发烧了 /
+                # 被儿子传染发烧了），患者本人仍是症状主体
                 pass
             elif child_patient and not _CHILD_RELATIVE_RE.search(
                 clause

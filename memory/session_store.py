@@ -1282,30 +1282,31 @@ def _parts_of_day_slots(slots_text: str) -> int:
 
 
 def _parts_of_day_daily(text: str) -> Optional[float]:
-    """「早晚各一次/每日早中晚各一次」估算的每日次数（无则 None）。"""
-    match = _PARTS_OF_DAY_RE.search(str(text or ""))
-    if match is None:
-        return None
-    slots = _parts_of_day_slots(match.group(2))
-    per = _frequency_count(match.group(3) or "") or 1
-    # 「各2片」是每次剂量，不是每日次数（第一百七十四轮 [10][15]）
-    unit = match.group(4) or "次"
-    if unit in ("次", "服"):
-        return float(slots * per)
-    return float(slots)
+    """「早晚各一次/每日早中晚各一次」估算的每日次数（无则 None）。
+
+    第189轮 [13][14][18][21]：统一委托给逐段时段枚举解析器，
+    隔天/每N天/每周N天与 _daily_times 同样支持分开写的早/晚时段
+    （早一片晚一片）、午饭/晚餐/睡前与各段不同次数。"""
+    return _parse_parts_of_day_enumeration(text)
 
 
 #: 第188轮 [14]：时段枚举逐段解析（可无「每日/每天」前缀，可多段各自
 #: 带餐前后缀与剂量：每日早饭前、晚饭后各一次；早一片晚一片）
 _POD_ITEM_RE = re.compile(
-    r"(?P<slot>早中晚|早中|早晚|中晚|晨晚|早晨晚上|早上晚上|三餐|"
+    # 第189轮 [14][18]：早饭/午餐/晚饭等餐词与「睡前」纳入时段；
+    # 餐词排在单字之前（最左最长匹配）。
+    # 第189轮复核 [4]：不纳入裸「午」（避免匹配上午/下午），数字后
+    # 紧跟点/分钟/小时等时间单位时不得当作服药次数
+    r"(?P<slot>早饭|早餐|午饭|午餐|晚饭|晚餐|早晨晚上|早上晚上|"
+    r"早中晚|早中|早晚|中晚|晨晚|三餐|睡前|"
     r"早晨|早上|中午|晚上|早|中|晚|晨)\s*"
-    r"(?:(?:饭?|餐)[前后])?\s*"
+    r"(?P<suffix>(?:饭|餐)?[前后])?\s*"
     r"(?P<each>各)?\s*"
-    r"(?P<num>[一二两三四五六七八九十\d]+)?\s*"
-    r"(?P<unit>次|服|片|粒|丸|袋|包|支|滴|毫升|mg|ml)?"
+    r"(?P<num>[一二两三四五六七八九十半\d]+)?"
+    r"(?!\s*(?:点|时|分钟|分|秒钟|秒|小时|钟头|天|日|周|星期|月|年|\d|[一二两三四五六七八九十]))"
+    r"\s*(?P<unit>次|服|片|粒|丸|袋|包|支|滴|毫升|mg|ml)?"
 )
-_POD_CONNECTOR_RE = re.compile(r"\s*(?:、|，|,|和|与|及)?\s*")
+_POD_CONNECTOR_RE = re.compile(r"\s*(?:、|，|,|以及|和|与|及)?\s*")
 
 
 def _pod_slot_chars(token: str) -> set:
@@ -1314,24 +1315,56 @@ def _pod_slot_chars(token: str) -> set:
         return {"早", "中", "晚"}
     if token in ("早晨晚上", "早上晚上"):
         return {"早", "晚"}
+    if token == "睡前":
+        # 第189轮 [14]：睡前是独立时段，不能并入晚饭
+        return {"睡"}
     normalized = (
-        token.replace("早晨", "早")
+        token.replace("早饭", "早")
+        .replace("早餐", "早")
+        .replace("午饭", "中")
+        .replace("午餐", "中")
+        .replace("晚饭", "晚")
+        .replace("晚餐", "晚")
+        .replace("早晨", "早")
         .replace("早上", "早")
         .replace("中午", "中")
         .replace("晚上", "晚")
         # 第188轮复核 [10]：裸「晨」（每日晨晚各一次）归一为早
         .replace("晨", "早")
+        .replace("午", "中")
     )
     return {ch for ch in normalized if ch in "早中晚"}
 
 
+def _pod_item_plausible(s: str, item, end: int) -> bool:
+    """第189轮复核 [5][11]：裸单字时段（早/中/晚/晨）后若紧跟其它
+    汉字（中成药/中药），不是时段枚举；多字时段与带频次信号的项
+    一律有效（早饭后/每日早中晚 等无单位枚举按原有口径计数）。"""
+    token = item.group("slot")
+    if len(token) > 1 or item.group("suffix") or item.group("each") \
+            or item.group("num") or item.group("unit"):
+        return True
+    if end >= len(s):
+        return True
+    nxt = s[end]
+    if nxt.isspace() or nxt in "、，,。;；.!！?？和与及以及吃服用喝":
+        return True
+    return False
+
+
 def _parse_parts_of_day_enumeration(text: str) -> Optional[float]:
-    """第188轮 [14]：解析时段枚举频次为每日次数；无时段枚举返回 None。"""
+    """第188轮 [14]：解析时段枚举频次为每日次数；无时段枚举返回 None。
+
+    第189轮 [13][14][18][21]：补午饭/午餐/晚饭/睡前与无前后缀的
+    早饭/晚餐等；按段累计各自次数（早1次晚2次=3）；带「各」的次数
+    作用于整组时段；裸单字时段须与完整时段项连用（排除中成药）。"""
     s = str(text or "")
     if not s:
         return None
     for first in _POD_ITEM_RE.finditer(s):
-        items = [first]
+        if not _pod_item_plausible(s, first, first.end()):
+            continue
+        items = [(first, "")]
         cursor = first.end()
         while True:
             conn = _POD_CONNECTOR_RE.match(s, cursor)
@@ -1340,36 +1373,66 @@ def _parse_parts_of_day_enumeration(text: str) -> Optional[float]:
             nxt = _POD_ITEM_RE.match(s, conn.end())
             if nxt is None or nxt.end() == conn.end():
                 break
-            items.append(nxt)
+            if not _pod_item_plausible(s, nxt, nxt.end()):
+                break
+            sep_text = conn.group(0).strip()
+            items.append((nxt, sep_text))
             cursor = nxt.end()
+        # 第189轮复核 [5][11]：「晚上/晚」紧接「睡前」是同一时段
+        # （晚上睡前一片 = 1 次/日，不是 2 次）
+        merged = []
+        for idx, (item, sep) in enumerate(items):
+            if (
+                idx + 1 < len(items)
+                and item.group("slot") in ("晚", "晚上")
+                and items[idx + 1][0].group("slot") == "睡前"
+                and items[idx + 1][1] == ""
+            ):
+                continue
+            merged.append((item, sep))
+        items = merged
+        item_matches = [pair[0] for pair in items]
         slots: set = set()
-        per = 1
         unit = ""
-        has_each = False
-        for item in items:
+        for item in item_matches:
             slots.update(_pod_slot_chars(item.group("slot")))
-            if item.group("each"):
-                has_each = True
-            if item.group("num") and per == 1:
-                parsed = _frequency_count(item.group("num"))
-                if parsed:
-                    per = parsed
             if item.group("unit") and not unit:
                 unit = item.group("unit")
         if not slots:
             continue
         unit = unit or "次"
         if unit in ("次", "服"):
-            if (
-                len(items) == 1
-                and not has_each
-                and len(slots) > 1
-                and per > 1
-            ):
-                # 「分早中晚三次服/早晚两次」：无「各」时次数是每日
-                # 总次数，不是每个时段各服 N 次
-                return float(per)
-            return float(len(slots) * per)
+            has_each = any(item.group("each") for item in item_matches)
+            if len(item_matches) == 1 and not has_each:
+                per = _frequency_count(
+                    item_matches[0].group("num") or ""
+                ) or 1
+                if len(slots) > 1 and per > 1:
+                    # 「分早中晚三次服/早晚两次」：无「各」时次数是每日
+                    # 总次数，不是每个时段各服 N 次
+                    return float(per)
+                return float(len(slots) * per)
+            each_count = None
+            for item in item_matches:
+                if item.group("each"):
+                    each_count = _frequency_count(
+                        item.group("num") or ""
+                    ) or 1
+                    break
+            total = 0.0
+            for item in item_matches:
+                raw_num = item.group("num") or ""
+                if raw_num:
+                    count = _frequency_count(raw_num) or 1
+                elif each_count is not None:
+                    # 「早、晚各2次」：无数字的时段沿用「各」的次数
+                    count = each_count
+                else:
+                    count = 1
+                total += (
+                    len(_pod_slot_chars(item.group("slot"))) * count
+                )
+            return float(total)
         # 「各2片/各一片」是每次剂量不是次数
         return float(len(slots))
     return None
@@ -6774,21 +6837,13 @@ class SessionStore:
                 # 恢复重插后漂移的旧备份 raw id 不在此集合
                 # （第一百五十八轮 [9]）
                 and origin_raw in (backup_ids or ())
-                and (
-                    # 兄弟已处理时保留原口径：尾字段不符仍不能认领
-                    not _tail_matches(candidate)
-                    # 兄弟备份行尚未处理且内容不同：按行级来源严格
-                    # 归属，同秒孪生尾字段全等也不豁免，否则改一删一
-                    # 后另一条备份行会抢走兄弟行并复活旧内容
-                    # （第一百七十八轮 [3]）
-                    or (
-                        origin_raw not in seen_raw_ids
-                        and not same_content_twin
-                    )
-                )
+                and not (same_content_twin and _tail_matches(candidate))
             ):
                 # 行级来源指向另一条备份行：这是那条记录的存活行，
-                # 任何认领路径都不能吞掉（第一百五十二轮 [3][11]）
+                # 只有内容完全相同的同秒孪生可互为替代副本。
+                # 第189轮 [2]：兄弟是否已处理（seen）不能作为归属证据：
+                # 先处理的兄弟若没认领自己的存活行（被编辑/改挂），
+                # 后处理的兄弟抢走它会让被删记录永久丢失
                 return None
             if (
                 origin_raw is not None
@@ -6957,6 +7012,22 @@ class SessionStore:
             （第一百五十一轮 [3]、第一百五十二轮 [3][11]）。
             """
             return _load_raw_origins().get(int(candidate))
+
+        def _backup_same_content_twin(
+            origin_raw: int, current_raw: int
+        ) -> bool:
+            """第189轮 [2]：两条备份行内容指纹是否完全相同。"""
+            if not backup_contents:
+                return False
+            if (
+                origin_raw not in backup_contents
+                or current_raw not in backup_contents
+            ):
+                return False
+            return (
+                backup_contents.get(origin_raw)
+                == backup_contents.get(current_raw)
+            )
 
         def _candidate_origin_from_sibling(candidate: int) -> bool:
             """第186轮 [5]：候选的来源侧车显示它由本次备份的兄弟行
@@ -8405,8 +8476,10 @@ class SessionStore:
             # 档案与备份行档案不同）才按来源侧车认领——同档案内被编辑
             # 成兄弟孪生/改名的场景仍须宁重复勿丢补插旧副本
             # （round53/160/179/180 契约）
-            if table != "reminders":
-                return None
+            # 第189轮 [2][10]：来源侧车正认领统一用于所有带软/尾字段
+            # 的表（提醒/预约/过敏/慢病/疫苗等），仍仅限已改挂到其它
+            # 档案的已编辑存活行；同档案内被编辑成兄弟孪生/改名仍走
+            # 既有「宁重复勿丢」契约（round53/160/179/180）
             backup_profile_norm = _normalize_profile_name(
                 str(row_profile or "")
             )
@@ -8432,7 +8505,14 @@ class SessionStore:
                     continue
                 if _candidate_origin_from_sibling(candidate):
                     continue
-                if _note_owned_by_other(candidate):
+                if _auto_followup_moved_copy(candidate):
+                    # 第189轮 [2]：自动复诊预约改挂到其它档案时原档案
+                    # 仍须补插恢复副本（round69/179 契约）
+                    continue
+                if _note_owned_by_other(candidate) and table == "reminders":
+                    # 提醒的备注归属启发式保持原口径；其它表已改挂且
+                    # 来源侧车精确指向本行时按来源认领（第189轮 [2]：
+                    # 编辑后的内容/备注恰好与被删兄弟相同）
                     continue
                 if not _candidate_edited(candidate):
                     continue
@@ -11285,11 +11365,14 @@ class SessionStore:
                     candidate_origin is not None
                     and candidate_origin != raw_id
                     and candidate_origin in (backup_ids or ())
-                    and candidate_origin not in seen_raw_ids
+                    and not _backup_same_content_twin(
+                        candidate_origin, raw_id
+                    )
                 ):
-                    # 候选由本备份另一条尚未处理的记录创建：这是那条
-                    # 记录的存活行，本行不能按主键+内容直认领；尾字段
-                    # 相同（同秒孪生）也不能豁免（第一百六十轮 [4]）
+                    # 候选由本备份另一条记录创建：这是那条记录的存活
+                    # 行，本行不能按主键+内容直认领；尾字段相同（同秒
+                    # 孪生）也不能豁免（第一百六十轮 [4]）。
+                    # 第189轮 [2]：兄弟是否已处理不影响归属
                     claimable = False
                 if (
                     _row_raw_origin(candidate) not in (None, raw_id)
@@ -12232,11 +12315,13 @@ class SessionStore:
                     candidate_origin is not None
                     and candidate_origin != raw_id
                     and candidate_origin in (backup_ids or ())
-                    and candidate_origin not in seen_raw_ids
+                    and not _backup_same_content_twin(
+                        candidate_origin, raw_id
+                    )
                 ):
-                    # 候选由本备份另一条尚未处理的记录创建：它是那条
-                    # 记录改挂后的存活行，留给它自己认领
-                    # （第一百五十九轮 [5]）
+                    # 候选由本备份另一条记录创建：它是那条记录改挂/编辑
+                    # 后的存活行，留给它自己认领（第一百五十九轮 [5]）。
+                    # 第189轮 [2]：兄弟是否已处理不影响归属
                     continue
                 if _candidate_from_other_backup(candidate):
                     # 候选由另一份备份创建：它是那份备份记录的存活
@@ -14740,6 +14825,49 @@ class SessionStore:
         raw_tombstones = data.get("reminder_tombstones")
         if not isinstance(raw_tombstones, dict):
             return
+        # 第189轮 [12]：墓碑恢复发生在提醒导入之前，空库/新库本地还
+        # 看不到同一备份内即将导入的待办提醒。同一备份中该预约仍有
+        # 存活的自动复诊提醒时不能写墓碑，否则它会被墓碑过滤丢掉
+        backup_pending_raw_appts: set = set()
+        raw_reminders = data.get("reminders")
+        backup_pending_rem_ids: set = set()
+        if isinstance(raw_reminders, list):
+            for raw in raw_reminders[:IMPORT_LIST_LIMITS["reminders"]]:
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    if int(raw.get("done") or 0):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                raw_rem_id = _safe_db_id(raw.get("id"))
+                if raw_rem_id > 0:
+                    backup_pending_rem_ids.add(raw_rem_id)
+                title = str(raw.get("title") or "")
+                if not title.startswith(("复诊：", "就诊：")):
+                    continue
+                try:
+                    rem_appt = int(raw.get("appointment_id") or 0)
+                except (TypeError, ValueError):
+                    rem_appt = 0
+                if rem_appt > 0:
+                    backup_pending_raw_appts.add(rem_appt)
+        raw_visits = data.get("visit_records")
+        if isinstance(raw_visits, list):
+            for raw in raw_visits[:IMPORT_LIST_LIMITS["visit_records"]]:
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    visit_fa = int(raw.get("followup_appointment_id") or 0)
+                    visit_fr = int(raw.get("followup_reminder_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    visit_fa > 0
+                    and visit_fr > 0
+                    and visit_fr in backup_pending_rem_ids
+                ):
+                    backup_pending_raw_appts.add(visit_fa)
         for count, (raw_key, tomb) in enumerate(
             raw_tombstones.items()
         ):
@@ -14755,6 +14883,10 @@ class SessionStore:
                 continue
             local_appt_id = raw_appointment_id_map.get(raw_appt_id, 0)
             if not local_appt_id:
+                continue
+            if raw_appt_id in backup_pending_raw_appts:
+                # 第189轮 [12]：同一备份内该预约仍有存活的自动复诊
+                # 提醒（即将导入），不能写墓碑压制它
                 continue
             # 第188轮 [13]：本库该预约仍有未完成的待办提醒（脱钩或
             # 直挂）时，导入不会删除它；此时写入外来墓碑只会让将来的
@@ -14774,6 +14906,34 @@ class SessionStore:
                         " AND r.done = 0 LIMIT 1",
                         (int(local_appt_id),),
                     ).fetchone()
+                if pending_row is None:
+                    # 第189轮 [11]：半挂接形态（visit.followup_appointment_id=0，
+                    # followup_reminder_id 指向 appointment_id=0 的 pending
+                    # 提醒，预约经 owner_visit_id/备注标记归属该就诊）
+                    # 同样是本库仍存活的待办提醒
+                    appt_row = self._conn.execute(
+                        "SELECT profile, note, owner_visit_id, scheduled_at"
+                        " FROM appointments WHERE id = ?",
+                        (int(local_appt_id),),
+                    ).fetchone()
+                    if appt_row is not None:
+                        owner_visit = self._appointment_owner_visit(
+                            appt_row["note"],
+                            appt_row["owner_visit_id"],
+                            str(appt_row["profile"] or ""),
+                            str(appt_row["scheduled_at"] or ""),
+                            check_date=False,
+                        )
+                        if owner_visit:
+                            pending_row = self._conn.execute(
+                                "SELECT 1 FROM visit_records v"
+                                " JOIN reminders r"
+                                " ON r.id = v.followup_reminder_id"
+                                " WHERE v.id = ? AND v.followup_appointment_id = 0"
+                                " AND r.done = 0 AND r.appointment_id = 0"
+                                " LIMIT 1",
+                                (int(owner_visit),),
+                            ).fetchone()
             except sqlite3.Error:
                 pending_row = None
             if pending_row is not None:
@@ -21070,6 +21230,9 @@ class SessionStore:
                         str(raw.get("action") or "").split()
                     )[:80]
                     if not action:
+                        # 第189轮 [19]：缺少必填 action 的审计行不能静默
+                        # 丢弃，与其它表口径一致计入 invalid
+                        invalid += 1
                         continue
                     target = " ".join(
                         str(raw.get("target") or "").split()
@@ -23702,7 +23865,7 @@ class SessionStore:
                         except ValueError:
                             day_delta = None
                     pending_due_rows = self._conn.execute(
-                        "SELECT id, due_at, note FROM reminders"
+                        "SELECT id, due_at, note, title FROM reminders"
                         " WHERE done = 0 AND appointment_id = ?",
                         (int(appointment_id),),
                     ).fetchall()
@@ -23765,12 +23928,165 @@ class SessionStore:
                             # 计算路径的 max(…, 今天) 钳制一致
                             # （第九十五轮 [17]）
                             shifted_due = reminder_due
+                        # 第189轮 [20]：自动复诊提醒的备注是按就诊字段
+                        # 生成的快照；预约科室/标题被改过后旧文案与本次
+                        # 预约字段不再整串相等，后续精确匹配不会更新。
+                        # 改期时直接按自动文案格式重写备注日期（保留其余
+                        # 文本），并同步自动风格标题，避免备注计划日滞留
+                        new_note_text = ""
+                        new_title_text = ""
+                        if auto_followup_note and new_day:
+                            note_match = re.match(
+                                r"^((?:复诊|就诊)\s*)\d{4}-\d{2}-\d{2}(.*)$",
+                                note_text,
+                                re.S,
+                            )
+                            current_title = str(due_row["title"] or "")
+                            appt_title = str(
+                                normalized["title"] or ""
+                            ).strip()[:120]
+                            _prev_title_raw = str(
+                                previous["title"] or ""
+                            )
+                            _prev_sched_raw = str(
+                                previous["scheduled_at"] or ""
+                            )
+                            _old_auto_notes = {
+                                " ".join(part for part in [
+                                    _prev_sched_raw.replace("T", " ")[:16],
+                                    str(previous["department"] or ""),
+                                    str(previous["doctor"] or ""),
+                                    str(previous["location"] or ""),
+                                ] if part)[:300],
+                                " ".join(part for part in [
+                                    "复诊 " + _prev_sched_raw[:10],
+                                    str(previous["department"] or ""),
+                                    str(previous["doctor"] or ""),
+                                ] if part)[:300],
+                            }
+                            if note_text in _old_auto_notes:
+                                # 第189轮复核：备注仍是改期前自动文案的
+                                # 完整快照时交给下方既有精确匹配同步块
+                                # 统一更新（含科室/医生/地点）
+                                pass
+                            elif note_match is not None:
+                                prefix_text = note_match.group(1)
+                                new_note_text = (
+                                    f"{prefix_text}{new_day}"
+                                    f"{note_match.group(2)}"
+                                )[:300]
+                                # 第189轮复核 [6]：只在提醒标题仍是自动
+                                # 生成值（预约原标题或就诊诊断派生的
+                                # 复诊：/就诊：标题）时才同步，用户手写
+                                # 改过的标题保持不动；普通标题（复查）
+                                # 上的「复诊：复查」也不改写
+                                auto_titles = set()
+                                prev_title_text = str(
+                                    previous["title"] or ""
+                                ).strip()[:120]
+                                if prev_title_text:
+                                    auto_titles.add(prev_title_text)
+                                    auto_titles.add(
+                                        f"就诊：{prev_title_text}"[:120]
+                                    )
+                                try:
+                                    ctx_row = self._conn.execute(
+                                        "SELECT profile, note, owner_visit_id,"
+                                        " scheduled_at FROM appointments"
+                                        " WHERE id = ?",
+                                        (int(appointment_id),),
+                                    ).fetchone()
+                                except sqlite3.Error:
+                                    ctx_row = None
+                                if ctx_row is not None:
+                                    owner_visit = (
+                                        self._appointment_owner_visit(
+                                            ctx_row["note"],
+                                            ctx_row["owner_visit_id"],
+                                            str(ctx_row["profile"] or ""),
+                                            str(
+                                                ctx_row["scheduled_at"]
+                                                or ""
+                                            ),
+                                            check_date=False,
+                                        )
+                                    )
+                                    if owner_visit:
+                                        try:
+                                            diag_row = self._conn.execute(
+                                                "SELECT diagnosis FROM"
+                                                " visit_records WHERE id = ?",
+                                                (int(owner_visit),),
+                                            ).fetchone()
+                                        except sqlite3.Error:
+                                            diag_row = None
+                                        diag_text = (
+                                            str(diag_row["diagnosis"] or "")
+                                            .strip()[:110]
+                                            if diag_row else ""
+                                        )
+                                        if diag_text:
+                                            auto_titles.add(
+                                                f"复诊：{diag_text}"
+                                            )
+                                            auto_titles.add(
+                                                f"就诊：{diag_text}"
+                                            )
+                                if (
+                                    current_title in auto_titles
+                                    and appt_title
+                                ):
+                                    if prefix_text.startswith("就诊"):
+                                        if current_title.startswith("就诊："):
+                                            new_title_text = (
+                                                f"就诊：{appt_title}"[:120]
+                                            )
+                                    elif appt_title.startswith("复诊："):
+                                        new_title_text = appt_title
+                            else:
+                                full_match = re.match(
+                                    r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(.*)$",
+                                    note_text,
+                                    re.S,
+                                )
+                                if full_match is not None:
+                                    sched_text = str(
+                                        normalized["scheduled_at"] or ""
+                                    ).replace("T", " ")[:16]
+                                    if sched_text:
+                                        new_note_text = (
+                                            f"{sched_text}"
+                                            f"{full_match.group(1)}"
+                                        )[:300]
+                                        prev_title_text = str(
+                                            previous["title"] or ""
+                                        ).strip()[:120]
+                                        auto_full_title = (
+                                            f"就诊：{prev_title_text}"
+                                            if prev_title_text else ""
+                                        )[:120]
+                                        if (
+                                            auto_full_title
+                                            and current_title
+                                            == auto_full_title
+                                            and appt_title
+                                            and appt_title.startswith(
+                                                ("复诊：", "就诊：")
+                                            )
+                                        ):
+                                            new_title_text = (
+                                                f"就诊：{appt_title}"[:120]
+                                            )
                         due_cursor = self._conn.execute(
                             "UPDATE reminders SET due_at = ?,"
+                            " note = CASE WHEN ? != '' THEN ? ELSE note END,"
+                            " title = CASE WHEN ? != '' THEN ? ELSE title END,"
                             " updated_at = ? WHERE id = ?",
                             (
-                                shifted_due or reminder_due, now,
-                                int(due_row["id"]),
+                                shifted_due or reminder_due,
+                                new_note_text, new_note_text,
+                                new_title_text, new_title_text,
+                                now, int(due_row["id"]),
                             ),
                         )
                         updated_count += int(due_cursor.rowcount or 0)

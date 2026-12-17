@@ -5600,20 +5600,27 @@ async function openSession(id) {
   // 上一次打开可能留下在途草稿标记：只清除不属于本次打开目标的
   // 残留；同一目标的重试要保留标记，让结算把输入框主诉留在原处
   // （第一百五十四轮 [15]、第一百五十七轮 [15]）
+  let inflightTypingUnassigned = false;
   try {
     const rawInflightMarker = safeSessionGet(INFLIGHT_READ_DRAFT_KEY);
     if (rawInflightMarker) {
       let inflightMarkerTarget = '';
+      let inflightMarkerUnassigned = false;
       try {
         const parsedInflightMarker = JSON.parse(rawInflightMarker);
         inflightMarkerTarget = (
           parsedInflightMarker && parsedInflightMarker.target
         ) ? String(parsedInflightMarker.target) : '';
+        inflightMarkerUnassigned = Boolean(
+          parsedInflightMarker && parsedInflightMarker.unassigned
+        );
       } catch {
         inflightMarkerTarget = '';
       }
       if (!inflightMarkerTarget || inflightMarkerTarget !== id) {
         safeSessionRemove(INFLIGHT_READ_DRAFT_KEY);
+      } else if (inflightMarkerUnassigned) {
+        inflightTypingUnassigned = true;
       }
     }
   } catch {
@@ -5786,6 +5793,16 @@ async function openSession(id) {
         }
     );
     const inflightRestored = restoreInflightForOpenSession(id, data.messages || []);
+    if (
+      inflightTypingUnassigned
+      && !String(data.profile || '').trim()
+      && !draftConflict
+    ) {
+      // 第189轮复核 [8]：目标会话未绑定档案时，打开在途期间键入
+      // 草稿的未归属哨兵没有档案可冲突，恢复完成后清除，避免
+      // 被「请先选择档案」硬拦截
+      clearDeepLinkUnassignedDraft();
+    }
     if (deepLinkOpen) {
       consumeDeepLink();
       contextUserEdited = false;
@@ -21694,10 +21711,12 @@ async function restoreCurrentSession(
   const restoreProfileSeq = profileSelectionSeq;
   const restoreOpenSeq = openSessionSeq;
   // 第188轮 [15]：对账/重连类恢复的发送代际守卫
+  // 第189轮 [17]：未显式传代际（重连 retryAfterReconnect、刷新恢复等）
+  // 时在入口捕获当前发送代际，晚到的旧快照同样不能覆盖新一轮会诊
   const restoreGeneration = (
     reconcileSendGeneration >= 0
       ? reconcileSendGeneration
-      : null
+      : currentSendGeneration
   );
   // 深链上下文在成功渲染后才消费：首次恢复失败（后端未启动）时保留，
   // 重连重试仍能回填快照；草稿冲突标志在响应返回后再读取，
@@ -21954,6 +21973,12 @@ async function restoreCurrentSession(
       );
     }
     const pendingReset = pendingSessionReset || deepLinkDraftConflict;
+    // 第189轮 [3]：深链打开短期记忆回退（消息尚未落库）的非空会话，
+    // 服务端档案未知；不能保留上一患者的档案选择与补充信息
+    const deepLinkMemoryFallback = Boolean(
+      deepLinkedSession && !deepLinkEdited
+      && data.source === 'memory'
+    );
     if (deepLinkDraftConflict) {
       // 深链快照与用户草稿冲突：不覆盖草稿，也不把深链档案塞进
       // 当前表单；下一轮提问新建会话，避免把旧患者上下文发进深链会话
@@ -21965,11 +21990,20 @@ async function restoreCurrentSession(
         restoreContext: useDeepLinkContext ? true : false,
         // 短期记忆回退的 profile 与 metadata 都是空（消息尚未落库）：
         // 那是「档案未知」，不能当作「会话档案为空」清空用户档案
-        // 与补充信息（第一百一十轮 [14]、第一百一十一轮 [12]）
-        skipContext: pendingReset || data.source === 'memory',
-        skipProfile: pendingReset || data.source === 'memory',
+        // 与补充信息（第一百一十轮 [14]、第一百一十一轮 [12]）。
+        // 第189轮 [3]：深链打开短期记忆回退的非空会话时，目标
+        // 会话尚未绑定档案，不能沿用上一患者的档案/补充信息——
+        // 按空深链同口径清空后再渲染
+        skipContext: pendingReset || data.source === 'memory' && !deepLinkMemoryFallback,
+        skipProfile: pendingReset || data.source === 'memory' && !deepLinkMemoryFallback,
       }
     );
+    if (deepLinkMemoryFallback) {
+      // 第189轮 [3]：显式清空上一患者上下文并清掉深链恢复前键入
+      // 草稿的未归属哨兵（目标档案为空），再消费深链标记
+      markContextCleared();
+      clearDeepLinkUnassignedDraft();
+    }
     let inflightReconciled = false;
     if (expectedQuestion) {
       // 对账确认本轮问答已落库并渲染：从输入框移除这段主诉（可能
@@ -23455,7 +23489,9 @@ async function retryAfterReconnect() {
     await initProfiles();
     await refreshReminderBadge();
     if (els.empty && !els.empty.hidden) {
-      await restoreCurrentSession('', 0, true);
+      // 第189轮 [17]：重连恢复同样受发送代际守卫保护
+      const reconnectGeneration = currentSendGeneration;
+      await restoreCurrentSession('', 0, true, 0, reconnectGeneration);
     }
   } catch {
     // 单个恢复步骤失败不影响其他数据加载
@@ -26055,6 +26091,12 @@ function restoreInflightForOpenSession(targetId, messages) {
           clearDraft();
         }
       }
+      if (!sendInFlight) {
+        // 第189轮 [16]：openSession/恢复路径没有排队提交需要去重，
+        // 立即清除已落库标记，避免残留到下一次手工重输同一问题
+        // 被当成重复提交静默吞掉
+        clearInflightPersisted();
+      }
     }
     removeInflightRecord(record);
     return;
@@ -26482,6 +26524,39 @@ function toggleVoice() {
 
 els.input.addEventListener('input', () => {
   autoGrow();
+  // 第189轮 [15]：历史会话读取在途（openSession 切到其它会话）时
+  // 键入的新草稿属于即将打开的会话，不能只靠提交拦截才写标记。
+  // 第189轮复核 [7]：只刷新「本次打开在途期间新键入」的标记
+  // （unassigned: true），不能覆盖旧会话既有草稿的文本一致性守卫
+  const openingOtherSessionTyping = Boolean(
+    sessionOpenInFlight
+    && openSessionTarget
+    && openSessionTarget !== (sessionId || '')
+  );
+  try {
+    if (openingOtherSessionTyping && els.input.value.trim()) {
+      const rawMarker = safeSessionGet(INFLIGHT_READ_DRAFT_KEY);
+      const parsedMarker = rawMarker ? JSON.parse(rawMarker) : null;
+      if (
+        parsedMarker
+        && parsedMarker.target === openSessionTarget
+        && parsedMarker.unassigned
+      ) {
+        safeSessionSet(
+          INFLIGHT_READ_DRAFT_KEY,
+          JSON.stringify({
+            target: openSessionTarget,
+            text: els.input.value,
+            unassigned: true,
+          })
+        );
+        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+        safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+      }
+    }
+  } catch {
+    // 隐私模式忽略
+  }
   // 用户清空输入即视为放弃隐藏的溢出草稿尾部；重新输入则取消
   // （第一百六十二轮 [14]）
   draftOverflowAbandoned = !els.input.value.trim();
@@ -26519,13 +26594,29 @@ els.input.addEventListener('input', () => {
           )
         );
         if (!stillEditingOwnDraft) {
-          if (adoptedSessionUnrenderedDraft()) {
+          if (adoptedSessionUnrenderedDraft() || openingOtherSessionTyping) {
             // 采纳的其它标签页会话仍在恢复：此刻键入的草稿可能
             // 属于另一位患者，必须在输入发生时固化未归属哨兵。
             // 防抖回调/提交时再判断时渲染可能已完成，届时会把空
-            // 归属写回并按该会话档案静默发送（第一百四十一轮 [11]）
+            // 归属写回并按该会话档案静默发送（第一百四十一轮 [11]）。
+            // 第189轮 [15]：openSession 切到其它会话在途时同理，
+            // 并写入绑定打开目标的在途草稿标记
             draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
             safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+            if (openingOtherSessionTyping) {
+              try {
+                safeSessionSet(
+                  INFLIGHT_READ_DRAFT_KEY,
+                  JSON.stringify({
+                    target: openSessionTarget,
+                    text: els.input.value,
+                    unassigned: true,
+                  })
+                );
+              } catch {
+                // 隐私模式忽略
+              }
+            }
           } else {
             draftProfileMemory = (
               activeProfileName || readStoredProfile() || ''
