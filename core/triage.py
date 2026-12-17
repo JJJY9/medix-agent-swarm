@@ -968,9 +968,11 @@ _STROKE_VARIANT_RE = re.compile(
     # 同样按言语不清处理。第191轮复核 [2]：尾字「话」后必须是边界
     # 或语气/谓词续接，不能把「话费/话剧/话梅/话务员」等复合词
     # 前缀误判为言语不清
-    r"|(?P<speech>(?:(?:说话|讲话|言语|口齿)"
+    # 第192轮 [19]：「不流利/不流畅/吐字不清」与「不利索/不清楚」同义
+    r"|(?P<speech>(?:(?:说话|讲话|言语|口齿|吐字)"
     r"(?P<speech_gap>[^，。；,.!?！？\n]{0,5}?)"
-    r"(?:不太清楚|不很清楚|不大清楚|不太利索|不清楚|不清|含糊|"
+    r"(?:不太清楚|不很清楚|不大清楚|不太利索|不太流利|不流利|"
+    r"不太流畅|不流畅|不清楚|不清|含糊|"
     r"不利索|大舌头)"
     r"|(?:说|讲)(?:话|起话来?)?不(?:太|大|很)?清楚话"
     r"(?=$|[，。；,.!?！？\s]|[了啦呀啊呢吗得都也还已好])))"
@@ -1961,9 +1963,23 @@ def _non_pregnancy_bleeding_site(
                 "卫生巾", "见红", "会阴", "缝线", "缝针", "产褥",
             )
         ) and re.search(
-            r"(?:手指头|手指|手上|手部|手背|手腕|手臂|胳膊|大腿|小腿|"
-            r"腿部|膝盖|脚上|脚部|脚背|脚踝|脚趾头|脚趾|腿|脚|手)"
+            # 第192轮 [1]：去掉裸单字「手/脚/腿」+ 间隔通配的写法——
+            # 「手术/手机/腿软」会被吞成肢体部位，导致剖腹产后手术
+            # 出血等孕产期急症被排除；裸单字只认紧邻或被动语态
+            r"(?:手指头|手指|手上|手部|手背|手腕|手臂|手心|手掌|"
+            r"胳膊|大腿|小腿|腿部|腿上|膝盖|脚上|脚部|脚背|脚踝|"
+            r"脚跟|脚心|脚趾头|脚趾)"
             r"[^，。；;]{0,3}(?:出血|流血|伤口|割|切|划|破|伤)"
+            r"|(?:手|脚|腿)(?:出血|流血|伤口|破了|受伤|伤了)"
+            # 复核 [5]：裸单字仍允许受控短间隔伤情动词（手割伤/手不小
+            # 心划伤/腿磕破），同时排除手术/手机/腿软等非肢体复合词
+            r"|(?:手|脚|腿)(?!术|机|段|续|法|艺|套|表|环|软|麻|疼|痛|"
+            r"酸|抽筋)[^，。；;]{0,3}(?:出血|流血|伤口|割伤|划伤|砍伤|"
+            r"擦伤|摔伤|磕伤|碰伤|烫伤|扭伤|崴伤|砸伤|扎伤|刺伤|咬伤|"
+            r"夹伤|压伤|挫伤|割破|划破|切破|磕破|摔破|磨破|扎破|"
+            r"割到|切到|划到|受伤|伤了)"
+            r"|(?:手|脚|腿)(?:被|给)[^，。；;]{0,3}"
+            r"(?:割|切|划|刮|擦|碰|撞|伤|破)"
             r"|针眼|打针的地方|打针处|打针部位|注射部位|注射处|输液部位"
             r"|创可贴|创口贴"
             r"|(?:切菜|割|切|划|包扎|消毒)[^，。；;]{0,3}"
@@ -2555,6 +2571,8 @@ _ENUM_POSITIVE_CUES = (
     # （没有胸痛、反而呼吸困难；没有发烧、可是胸痛）
     "反而", "同时", "可是", "然而", "加上", "而且", "并且", "而是",
     "冷汗", "冒冷汗", "偶发", "偶尔", "偶感", "偶见", "间或",
+    # 第192轮 [2]：晕倒/昏倒是事件性阳性体征，与冷汗同口径
+    "晕倒",
 )
 
 
@@ -2584,6 +2602,10 @@ _POST_POSITIVE_CUES = (
     "偶发", "偶尔", "偶感", "偶见", "间或", "间发", "阵发",
     "好几次", "多次", "反复",
 )
+#: 第192轮 [2]：枚举否定后缀专用阳性线索（在 _POST_POSITIVE_CUES 之上
+#: 补「晕倒」；不能直接并入 _POST_POSITIVE_CUES——定义问句剥离前缀后
+#: 的 symptom_course 也用它，「什么情况下会晕倒」会被当成真实主诉）
+_ENUM_POST_POSITIVE_CUES = tuple(_POST_POSITIVE_CUES) + ("晕倒",)
 #: 后置否定旁若出现这些持续/程度修饰，说明前面的症状是阳性主诉
 #: （「持续胸痛、呼吸困难都没有」）（第一百轮 [5]）
 _TRAILING_NEGATION_POSITIVE_CUES = tuple(_POST_POSITIVE_CUES) + (
@@ -2657,15 +2679,57 @@ _POST_QUANTITY_RE = re.compile(
 )
 
 
+#: 第192轮 [2]：枚举否定之后紧跟顿号/逗号时，只有后续片段以这些
+#: 阳性修饰/伴随词开头才跨标点纳入修饰窗口（无发热、胸痛，大汗淋漓）；
+#: 下一分句的其它症状病程（胸痛，腹泻两天）不能算到本短语上（复核 [4]）
+_ENUM_MODIFIER_FOLLOW_LEADS = (
+    "伴", "且", "并", "还有", "同时", "加重", "加剧", "恶化", "越来越",
+    "放射", "大汗", "冷汗", "冒冷汗", "直冒汗", "虚汗", "晕倒", "剧烈",
+    "明显", "严重", "厉害", "得很", "难忍", "不缓解", "未缓解",
+    "没缓解", "没有缓解", "无缓解", "未见缓解", "没好转", "没有好转",
+    "无好转", "未见好转", "持续", "一直", "反复", "频繁", "经常",
+    "总是", "老是", "偶发", "偶尔", "阵发", "间或", "好几次", "多次",
+)
+
+
+def _enum_modifier_continuation(rest: str) -> bool:
+    """跨过顿号/逗号后的片段是否是紧邻的阳性修饰短语。"""
+    text = str(rest or "").lstrip()
+    if not text:
+        return False
+    for prefix in ("已经", "已", "还在", "还", "目前", "仍然", "仍"):
+        if text.startswith(prefix):
+            text = text[len(prefix):].lstrip()
+            break
+    if text.startswith(_ENUM_MODIFIER_FOLLOW_LEADS):
+        return True
+    return _POST_DURATION_RE.match(text) is not None
+
+
 def _clause_suffix(text: str, start: int, lookahead: int = 12) -> str:
-    """返回短语之后、同一分句内的有限长度文本（顿号即截断）。"""
+    """返回短语之后、同一分句内的有限长度文本（顿号/逗号即截断）。
+
+    第192轮 [2]：若顿号/逗号后紧邻的是阳性修饰短语（大汗淋漓/放射到
+    左肩/持续两小时/加重），再跨过该标点把它纳入修饰窗口；其它分句
+    （腹泻两天/打了两次喷嚏）不纳入（复核 [4]）。
+    """
     boundary = start
     while (
         boundary < len(text)
         and text[boundary] not in CLAUSE_DELIMITERS
     ):
         boundary += 1
-    return text[start:min(boundary, start + lookahead)]
+    primary = text[start:min(boundary, start + lookahead)]
+    if len(primary) >= lookahead or boundary >= len(text):
+        return primary
+    if text[boundary] not in "、，,":
+        return primary
+    after = text[boundary:]
+    stripped_after = re.sub(r"^[、，,\s]+", "", after)
+    if not _enum_modifier_continuation(stripped_after):
+        return primary
+    extra = lookahead - len(primary)
+    return primary + text[boundary:boundary + extra]
 
 
 #: 静态程度描述：被否定时说明症状被否认（胸痛不明显）
@@ -2684,7 +2748,7 @@ def _post_modifier_positive(suffix: str) -> bool:
         # 「无发热、胸痛伴冷汗」「咳嗽并有胸痛」：伴随/并列成分是新增
         # 阳性描述（第一百一十一轮 [2]）
         return True
-    for cue in _POST_POSITIVE_CUES:
+    for cue in _ENUM_POST_POSITIVE_CUES:
         for match in re.finditer(re.escape(cue), suffix):
             start = match.start()
             if (
@@ -3010,6 +3074,10 @@ _DEFINITION_LEAD_Q_RE = re.compile(
     r"^(?:请问)?(?:什么病|什么疾病|哪些病|哪些疾病|何种疾病|什么原因|"
     r"什么情况|哪些原因|哪类疾病|哪类病|哪种病|哪种疾病|哪一种病|"
     r"哪一种疾病|何种病|啥病|哪个病|"
+    # 第192轮 [8]：裸「什么/为什么/啥原因/何种原因/什么时候」+ 引起
+    # 类谓语同样是定义问句（什么会引起胸痛/为什么会胸痛）
+    r"什么(?=会|能|可以|可能|容易)|为什么(?=会|能|可以|可能|容易)|"
+    r"啥原因|何种原因|什么时候|"
     r"什么药|什么药物|哪些药|"
     r"哪些药物|哪种药|哪种药物|什么食物|哪些食物|什么运动|"
     r"哪些运动|什么活动|哪些活动|哪种运动|哪种活动|什么习惯|"
@@ -3019,11 +3087,17 @@ _DEFINITION_LEAD_Q_RE = re.compile(
     r"|^(?:请问)?(?:什么病|什么疾病|哪些病|哪些疾病|何种疾病|"
     r"什么原因|什么情况|哪些原因|哪类疾病|哪类病|哪种病|"
     r"哪种疾病|哪一种病|哪一种疾病|何种病|啥病|哪个病|"
+    r"为什么|啥原因|何种原因|什么时候|"
     r"什么药|什么药物|"
     r"哪些药|哪些药物|哪种药|哪种药物|什么食物|哪些食物|"
     r"什么运动|哪些运动|什么活动|哪些活动|哪种运动|哪种活动|"
     r"什么习惯|哪些习惯)"
     r"[^，。；]{0,10}?(?:会|能|可以|可能|容易)\s*"
+    r"(?=(?:胸痛|胸疼|胸口|心口|心前区|胸部|胸骨|咯血|咳血|抽搐|惊厥|"
+    r"呼吸困难|喘不上气|晕厥|昏迷|呕血|吐血|黑便|血便|剧烈头痛|"
+    r"大出血|脑出血|产后出血|阴道出血|晕倒|昏倒|大咯血))"
+    # 第192轮 [8]：无模态词的「为什么胸口疼/为什么会胸痛」定义问句
+    r"|^(?:请问)?(?:为什么|为啥)(?:会|总是?|经常|老是|一直|容易|可能)?\s*"
     r"(?=(?:胸痛|胸疼|胸口|心口|心前区|胸部|胸骨|咯血|咳血|抽搐|惊厥|"
     r"呼吸困难|喘不上气|晕厥|昏迷|呕血|吐血|黑便|血便|剧烈头痛|"
     r"大出血|脑出血|产后出血|阴道出血|晕倒|昏倒|大咯血))"
@@ -3599,6 +3673,64 @@ def _worry_follow_clause_has_symptom(clause: str) -> bool:
     )
 
 
+def _definition_rest_keeps_patient(
+    rest: str, patient_context_seen: bool = False,
+    help_follows: bool = False, course_follows: bool = False,
+) -> bool:
+    """第192轮 [8]：剥离科普/定义前缀后的剩余文本是否仍是真实主诉。
+
+    与「什么是…」定义分支的门槛同口径：患者主语、家属/称谓 + 红旗、
+    求助语、急性修饰、多症状、头外伤、后置病程线索、原因问句、
+    前文患者语境或颜色分泌物；裸症状（科普一下咯血/了解一下胸痛）
+    返回 False，整句按纯科普提问丢弃。
+    """
+    text = str(rest or "")
+    if not text:
+        return False
+    return bool(
+        _has_patient_subject(text)
+        or _third_person_symptom_subject(text)
+        or any(term in text for term in PREGNANCY_BLEEDING_TERMS)
+        or (
+            any(
+                marker in text
+                for marker in (
+                    *_FAMILY_HISTORY_MARKERS,
+                    *_PATIENT_SUBJECT_MARKERS,
+                    "老爷子", "老太太", "闺女", "娃", "老人",
+                )
+            )
+            and _is_red_flag_text(text)
+        )
+        or re.search(
+            r"(?:怎么办|怎么处理|如何处理|该怎[么样]办|"
+            r"要不要紧|严重吗)", text
+        ) is not None
+        or any(
+            word in text
+            for word in (
+                "突发", "突然", "剧烈", "加重", "无法", "不能",
+                "大汗", "冷汗",
+            )
+        )
+        or (
+            _definition_multi_symptom(text)
+            and re.search(r"和|及|与|、|或者|以及", text) is None
+        )
+        or _has_head_trauma(text)
+        or (help_follows and _is_red_flag_text(text))
+        or (course_follows and _is_red_flag_text(text))
+        or _CAUSE_TAIL_RE.search(text) is not None
+        or (patient_context_seen and _is_red_flag_text(text))
+        or _COMPLAINT_DISCHARGE_RE.search(text) is not None
+        or _course_context_clause(text)
+        or _COURSE_MARKER_RE.search(text) is not None
+        or _POST_DURATION_RE.search(text) is not None
+        or _POST_QUANTITY_RE.search(text) is not None
+        or any(cue in text for cue in _POST_POSITIVE_CUES)
+    )
+
+
 def _clean_complaint_clause(
     clause: str, patient_context_seen: bool = False,
     help_follows: bool = False, course_follows: bool = False,
@@ -3634,6 +3766,16 @@ def _clean_complaint_clause(
             return ""
         # 去掉「请问/我想知道」后按剩余内容重新判断：「什么是咯血」仍是
         # 纯定义问句，而「胸痛两天了是什么病」仍按病程主诉保留
+        # 第192轮 [8]：裸红旗词（科普一下咯血/了解一下胸痛/问一下胸痛）
+        # 是纯科普提问，须与「什么是…」定义分支同口径要求患者/病程/
+        # 求助/急症修饰等证据，否则整句丢弃
+        if (
+            _is_red_flag_text(rest)
+            and not _definition_rest_keeps_patient(
+                rest, patient_context_seen, help_follows, course_follows
+            )
+        ):
+            return ""
         return _clean_complaint_clause(
             rest, patient_context_seen, help_follows,
             course_follows, symptom_context_seen,
@@ -7632,6 +7774,10 @@ _PAST_MEDICATION_PATTERN = re.compile(
     # 「两年前开始吃」仍是当前用药
     r"|[0-9一二两三四五六七八九十半几]+\s*(?:天|周|个月|月|年)前"
     r"[^，。；]{0,8}(?:服用|口服|吃|用|注射|打)(?:过|了)"
+    # 第192轮 [6]：去年/前年/上个月吃过华法林同样是既往用药，
+    # 必须带完成体（去年开始吃仍是当前用药）
+    r"|(?:去年|前年|上年|上个月|上月|上上个月)"
+    r"[^，。；]{0,8}(?:服用|口服|吃|用|注射|打)(?:过|了)"
 )
 _CONTINUOUS_MEDICATION_PATTERN = re.compile(
     r"(?:每天|每日|天天|长期|一直|持续|规律|常年|多年|这半年|近半年|"
@@ -9183,15 +9329,17 @@ def _patient_pattern_mention(
     negate_almost: bool = False,
 ) -> bool:
     """正则版本的患者本人匹配：分句过滤家属叙述后按正则判断。"""
-    for clause in re.split(r"[，。；;,.!?！？\n]", text):
-        if not clause:
-            continue
+    for clause_match in re.finditer(r"[^，。；;,.!?！？\n]+", text):
+        clause = clause_match.group(0)
+        clause_offset = clause_match.start()
+        offset_valid = True
         if any(marker in clause for marker in _FAMILY_HISTORY_MARKERS):
             stripped = _strip_family_narration(clause)
             if stripped and not any(
                 marker in stripped for marker in _FAMILY_HISTORY_MARKERS
             ):
                 clause = stripped
+                offset_valid = False
             elif _has_patient_subject(clause):
                 pass
             elif _family_injury_patient_clause(clause):
@@ -9218,31 +9366,68 @@ def _patient_pattern_mention(
             if negate_almost and _ALMOST_PATTERN.search(prefix):
                 # 「差点撞到头」= 撞击未发生（第九十七轮 [8]）
                 continue
-            if not _is_negated(prefix, suffix):
+            if not _is_negated(prefix, suffix) and not (
+                offset_valid
+                and _head_trauma_negated(
+                    "", "", text, clause_offset + match.end()
+                )
+            ):
                 return True
     return False
 
 
-def _head_trauma_negated(prefix: str, suffix: str = "") -> bool:
-    """头部外伤否定：差点/险些/几乎撞到头=撞击未发生（第九十七轮 [8]）。"""
+def _head_trauma_negated(
+    prefix: str, suffix: str = "", text: str = "", end: int = -1
+) -> bool:
+    """头部外伤否定：差点/险些/几乎撞到头=撞击未发生（第九十七轮 [8]）。
+
+    第192轮 [7]：支持问句后另起分句的纯否定答句（今天撞到头？没有啊）
+    与后置否定（撞到头都没有），与普通红旗同口径。
+    """
     if _ALMOST_PATTERN.search(prefix):
         return True
-    return _is_negated(prefix, suffix)
+    if _is_negated(prefix, suffix):
+        return True
+    if text and end >= 0:
+        if _trailing_negation_in_clause(text, end, prefix):
+            return True
+        # 第192轮 [7]：问句尾语气词（撞到头了吗？）后的纯否定答句
+        boundary = end
+        limit = len(text)
+        while boundary < limit and text[boundary] not in "，。；！？,.!?;\n":
+            boundary += 1
+        if (
+            re.fullmatch(r"[了吗么嘛呢啊呀吧\s]*", text[end:boundary])
+            and boundary < limit
+            and text[boundary] in "，,"
+        ):
+            next_start = boundary + 1
+            next_end = next_start
+            while (
+                next_end < limit
+                and text[next_end] not in "，。；！？,.!?;\n"
+            ):
+                next_end += 1
+            if _PURE_NEGATION_ANSWER_RE.match(text[next_start:next_end]):
+                return True
+    return False
 
 
 def _patient_head_trauma_mention(
     text: str, child_patient: bool = False
 ) -> bool:
     """患者本人的头部外伤：词表按词边界（排除脚趾头/手指头）与否定过滤。"""
-    for clause in re.split(r"[，。；;,.!?！？\n]", text):
-        if not clause:
-            continue
+    for clause_match in re.finditer(r"[^，。；;,.!?！？\n]+", text):
+        clause = clause_match.group(0)
+        clause_offset = clause_match.start()
+        offset_valid = True
         if any(marker in clause for marker in _FAMILY_HISTORY_MARKERS):
             stripped = _strip_family_narration(clause)
             if stripped and not any(
                 marker in stripped for marker in _FAMILY_HISTORY_MARKERS
             ):
                 clause = stripped
+                offset_valid = False
             elif _has_patient_subject(clause):
                 pass
             elif _family_injury_patient_clause(clause):
@@ -9262,11 +9447,19 @@ def _patient_head_trauma_mention(
         if not child_patient and _adult_bare_child_clause(clause):
             # 成人档案下裸「孩子」分句属于家属（第一百二十九轮 [6]）
             continue
+        def _trauma_text() -> str:
+            return text if offset_valid else ""
+
+        def _trauma_end(pos: int) -> int:
+            return clause_offset + pos if offset_valid else -1
+
         swell = _HEAD_SWELLING_RE.search(clause)
         if swell is not None:
             prefix = _clause_prefix(clause, swell.start())
             suffix = _clause_suffix(clause, swell.end())
-            if not _head_trauma_negated(prefix, suffix):
+            if not _head_trauma_negated(
+                prefix, suffix, _trauma_text(), _trauma_end(swell.end())
+            ):
                 return True
         for term in (
             HEAD_TRAUMA_TERMS + _HEAD_TRAUMA_DIAGNOSIS_TERMS
@@ -9288,7 +9481,10 @@ def _patient_head_trauma_mention(
                     suffix = _clause_suffix(
                         clause, start + len(term)
                     )
-                    if not _head_trauma_negated(prefix, suffix):
+                    if not _head_trauma_negated(
+                        prefix, suffix, _trauma_text(),
+                        _trauma_end(term_end),
+                    ):
                         return True
                 start = clause.find(term, start + len(term))
     return _patient_pattern_mention(

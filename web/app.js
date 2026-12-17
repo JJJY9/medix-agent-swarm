@@ -22022,8 +22022,13 @@ async function restoreCurrentSession(
     if (deepLinkMemoryFallback) {
       // 第189轮 [3]：显式清空上一患者上下文并清掉深链恢复前键入
       // 草稿的未归属哨兵（目标档案为空），再消费深链标记
-      markContextCleared();
-      clearDeepLinkUnassignedDraft();
+      // 第192轮 [17]：待重置/冲突保留分支（pendingReset）已用
+      // skipContext/skipProfile 保留用户刚切换的档案与补充信息，
+      // 不能再按短期记忆回退清空 medix.context 与草稿哨兵
+      if (!pendingReset) {
+        markContextCleared();
+        clearDeepLinkUnassignedDraft();
+      }
     }
     if (
       !pendingReset
@@ -22376,6 +22381,7 @@ async function send(question, composerSubmit = false) {
       persistDeletedTakeoverDraft(true);
       preserveDraftProfile(launchDraftProfile, question);
       pendingComposerProfile = null;
+      noteInflightRestored(question);
       window.alert('新建会诊仍在准备中，刚才的主诉未提交，请稍后重试。');
       return;
     }
@@ -22760,6 +22766,7 @@ async function send(question, composerSubmit = false) {
       preserveDraftProfile(sendProfile, question);
       autoGrow();
       setVitals('warn', '新建会诊失败，刚才的主诉未提交，请重试');
+      noteInflightRestored(question);
       return;
     }
   }
@@ -25173,6 +25180,21 @@ function detachInflightOwnerForDeletedSession() {
   } catch {
     // 隐私模式/损坏数据忽略
   }
+}
+
+function noteInflightRestored(question) {
+  // 第192轮 [4]：失败/中止后登记在途恢复来源，用户整体替换输入框
+  // 草稿时输入监听器才能按归属清理在途记录，刷新不再把已放弃的
+  // 旧主诉拼回新草稿或带进其它会话。
+  // 复核 [7]：两处新建失败分支写入的记录都是无归属（sessionId:''），
+  // 登记归属必须为空，切换到其它会话后清理分支才仍会执行。
+  // 复核 [8]：备份槽恢复来源保留原记录文本（按原文精确匹配删除），
+  // 不能被新提交文本覆盖导致旧备份记录失去匹配来源。
+  if (inflightRestoredKeyName === INFLIGHT_QUESTION_OTHER_KEY) return;
+  inflightRestoredText = question;
+  inflightRestoredOwnerSession = '';
+  inflightRestoredBaseline = 0;
+  inflightRestoredKeyName = INFLIGHT_QUESTION_KEY;
 }
 
 function discardRejectedInflightQuestion(question) {
