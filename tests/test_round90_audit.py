@@ -401,7 +401,8 @@ def test_open_session_rekeys_pending_reset():
         ROOT / "web" / "app.js"
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     block_start = source.index("const pendingNewDraft = Boolean(")
-    block = source[block_start:block_start + 2400]
+    # 第190轮复核 [14]：openSession 新增在途标记重读，窗口放宽到 3400
+    block = source[block_start:block_start + 3400]
     assert "safeSessionSet(PENDING_RESET_KEY, id);" in block
     assert "safeSessionSet(PENDING_RESET_AT_KEY" in block
 

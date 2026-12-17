@@ -3706,9 +3706,19 @@ def _patient_self_mentioned(clause: str) -> bool:
         # father … and my warfarin dose …）也属于患者分句：按连接词
         # 切段后只要任一段明确指患者本人用药就保留患者分句
         patient_own_re = re.compile(
+            # 第190轮 [17]：my 后接药名/剂量等患者本人用药；排除家属、
+            # 医生/朋友/邻居与血压/化验结果等非用药宾语
+            # 第190轮复核 [2][4]：不能用少数药名白名单，否则
+            # my methotrexate/lithium/sertraline/omeprazole/digoxin
+            # 等既有规则药名会被误当家属叙述丢弃
             r"\bmy\s+(?!father|mother|mom|mum|dad|daddy|husband|wife|"
             r"son|daughter|grandma|grandpa|grandmother|grandfather|"
-            r"parents|brother|sister|child|kid|baby|family)"
+            r"parents|brother|sister|child|kid|baby|family|"
+            r"doctors?|gp|physicians?|nurses?|pharmacists?|friends?|"
+            r"neighbou?rs?|colleagues?|coworkers?|boss|teacher|"
+            r"blood\s+pressure|test\s+results?|lab\s+results?|results?|"
+            r"labs?|tests?|symptoms?|conditions?|disease|illness|diet|"
+            r"sleep|pain|headache|sugars?|cholesterol)\b"
             r"[a-z]+\b"
             r"|\bi\s+(?:also\s+|still\s+)?(?:take|am\s+taking|"
             r"am\s+on|have\s+been\s+taking|use|used)\b"
