@@ -204,6 +204,60 @@ class SwarmCoordinator:
 
     async def _restore_short_term_context(self, session_id: str) -> None:
         """服务重启后从 SQLite 恢复最近问答，保证多轮上下文不中断。"""
+        # 第194轮复核 [R4]：删档/续聊会话必须先按删档截止时间裁剪，且
+        # 不能因进程内 STM 仍保留删档前消息而早退（首次续聊尚无活跃
+        # 标记时库内消息全部属于已删档案，任何历史都不恢复）
+        cutoff_getter = getattr(
+            self.session_store, "deleted_profile_restore_cutoff", None
+        )
+        cutoff = None
+        if cutoff_getter is not None:
+            try:
+                cutoff = await asyncio.to_thread(cutoff_getter, session_id)
+            except Exception as e:
+                # 第194轮复核 [S11]：删档状态查询失败时 fail-closed——清空
+                # 进程内 STM 且不恢复未过滤的 SQLite 历史，避免删档前
+                # 内容在错误路径重新进入模型上下文
+                logger.warning(
+                    f"读取会话删档状态失败（session={session_id}）: {e}"
+                )
+                try:
+                    self.short_term_memory.clear_session(session_id)
+                except Exception:
+                    pass
+                return
+        if cutoff is not None:
+            try:
+                self.short_term_memory.clear_session(session_id)
+            except Exception:
+                pass
+            try:
+                stored = [
+                    m for m in await asyncio.to_thread(
+                        self.session_store.get_all_messages, session_id
+                    )
+                    if str(m.get("created_at") or "") >= cutoff
+                ][-10:]
+            except Exception as e:
+                logger.warning(
+                    f"读取历史会话失败（session={session_id}）: {e}"
+                )
+                return
+            if stored:
+                self.short_term_memory.clear_tombstone(session_id)
+                for message in stored:
+                    role = message.get("role")
+                    if role in ("user", "assistant"):
+                        self.short_term_memory.add_message(
+                            session_id=session_id,
+                            role=role,
+                            content=message.get("content", ""),
+                        )
+                logger.info(
+                    f"Restored {len(stored)} messages from session store "
+                    f"(session={session_id})"
+                )
+            return
         if self.short_term_memory.get_session(session_id) is not None:
             return
 

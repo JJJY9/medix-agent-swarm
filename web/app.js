@@ -22481,6 +22481,11 @@ async function send(question, composerSubmit = false) {
   // 发送时的档案快照：abort/失败恢复主诉时用它守住草稿归属，
   // 换档后旧患者的主诉不能被当成新档案草稿直接放行
   let sendProfile = activeProfileName || readStoredProfile() || '';
+  // 第194轮 [5]：用户是否在入口处明确确认「按未指定档案发送」的草稿
+  let unassignedConfirmed = false;
+  // 第194轮复核 [T11]：确认后写入的未归属哨兵只在本次提交被中止时
+  // 需要保留，发送成功后清除，避免粘到之后新输入的草稿上
+  let unassignedSentinelPending = false;
   // 用户手动换档才会递增：恢复流程按服务端绑定更新档案不算换档
   const sendProfileSeq = profileSelectionSeq;
   // 输入框草稿属于另一位档案（换档后未重新输入）：不能按新档案落库
@@ -22585,6 +22590,9 @@ async function send(question, composerSubmit = false) {
             discardRejectedInflightQuestion(question);
             return;
           }
+          // 第194轮 [5]：记录「明确按未指定档案发送」的意图，首屏/深链
+          // 恢复若把会话绑定到患者档案 P 后必须重新校验，不能静默改绑
+          unassignedConfirmed = true;
         } else {
           window.alert('输入框草稿尚未选择档案，请先选择档案后再发送。');
           if (!els.input.value.trim()) {
@@ -22634,12 +22642,29 @@ async function send(question, composerSubmit = false) {
       // 用户已确认按当前档案发送：本地判定值同步更新，否则紧随
       // 其后的跨档案守卫会用陈旧哨兵再次拦截
       // （第一百三十四轮 [13]）
+      // 第194轮复核 [S8]：确认按未指定档案（currentProfile 为空）时
+      // 草稿槽继续保留未归属哨兵；后续若因恢复绑定档案 P 而中止，
+      // 再次提交仍会重新确认而不是按 P 静默发送
+      const confirmedBeforeProfile = draftProfile;
       draftProfile = currentProfile;
-      draftProfileMemory = currentProfile;
-      try {
-        safeSessionSet(DRAFT_PROFILE_KEY, currentProfile);
-      } catch {
-        // 隐私模式忽略
+      if (
+        confirmedBeforeProfile === UNASSIGNED_DRAFT_PROFILE
+        && !currentProfile
+      ) {
+        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+        unassignedSentinelPending = true;
+        try {
+          safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+        } catch {
+          // 隐私模式忽略
+        }
+      } else {
+        draftProfileMemory = currentProfile;
+        try {
+          safeSessionSet(DRAFT_PROFILE_KEY, currentProfile);
+        } catch {
+          // 隐私模式忽略
+        }
       }
     }
     if (
@@ -23046,6 +23071,34 @@ async function send(question, composerSubmit = false) {
     els.profileSelect.value || activeProfileName
     || readStoredProfile() || ''
   );
+  if (unassignedConfirmed && sendProfile) {
+    // 第194轮 [5]：用户确认按未指定档案发送，但随后的首屏/深链恢复把
+    // 会话绑定到了档案 P：不能把主诉静默记到 P 名下；放回输入框并保留
+    // 未归属哨兵，再次回车时按跨档案/未归属守卫重新确认。
+    // 第194轮复核 [R12]：程序化发送（常用主诉/再次会诊）被拒绝时不得
+    // 改写输入框与草稿，只有手工提交（submit 已预清空输入框）才恢复
+    safeSessionRemove(INFLIGHT_QUESTION_KEY);
+    if (composerSubmit) {
+      restoreComposer(question);
+      autoGrow();
+      try {
+        safeSessionSet(DRAFT_KEY, question);
+        safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
+        safeSessionSet(
+          DRAFT_OWNER_KEY,
+          pendingSessionReset ? '' : (sessionId || '')
+        );
+        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+      } catch {
+        // 隐私模式忽略
+      }
+    }
+    setVitals(
+      'warn',
+      `会话已绑定档案「${sendProfile}」，刚才的主诉未提交，请确认后重新发送`
+    );
+    return;
+  }
   // 守卫只能检测「组装期间用户真的切换了下拉」：档案列表加载失败
   // 时下拉为空而 sendProfile 走存储回退，两者本就不等，不能当成
   // 换档（第一百一十二轮 [10]）
@@ -23574,6 +23627,23 @@ async function send(question, composerSubmit = false) {
       }
       lastRestoredComposerText = '';
       lastRestoredComposerQuestion = '';
+      if (unassignedSentinelPending) {
+        // 第194轮复核 [T11]：本次已消费的未归属确认不把哨兵粘到之后
+        // 新输入的草稿上；成功落库后清理
+        try {
+          if (
+            safeSessionGet(DRAFT_PROFILE_KEY) === UNASSIGNED_DRAFT_PROFILE
+          ) {
+            safeSessionRemove(DRAFT_PROFILE_KEY);
+            if (draftProfileMemory === UNASSIGNED_DRAFT_PROFILE) {
+              draftProfileMemory = null;
+            }
+          }
+        } catch {
+          // 隐私模式忽略
+        }
+        unassignedSentinelPending = false;
+      }
     }
     busy = false;
     activeController = null;
@@ -24916,6 +24986,18 @@ async function applySelectedProfile() {
       return;
     }
   } else {
+    // 第194轮 [16]：无既有会话时同样不能在提交/新建在途期间换档——
+    // 首次提交正在等待 ensureSession（busy=true、sessionId 仍为空）或
+    // 新建会诊等待窗口（creatingSessionPromise）中切换档案，旧档案的
+    // 主诉被放回输入框后会锁死在跨档案守卫
+    if (
+      busy || sendInFlight || retryReconcileInFlight
+      || creatingSessionPromise
+    ) {
+      window.alert(concurrencyBlockedHint());
+      els.profileSelect.value = previous;
+      return;
+    }
     // 没有既有会话/正在等待恢复：同样作废晚到的会话恢复
     profileSelectionSeq += 1;
   }
