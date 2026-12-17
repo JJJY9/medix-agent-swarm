@@ -2866,10 +2866,21 @@ def _session_filter_conditions(
     if tag:
         conditions.append("s.tags LIKE ? ESCAPE '\\'")
         params.append(_tag_like_pattern(tag))
+    # 第191轮 [15]：显式空档案筛选（profile="" / 纯空白）只匹配未指定
+    # 档案的会话；只有 None（未提供参数）才表示全部档案，避免跨成员串档
+    has_profile = profile is not None
     profile = _normalize_profile_name(profile)
-    if profile:
+    if has_profile:
         conditions.append("s.profile = ?")
         params.append(profile)
+        if not profile:
+            # 第191轮复核 [4][7]：已删档解绑会话（未再继续）的 profile
+            # 同样被清空，不能归入「未指定档案」列表/统计/CSV；与
+            # daily_usage/list_tags/recent_feedback 的删档过滤同口径
+            conditions.append(
+                "(s.tags NOT LIKE '%__deleted_profile__%'"
+                " OR s.tags LIKE '%__deleted_live__%')"
+            )
     cutoff = _days_cutoff(days)
     if cutoff:
         conditions.append("s.updated_at >= ?")
@@ -5840,6 +5851,18 @@ class SessionStore:
         )
         if conditions:
             sql += " AND " + " AND ".join(conditions)
+        # 第191轮复核 [4][7]：显式未指定档案筛选下，已删档续聊会话
+        # 只计入删除之后的消息与用量流水，历史数据不归入未指定档案
+        live_message_suffix = ""
+        live_event_suffix = ""
+        if profile is not None and not _normalize_profile_name(profile):
+            live_message_suffix = (
+                " AND " + _deleted_live_message_clause("s", "m")
+            )
+            live_event_suffix = (
+                " AND " + _deleted_live_event_clause("s", "e")
+            )
+        sql += live_message_suffix
 
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -5852,6 +5875,7 @@ class SessionStore:
             """
             if conditions:
                 event_sql += " AND " + " AND ".join(conditions)
+            event_sql += live_event_suffix
             event_rows = self._conn.execute(event_sql, params).fetchall()
 
         totals = _new_usage_entry()
@@ -6840,8 +6864,16 @@ class SessionStore:
             # 第190轮 [3]：双胞胎豁免只在候选未被本地编辑、或两条备份行
             # 尾字段也完全相同（真正可互换的副本）时成立；已编辑候选的
             # 归属以来源侧车为准，避免兄弟行抢走编辑行并复活旧内容
+            # 第191轮 [3]：软字段（提醒标题等）不同的同秒行是两条独立
+            # 记录，不是可互换副本，来源侧车指向兄弟时须由兄弟自己认领
+            soft_interchangeable = bool(
+                not backup_softs
+                or backup_softs.get(origin_raw)
+                == backup_softs.get(raw_id)
+            )
             twin_interchangeable = bool(
                 same_content_twin
+                and soft_interchangeable
                 and (
                     not _candidate_edited(candidate)
                     or (
@@ -6853,6 +6885,19 @@ class SessionStore:
                     )
                 )
             )
+            if (
+                origin_raw is not None
+                and origin_raw != raw_id
+                and origin_raw in (backup_ids or ())
+            ):
+                # 第191轮 [10]：候选来源侧车属于另一条备份行，而本行
+                # 另有经来源侧车确认的已改挂/编辑存活行时，先认领本行
+                # 自己的存活行，不借孪生互换吞掉兄弟的存活行
+                own_survivor = _identity_group_origin_owned_edited()
+                if own_survivor is not None and (
+                    own_survivor != candidate
+                ):
+                    return _claim(own_survivor, mark_moved=mark_moved)
             if (
                 origin_raw is not None
                 and origin_raw != raw_id
@@ -8506,7 +8551,20 @@ class SessionStore:
             backup_profile_norm = _normalize_profile_name(
                 str(row_profile or "")
             )
-            if not backup_profile_norm:
+            # 第191轮复核 [6]：未指定档案（profile=""）是有效档案域：
+            # 身份条件确实带档案列时，空档案备份行同样允许按来源侧车
+            # 认领已改挂到其它档案的编辑存活行；只有完全无法得知备份
+            # 行档案（无 profile 列/条件）时才放弃
+            profile_scoped = bool(
+                (columns and columns[0] == "profile")
+                or (
+                    match_where is not None
+                    and str(match_where[0]).strip().lower().startswith(
+                        "profile"
+                    )
+                )
+            )
+            if not backup_profile_norm and not profile_scoped:
                 return None
             try:
                 inverse = _raw_origin_inverse().get(raw_id) or []
@@ -25266,11 +25324,68 @@ class SessionStore:
                         str(sync_row["visit_date"] or "")[:10]
                         if sync_row is not None else ""
                     )
-                    if (
+                    # 第191轮复核 [5]：任一关联就诊（含遗留共享链接）
+                    # 的就诊日期晚于新确认日期都触发降级，不能再被
+                    # other_sync_link 挡住
+                    linked_visit_days = [
+                        str(row["visit_date"] or "")[:10]
+                        for row in self._conn.execute(
+                            "SELECT visit_date FROM visit_records"
+                            " WHERE followup_appointment_id = ?",
+                            (int(appointment_id),),
+                        ).fetchall()
+                    ]
+                    if visit_day_sync:
+                        linked_visit_days.append(visit_day_sync)
+                    earlier_than_visit = bool(
+                        sync_day
+                        and any(
+                            day and sync_day < day
+                            for day in linked_visit_days
+                        )
+                    )
+                    if sync_row is not None and earlier_than_visit:
+                        # 第191轮 [11]：已完成预约改期早于就诊日期时无法
+                        # 同步复诊日，降级为独立历史预约并切断就诊链接，
+                        # 避免 followup_scheduled 永久抑制逾期提示、再次
+                        # 安排复诊时产生第二条归属自动预约
+                        self._conn.execute(
+                            "UPDATE appointments SET owner_visit_id = 0,"
+                            " note = ?, updated_at = ? WHERE id = ?",
+                            (
+                                re.sub(
+                                    r"由就诊记录 #\d+ 自动创建",
+                                    "",
+                                    str(normalized["note"] or ""),
+                                ).strip()[:300],
+                                now,
+                                int(appointment_id),
+                            ),
+                        )
+                        downgraded_rows = self._conn.execute(
+                            "SELECT id, followup_reminder_id"
+                            " FROM visit_records"
+                            " WHERE followup_appointment_id = ?",
+                            (int(appointment_id),),
+                        ).fetchall()
+                        self._conn.execute(
+                            "UPDATE visit_records SET"
+                            " followup_appointment_id = 0,"
+                            " followup_reminder_id = 0, updated_at = ?"
+                            " WHERE followup_appointment_id = ?",
+                            (now, int(appointment_id)),
+                        )
+                        for downgraded in downgraded_rows:
+                            self._clean_unlinked_detached_reminder(
+                                int(
+                                    downgraded["followup_reminder_id"] or 0
+                                ),
+                                int(downgraded["id"]),
+                            )
+                    elif (
                         sync_row is not None
                         and other_sync_link is None
                         and sync_day
-                        and not (visit_day_sync and sync_day < visit_day_sync)
                     ):
                         current_link = int(
                             sync_row["followup_appointment_id"] or 0
@@ -27382,14 +27497,27 @@ class SessionStore:
                 released_reminders: list = []
                 if linked_appointment:
                     owner_row = self._conn.execute(
-                        "SELECT owner_visit_id FROM appointments"
-                        " WHERE id = ?",
+                        "SELECT owner_visit_id, note, profile, scheduled_at"
+                        " FROM appointments WHERE id = ?",
                         (linked_appointment,),
                     ).fetchone()
                     owner_visit = (
                         int(owner_row["owner_visit_id"] or 0)
                         if owner_row is not None else 0
                     )
+                    # 第191轮 [4]：owner 为 0 的遗留标记型预约按备注
+                    # 回退解析归属，不能把另一条就诊拥有的预约与提醒
+                    # 随本就诊改档案一起迁走
+                    if owner_visit == 0 and owner_row is not None:
+                        owner_visit = self._appointment_owner_visit(
+                            owner_row["note"],
+                            0,
+                            _normalize_profile_name(
+                                str(owner_row["profile"] or "")
+                            ),
+                            str(owner_row["scheduled_at"] or ""),
+                            check_date=False,
+                        )
                     if owner_visit in (0, int(visit_id)):
                         # 旧版本可能有多条就诊共享该复诊预约：迁移前
                         # 先解除其它就诊的链接，避免它们继续指向新
@@ -27471,7 +27599,8 @@ class SessionStore:
                     reminder_owner_ok = True
                     if reminder_appointment:
                         meta_row = self._conn.execute(
-                            "SELECT owner_visit_id FROM appointments"
+                            "SELECT owner_visit_id, note, profile,"
+                            " scheduled_at FROM appointments"
                             " WHERE id = ?",
                             (reminder_appointment,),
                         ).fetchone()
@@ -27479,6 +27608,18 @@ class SessionStore:
                             int(meta_row["owner_visit_id"] or 0)
                             if meta_row is not None else 0
                         )
+                        # 第191轮 [4]：与预约迁移同一归属解析口径，
+                        # owner=0 时回退备注标记归属
+                        if meta_owner == 0 and meta_row is not None:
+                            meta_owner = self._appointment_owner_visit(
+                                meta_row["note"],
+                                0,
+                                _normalize_profile_name(
+                                    str(meta_row["profile"] or "")
+                                ),
+                                str(meta_row["scheduled_at"] or ""),
+                                check_date=False,
+                            )
                         reminder_owner_ok = meta_owner in (
                             0, int(visit_id)
                         )
@@ -27835,7 +27976,8 @@ class SessionStore:
                         " WHERE status = 'completed'"
                         "   AND profile = ?"
                         "   AND substr(scheduled_at, 1, 10) = ?"
-                        "   AND (owner_visit_id = ? OR note LIKE ?)"
+                        "   AND (owner_visit_id = ?"
+                        "        OR (owner_visit_id = 0 AND note LIKE ?))"
                         "   AND id NOT IN (SELECT followup_appointment_id"
                         "     FROM visit_records"
                         "     WHERE followup_appointment_id != 0"

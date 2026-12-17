@@ -5017,7 +5017,7 @@ async def list_sessions(
     days = max(0, min(int(days or 0), 365))
     query = q or ""
     favorites_only = bool(favorite)
-    profile = profile or None
+    # 第191轮 [15]：显式空档案筛选（profile=""）区分于 None（全部档案）
     risk = str(risk or "").strip().lower()
     if risk and risk not in RISK_FILTER_VALUES:
         raise HTTPException(status_code=400, detail="不支持的风险筛选")
@@ -5324,7 +5324,7 @@ async def export_sessions_csv(
     query = q or ""
     favorites_only = bool(favorite)
     days = max(0, min(int(days or 0), 365))
-    profile = profile or None
+    # 第191轮 [15]：显式空档案筛选（profile=""）区分于 None（全部档案）
     risk_filter = str(risk or "").strip().lower()
     if risk_filter and risk_filter not in RISK_FILTER_VALUES:
         raise HTTPException(status_code=400, detail="不支持的风险筛选")
@@ -6979,8 +6979,9 @@ async def _medication_safety_for_profile(
             break
     lab_rows = []
     if names:
+        # 第191轮 [18]：180 天新鲜期含 age==180 边界日，多取一天
         lab_rows = await asyncio.to_thread(
-            store.list_lab_results, profile, None, None, 180, 100000, 0
+            store.list_lab_results, profile, None, None, 181, 100000, 0
         )
     condition_rows: List[Dict[str, Any]] = []
     if names:
@@ -7047,8 +7048,9 @@ async def _family_medication_safety(store: Any) -> Optional[Dict[str, Any]]:
         for context in contexts.values()
     )
     if active or has_context_medications:
+        # 第191轮 [18]：180 天新鲜期含 age==180 边界日，多取一天
         lab_rows = await asyncio.to_thread(
-            store.list_lab_results, None, None, None, 180, 100000, 0
+            store.list_lab_results, None, None, None, 181, 100000, 0
         )
         condition_rows = await asyncio.to_thread(
             store.list_conditions, None, True, None, 100000
@@ -15947,8 +15949,9 @@ async def family_overview(days: int = 7):
             store.list_lab_results, None, None, None, attention_days,
             100000, 0,
         )
+    # 第191轮 [18]：180 天新鲜期含 age==180 边界日，多取一天
     lab_history = await asyncio.to_thread(
-        store.list_lab_results, None, None, None, 180, 100000, 0
+        store.list_lab_results, None, None, None, 181, 100000, 0
     )
     care_items = await asyncio.to_thread(
         store.list_care_items, None, False, False, 100000
@@ -16162,8 +16165,10 @@ async def family_overview(days: int = 7):
         store.list_metrics, None, None, 100000, days
     )
     from core.lab_values import STALE_AFTER_DAYS as METRIC_STALE_DAYS
+    # 第191轮 [16][18]：list_metrics 的 days 含今天共 N 天，180 天新鲜期
+    # 边界（age == 180）需要取 181 天，与 health_insights 口径一致
     fresh_metrics = await asyncio.to_thread(
-        store.list_metrics, None, None, 100000, METRIC_STALE_DAYS
+        store.list_metrics, None, None, 100000, METRIC_STALE_DAYS + 1
     )
     attention_metrics: List[Dict[str, Any]] = []
     attention_keys: set = set()
@@ -17204,6 +17209,14 @@ async def family_overview(days: int = 7):
                 member_target_alert.get("label") or ""
             ):
                 counts = window_target_over_counts.get(name) or {}
+                full_counts = target_over_counts.get(name) or {}
+                # 第191轮 [19]：任一指标的超标次数只来自 days 窗口外时，
+                # 整条目标告警按近 30 天标注，不把窗口外次数当本视图结论
+                if any(
+                    int(counts.get(metric) or 0) < int(full_count or 0)
+                    for metric, full_count in full_counts.items()
+                ):
+                    return True
                 wmax = max(counts.values()) if counts else 0
                 peak = window_bp_peaks.get(name) or [0.0, 0.0]
                 w_heavy = bool(
@@ -23504,7 +23517,9 @@ async def chat_stream(request: ChatRequest, http_request: Request):
         event_stream(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            # 第191轮 [20]：流式会诊含患者主诉/答复/分诊信息，与全局
+            # /api no-store 策略一致，禁止浏览器与中间缓存落盘
+            "Cache-Control": "no-store",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },

@@ -3606,6 +3606,9 @@ async function startNewSession() {
     markCreateDone = resolve;
   });
   creatingSessionPromise = creationPromise;
+  // 第191轮 [13]：建会话失败要以 false 告知等待中的提交，不能把
+  // 排队的主诉继续发进旧患者的当前会话
+  let createFailed = false;
 
   try {
     const res = await fetch('/api/sessions', { method: 'POST' });
@@ -3646,11 +3649,12 @@ async function startNewSession() {
     els.input.focus();
     return true;
   } catch (err) {
+    createFailed = true;
     setVitals('warn', '新建会诊失败');
     window.alert(`新建会诊失败：${err.message || err}`);
     return false;
   } finally {
-    markCreateDone();
+    markCreateDone(!createFailed);
     if (creatingSessionPromise === creationPromise) {
       creatingSessionPromise = null;
     }
@@ -22741,12 +22745,22 @@ async function send(question, composerSubmit = false) {
   // 阻止重复提交，并在离开页面时弹出确认
   if (creatingSessionPromise) {
     sendInFlight = true;
+    let createdSessionOk = true;
     try {
-      await creatingSessionPromise;
+      createdSessionOk = await creatingSessionPromise;
     } catch {
-      // 新建失败：继续按当前会话发送
+      createdSessionOk = false;
     } finally {
       sendInFlight = false;
+    }
+    if (createdSessionOk === false) {
+      // 第191轮 [13]：手动「新建会诊」失败时不能把排队的主诉发进
+      // 旧患者的当前会话：把主诉放回输入框，保留在途记录供刷新恢复
+      restoreComposer(question);
+      preserveDraftProfile(sendProfile, question);
+      autoGrow();
+      setVitals('warn', '新建会诊失败，刚才的主诉未提交，请重试');
+      return;
     }
   }
   // 深链尚未恢复成功时先补一次恢复：否则会把本标签页上一患者的
@@ -22895,6 +22909,11 @@ async function send(question, composerSubmit = false) {
   // 是该会话恢复出的「旧主诉（+换行后的后续草稿）」时才做包含式
   // 剥离；程序化发送（再次会诊/常用主诉）与新输入的相似问题不能
   // 被静默截断或吞掉
+  // 第191轮 [5]：程序化发送不消费已落库标记，必须在进入手工提交
+  // 分支前清掉，否则残留标记会吞掉用户之后手工提交的同文新问题
+  if (!composerSubmit && inflightPersistedText) {
+    clearInflightPersisted();
+  }
   if (composerSubmit && inflightPersistedText && !pendingSessionReset) {
     const persistedText = inflightPersistedText;
     const persistedOwner = inflightPersistedSession;
@@ -24523,6 +24542,9 @@ async function deletePatientProfile() {
   // 第184轮 [16][18]：删除发起前已在途的 openSession 等待期间完成、
   // 或删除等待期间用户开始打开其它会话，都不能清掉目标会话的档案
   const opSession = sessionId;
+  // 第191轮 [14]：与保存/改名同口径，恢复/深链渲染（只递增
+  // sessionRenderSeq、不改变 sessionId）同样视为接管
+  const opRender = sessionRenderSeq;
 
   try {
     const res = await fetch(`/api/profiles/${encodeURIComponent(name)}`, {
@@ -24567,8 +24589,18 @@ async function deletePatientProfile() {
     // 删除档案后旧主诉不再属于任何患者：清理在途记录
     updateInflightQuestionProfile(name, '');
     updateDraftProfile(name, '');
+    // 第191轮 [14]：恢复/深链渲染只递增 sessionRenderSeq、不改变
+    // sessionId/openSessionSeq，渲染切到其它存活档案时同样按接管
+    // 处理，保留新渲染会话的档案选择；第191轮复核 [8]：同会话恢复
+    // 渲染且下拉仍是被删档案时不算接管，继续走正常删除分支 detach
+    const renderTakeover = (
+      sessionRenderSeq !== opRender
+      && String(sessionId || '') === String(opSession || '')
+      && (els.profileSelect.value || activeProfileName) !== name
+    );
     const sessionChanged = (
       String(sessionId || '') !== String(opSession || '')
+      || renderTakeover
     );
     if (profileSelectionSeq !== opSeq || openSessionSeq !== opNav) {
       // 请求期间用户已切换档案或开始打开其它会话：只刷新列表，保留
