@@ -558,6 +558,11 @@ def test_family_csv_risk_label_requires_window_consultation(client_and_store):
             " WHERE id = ?",
             (f"{old_day}T08:00:00", f"{old_day}T08:00:00", "old-risk"),
         )
+        # 第195轮 [14]：总览按消息日期归类会诊，旧会诊的消息时间需同步回填
+        store._conn.execute(
+            "UPDATE messages SET created_at = ? WHERE session_id = ?",
+            (f"{old_day}T08:00:00", "old-risk"),
+        )
 
     response = client.get(
         "/api/family/overview/export.csv", params={"days": 7}

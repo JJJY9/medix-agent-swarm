@@ -860,7 +860,8 @@ def test_review_starters_do_not_block_deep_link_restore(tmp_path):
               / "web" / "app.js").read_text(encoding="utf-8")
     start = source.index("els.starters.addEventListener('click'")
     block = source[start:start + 900]
-    assert "!(initialSessionFromUrl && deepLinkedSession)" in block
+    # 第195轮复核 [10]：改用共享判定，未消费深链丢失 ?session= 后同样放行
+    assert "!isUnrenderedDeepLink()" in block
 
 
 # ---------------------------------------------------------------- 复核 [9]

@@ -2000,6 +2000,16 @@ _RECENT_STOP_CONTEXT_EN = re.compile(
     r"ten|eleven|twelve|thirteen|fourteen)\s+days?\s+back",
     re.IGNORECASE,
 )
+#: 第195轮 [8]：英文近期停药补充口语时长（a week back/two weeks back/
+#: a couple of days back/a fortnight ago/over the weekend）仍按当前用药
+_RECENT_STOP_BACK_EN = re.compile(
+    r"(?:stopped|discontinued|quit|ceased)\s+(?!(?:\w+\s+){0,2}(?:smoking|drinking|cigarettes?|alcohol|coffee|caffeine|job|jobs|work|working|school|exercising)\b)(?:\w+\s+){0,2}"
+    r"(?:(?:a|one|two|three|four|[1-9]|1[0-4]|a\s+couple(?:\s+of)?|couple(?:\s+of)?|a\s+few|few|several)\s+weeks?\s+back"
+    r"|(?:a\s+couple(?:\s+of)?|couple(?:\s+of)?|a\s+few|few|several)\s+days?\s+back"
+    r"|(?:a|one)\s+fortnights?\s+(?:ago|back)"
+    r"|(?:over|at|on)\s+the\s+weekend\b)",
+    re.IGNORECASE,
+)
 #: 英文「off X for N days/until yesterday」：近期停药仍有抗凝作用
 _RECENT_STOP_OFF_EN = re.compile(
     r"\boff\s+(?:of\s+)?"
@@ -2105,10 +2115,21 @@ _EN_NEVER_HABIT_PREFIX_RE = re.compile(
     re.I,
 )
 #: 第194轮复核 [S3]：条件前允许剂量/频次与可选逗号（5mg, unless…）
+#: 第195轮 [19]：剂量、频次（daily/every day/once a day/twice daily）与
+#: 时间状语（in the morning/at night/before bed）可任意叠用，triage 共用
+#: 第195轮复核二 [5]：只有数值剂量槽后允许逗号/分号（5 mg, without food）；
+#: 频次/时间状语后必须直接接条件词，避免「at night, on an empty stomach
+#: I feel nauseous」这类跨分句被误当同一条件
 _EN_NEVER_HABIT_CONDITION_RE = re.compile(
-    r"^\s*(?:[\d.]+\s*(?:mg|mcg|ug|g|克|毫克|微克|iu|单位|片|粒)?\s*)?"
-    r"(?:[,，]\s*)?"
-    r"(?:[\d.]+\s*(?:mg|mcg|ug|g|克|毫克|微克|iu|单位|片|粒)?\s*)?"
+    r"^\s*(?:[,，;；]\s*)?(?:"
+    r"[\d.]+\s*(?:mg|mcg|ug|g|克|毫克|微克|iu|单位|片|粒)?\s*[,，;；]?\s*"
+    r"|(?:daily|every\s+(?:day|morning|night|evening|afternoon)"
+    r"|once\s+(?:a|per)\s+day|twice\s+(?:a|per)\s+day"
+    r"|(?:once|twice)\s+daily|(?:three|four)\s+times?\s+daily"
+    r"|(?:one|two|three)\s+times?\s+(?:a|per)\s+day"
+    r"|in\s+the\s+(?:morning|afternoon|evening)|at\s+night"
+    r"|before\s+bed(?:time)?|on\s+weekends?)\s+"
+    r"){0,5}"
     r"(?:without|unless|on\s+an\s+empty\s+stomach)\b",
     re.I,
 )
@@ -2752,6 +2773,9 @@ def _recent_stop_across_comma_en(prefix: str, suffix: str, far_suffix: str) -> b
         return False
     stopped_probe = "stopped " + first
     matched = _RECENT_STOP_CONTEXT_EN.match(stopped_probe)
+    if matched is None:
+        # 第195轮 [8]：a week back/two weeks back/fortnight 等口语时长
+        matched = _RECENT_STOP_BACK_EN.match(stopped_probe)
     if matched is None or matched.end() != len(stopped_probe):
         return False
     return True
@@ -2854,13 +2878,17 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or _RECENT_STOP_CONTEXT.search(prefix + suffix)
                 or _RECENT_NO_EAT_CONTEXT.search(prefix + suffix)
                 or _RECENT_STOP_CONTEXT_EN.search(prefix + suffix)
+                or _RECENT_STOP_BACK_EN.search(prefix + suffix)
                 or _RECENT_STOP_OFF_EN.search(off_span)
                 # 英文跨分句近期停药：I used to take warfarin,
                 # stopped yesterday 与中文「之前吃…昨天停药」同义
                 or _RECENT_STOP_CONTEXT_EN.search(far_suffix)
+                # 第195轮 [8]：跨分句的 a week back 等近期口语时长
+                or _RECENT_STOP_BACK_EN.search(far_suffix)
                 # 「1.5 weeks ago」的小数点会截断子句边界：把名称前的
                 # stopped 与远后缀拼接后再判一次（第一百三十八轮 [6]）
                 or _RECENT_STOP_CONTEXT_EN.search(prefix + far_suffix)
+                or _RECENT_STOP_BACK_EN.search(prefix + far_suffix)
                 # 第184轮 [3]：停药动词与时长被逗号隔开
                 or _recent_stop_across_comma_en(prefix, suffix, far_suffix)
                 or _RECENT_STOP_OFF_EN.search(off_span)

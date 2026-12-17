@@ -299,7 +299,8 @@ def test_web_attempt_time_reconciliation():
     source = _app_js()
     send_block = source[
         source.index("async function send("):source.index(
-            "async function send(") + 40000
+            # 第195轮 [17]：send 新增多处 composerSubmit 守卫，窗口相应放宽
+            "async function send(") + 46000
     ]
     assert "const attemptStartedAt = Date.now();" in send_block
     assert "startedAt: attemptStartedAt," in send_block

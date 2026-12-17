@@ -872,6 +872,8 @@ let launchNewSessionWaiters = [];
 //: 启动快捷方式等待窗口内已有排队发送：pagehide 不能清掉在途记录
 //: （第一百二十轮 [12]）
 let launchSendQueued = false;
+// 第195轮复核 [2]：?action=new 启动流程自己发起的建会话不受排队状态拦截
+let launchNewSessionRequested = false;
 //: 新建会诊动作已经结束（成功或失败）：之后的发送不再走等待窗口
 //: 的提前落盘（第一百二十二轮 [19]）
 let launchNewSessionSettled = false;
@@ -3581,14 +3583,42 @@ async function ensureSession(signal) {
 //: 提示「请先停止当前会诊」会让用户找不到停止对象
 //: （第一百一十五轮 [16]）
 function concurrencyBlockedHint() {
+  if (launchSendQueued || creatingSessionPromise) {
+    // 第195轮复核 [2]：新建/排队等待窗口没有可停止的会诊
+    return '正在新建会诊，请稍候再操作。';
+  }
   if (sendInFlight && !busy) {
     return '主诉正在提交，请稍候再操作。';
   }
   return '会诊进行中，请先停止当前会诊。';
 }
 
+function restoreEmptyStateIfBlank() {
+  // 第195轮复核二 [12]：程序化常用主诉点击会先隐藏欢迎空态，
+  // 被拒绝/接管返回时必须恢复，避免页面空白且重连后无法自愈
+  if (els.empty && !els.thread.querySelector('.turn')) {
+    els.empty.hidden = false;
+  }
+}
+
 async function startNewSession() {
-  if (busy || sendInFlight || retryReconcileInFlight) {
+  // 第195轮 [16]/复核 [2]、复核三 [9]：新建/排队在途时不能再建第二个
+  // 会话；?action=new 启动流程自身复用已在途的新建而非被拒
+  if (
+    launchNewSessionRequested && creatingSessionPromise
+    && !busy && !sendInFlight && !retryReconcileInFlight
+  ) {
+    try {
+      return Boolean(await creatingSessionPromise);
+    } catch {
+      return false;
+    }
+  }
+  if (
+    busy || sendInFlight || retryReconcileInFlight
+    || creatingSessionPromise
+    || (launchSendQueued && !launchNewSessionRequested)
+  ) {
     // sendInFlight：排队等待首屏/深链恢复的主诉还在路上，
     // 此时新建会话会把已提交的问题挤进新会话
     window.alert(concurrencyBlockedHint());
@@ -5828,13 +5858,16 @@ async function openSession(id) {
     );
     const inflightRestored = restoreInflightForOpenSession(id, data.messages || []);
     if (
-      inflightTypingUnassigned
+      (inflightTypingUnassigned || deepLinkOpen)
       && !String(data.profile || '').trim()
       && !draftConflict
     ) {
       // 第189轮复核 [8]：目标会话未绑定档案时，打开在途期间键入
       // 草稿的未归属哨兵没有档案可冲突，恢复完成后清除，避免
       // 被「请先选择档案」硬拦截
+      // 第195轮 [21]：深链恢复失败期间先键入的未归属草稿没有在途
+      // 读取标记，经历史打开同一深链会话（deepLinkOpen）未绑定档案时
+      // 同样清除哨兵，与 restoreCurrentSession 的未绑定深链口径一致
       clearDeepLinkUnassignedDraft();
     }
     if (deepLinkOpen) {
@@ -21680,7 +21713,9 @@ async function handleLaunchAction() {
     const beforeOpenSeq = openSessionSeq;
     const createMeta = {};
     pendingSessionCreateMeta = createMeta;
+    launchNewSessionRequested = true;
     const created = await startNewSession();
+    launchNewSessionRequested = false;
     if (pendingSessionCreateMeta === createMeta) {
       pendingSessionCreateMeta = null;
     }
@@ -22327,11 +22362,16 @@ async function send(question, composerSubmit = false) {
     if (launchSendQueued) {
       // 早先的提交已排队等待新建会话：第二次提交不能覆盖它的
       // 在途记录，否则排队中的主诉永久丢失（第一百三十一轮 [13]）
-      restoreComposer(question);
-      // 恢复的草稿保留提交时的档案归属：等待期换档不能把它改挂到
-      // 新档案（第一百三十五轮 [17]）
-      preserveDraftProfile(submittedProfileSnapshot, question);
-      pendingComposerProfile = null;
+      // 第195轮 [17]：程序化发送被拒绝时不能改写输入框/草稿
+      if (composerSubmit) {
+        restoreComposer(question);
+        // 恢复的草稿保留提交时的档案归属：等待期换档不能把它改挂到
+        // 新档案（第一百三十五轮 [17]）
+        preserveDraftProfile(submittedProfileSnapshot, question);
+        pendingComposerProfile = null;
+      } else {
+        restoreEmptyStateIfBlank();
+      }
       window.alert(concurrencyBlockedHint());
       return;
     }
@@ -22387,14 +22427,25 @@ async function send(question, composerSubmit = false) {
       // （用户可能已切到其它会话，或仍在旧会话），违背「新建
       // 会诊」语义（第一百三十三轮 [12]）。与其它接管分支一致
       // 保留提交时的档案归属与脱离文本
-      restoreComposer(question);
-      detachedComposerText = els.input.value || question;
-      // 新建失败：文本属于尚未创建的会话，强制落盘为无归属草稿，
-      // 刷新后等待期补充的草稿不再丢失（第一百六十四轮 [11]）
-      persistDeletedTakeoverDraft(true);
-      preserveDraftProfile(launchDraftProfile, question);
-      pendingComposerProfile = null;
-      noteInflightRestored(question);
+      // 第195轮 [17]：只有手工提交才把主诉放回输入框并落盘在途恢复；
+      // 程序化发送被拒绝时保留用户原输入与草稿
+      if (composerSubmit) {
+        restoreComposer(question);
+        detachedComposerText = els.input.value || question;
+        // 新建失败：文本属于尚未创建的会话，强制落盘为无归属草稿，
+        // 刷新后等待期补充的草稿不再丢失（第一百六十四轮 [11]）
+        persistDeletedTakeoverDraft(true);
+        preserveDraftProfile(launchDraftProfile, question);
+        pendingComposerProfile = null;
+        noteInflightRestored(question);
+      } else {
+        try {
+          safeSessionRemove(INFLIGHT_QUESTION_KEY);
+        } catch {
+          // 隐私模式忽略
+        }
+        restoreEmptyStateIfBlank();
+      }
       window.alert('新建会诊仍在准备中，刚才的主诉未提交，请稍后重试。');
       return;
     }
@@ -22461,6 +22512,9 @@ async function send(question, composerSubmit = false) {
       // （第一百七十轮 [16]）。第193轮复核 [R6]：仅手工提交分支
       // 有同步落盘，程序化发送被拒不能取消用户未落盘的草稿防抖
       clearTimeout(draftTimer);
+    } else {
+      // 第195轮复核二 [12]：程序化发送被拒后恢复欢迎空态
+      restoreEmptyStateIfBlank();
     }
     pendingComposerProfile = null;
     window.alert(
@@ -22804,8 +22858,14 @@ async function send(question, composerSubmit = false) {
       sendInFlight = false;
     }
     if (createdSessionOk === false) {
-      // 第191轮 [13]：手动「新建会诊」失败时不能把排队的主诉发进
-      // 旧患者的当前会话：把主诉放回输入框，保留在途记录供刷新恢复
+      // 第191轮 [13]：手动新建失败不能把主诉发进旧会话，放回输入框
+      // 第195轮 [17]：程序化发送被拒绝时不改写输入框与草稿
+      if (!composerSubmit) {
+        try { safeSessionRemove(INFLIGHT_QUESTION_KEY); } catch {}
+        setVitals('warn', '新建会诊失败，刚才的主诉未提交，请重试');
+        restoreEmptyStateIfBlank();
+        return;
+      }
       restoreComposer(question);
       preserveDraftProfile(sendProfile, question);
       autoGrow();
@@ -22842,54 +22902,62 @@ async function send(question, composerSubmit = false) {
       // 发进错误的患者会话；主诉要放回输入框而不是静默丢失。
       // 在途记录保留：pagehide 会删除分离态草稿，只有该记录能让
       // 刷新后恢复这段主诉（第九十三轮 [17]）
-      if (takenOver) {
-        // 会话已切换：只把文本放回输入框，不写成当前会话的草稿，
-        // 否则另一位患者的会话会带着前一位病情的草稿被提交；
-        // 等待期间的新草稿合并保留（第八十五轮）
-        const pendingDraft = String(els.input.value || '');
-        let restoredText = question;
-        if (pendingDraft.trim() && pendingDraft !== question) {
-          restoredText = pendingDraft.includes(question)
-            ? pendingDraft
-            : `${question}\n\n${pendingDraft}`;
-        }
-        if (restoredText.length > 2000) {
-          // 截断的尾部写回溢出槽，不能静默丢失
-          // （第一百六十二轮 [15]）
-          try {
-            appendDraftOverflow(restoredText.slice(2000));
-          } catch {
-            // 隐私模式忽略
+      // 第195轮 [17]：程序化发送（常用主诉/再次会诊）被拒绝时不得
+      // 改写输入框与草稿，只提示并清理在途记录
+      if (composerSubmit) {
+        if (takenOver) {
+          // 会话已切换：只把文本放回输入框，不写成当前会话的草稿，
+          // 否则另一位患者的会话会带着前一位病情的草稿被提交；
+          // 等待期间的新草稿合并保留（第八十五轮）
+          const pendingDraft = String(els.input.value || '');
+          let restoredText = question;
+          if (pendingDraft.trim() && pendingDraft !== question) {
+            restoredText = pendingDraft.includes(question)
+              ? pendingDraft
+              : `${question}\n\n${pendingDraft}`;
           }
-          restoredText = restoredText.slice(0, 2000);
-          setVitals(
-            'warn', '输入内容超过 2000 字，已截断，请确认后发送'
-          );
+          if (restoredText.length > 2000) {
+            // 截断的尾部写回溢出槽，不能静默丢失
+            // （第一百六十二轮 [15]）
+            try {
+              appendDraftOverflow(restoredText.slice(2000));
+            } catch {
+              // 隐私模式忽略
+            }
+            restoredText = restoredText.slice(0, 2000);
+            setVitals(
+              'warn', '输入内容超过 2000 字，已截断，请确认后发送'
+            );
+          }
+          els.input.value = restoredText;
+          detachedComposerText = restoredText;
+          detachInflightOwnerForDeletedSession();
+          persistDeletedTakeoverDraft();
+          autoGrow();
+          setVitals('warn', '会诊已切换，刚才的主诉未提交，请确认后重新发送');
+        } else {
+          restoreComposer(question);
         }
-        els.input.value = restoredText;
-        detachedComposerText = restoredText;
-        detachInflightOwnerForDeletedSession();
-        persistDeletedTakeoverDraft();
-        autoGrow();
-        setVitals('warn', '会诊已切换，刚才的主诉未提交，请确认后重新发送');
+        preserveDraftProfile(sendProfile, question);
+        // 第193轮 [15]：深链恢复失败/被接管时同样登记在途恢复来源：
+        // 用户整体替换草稿后输入监听器才能按归属清除在途记录，刷新不再
+        // 把已放弃的旧主诉拼回新草稿。第193轮复核 [R8]：归属取分支结束
+        // 时的当前会话（会话已删除时 detach 已把记录归属改写为空串）
+        inflightRestoredText = question;
+        inflightRestoredOwnerSession = String(sessionId || '');
+        inflightRestoredBaseline = 0;
+        if (inflightRestoredKeyName !== INFLIGHT_QUESTION_OTHER_KEY) {
+          inflightRestoredKeyName = INFLIGHT_QUESTION_KEY;
+        }
       } else {
-        restoreComposer(question);
+        try {
+          safeSessionRemove(INFLIGHT_QUESTION_KEY);
+        } catch {
+          // 隐私模式忽略
+        }
       }
-      if (els.empty && !els.thread.querySelector('.turn')) {
-        // 等待期间用户已打开带消息的会话：不能把欢迎空状态插回
-        els.empty.hidden = false;
-      }
-      preserveDraftProfile(sendProfile, question);
-      // 第193轮 [15]：深链恢复失败/被接管时同样登记在途恢复来源：
-      // 用户整体替换草稿后输入监听器才能按归属清除在途记录，刷新不再
-      // 把已放弃的旧主诉拼回新草稿。第193轮复核 [R8]：归属取分支结束
-      // 时的当前会话（会话已删除时 detach 已把记录归属改写为空串）
-      inflightRestoredText = question;
-      inflightRestoredOwnerSession = String(sessionId || '');
-      inflightRestoredBaseline = 0;
-      if (inflightRestoredKeyName !== INFLIGHT_QUESTION_OTHER_KEY) {
-        inflightRestoredKeyName = INFLIGHT_QUESTION_KEY;
-      }
+      // 第195轮复核二 [12]：空态恢复不受 composerSubmit 限制
+      restoreEmptyStateIfBlank();
       if (!takenOver) {
         setVitals('warn', '会诊记录尚未打开，请稍后重试');
       }
@@ -22920,41 +22988,51 @@ async function send(question, composerSubmit = false) {
       // 等待期间继续输入的新草稿也不能被它覆盖（第八十五轮）。
       // 在途记录保留供刷新后恢复（分离态草稿会在 pagehide 删除，
       // 第九十三轮 [17]）
-      const pendingDraft = String(els.input.value || '');
-      let restoredText = question;
-      if (pendingDraft.trim() && pendingDraft !== question) {
-        restoredText = pendingDraft.includes(question)
-          ? pendingDraft
-          : `${question}\n\n${pendingDraft}`;
-      }
-      if (restoredText.length > 2000) {
-        // 截断的尾部写回溢出槽，不能静默丢失
-        // （第一百六十二轮 [15]）
+      // 第195轮复核 [9]：程序化发送被接管时保留用户原输入与草稿
+      if (composerSubmit) {
+        const pendingDraft = String(els.input.value || '');
+        let restoredText = question;
+        if (pendingDraft.trim() && pendingDraft !== question) {
+          restoredText = pendingDraft.includes(question)
+            ? pendingDraft
+            : `${question}\n\n${pendingDraft}`;
+        }
+        if (restoredText.length > 2000) {
+          // 截断的尾部写回溢出槽，不能静默丢失
+          // （第一百六十二轮 [15]）
+          try {
+            appendDraftOverflow(restoredText.slice(2000));
+          } catch {
+            // 隐私模式忽略
+          }
+          restoredText = restoredText.slice(0, 2000);
+          setVitals(
+            'warn', '输入内容超过 2000 字，已截断，请确认后发送'
+          );
+        }
+        els.input.value = restoredText;
+        detachedComposerText = restoredText;
+        detachInflightOwnerForDeletedSession();
+        persistDeletedTakeoverDraft();
+        preserveDraftProfile(sendProfile, restoredText);
+        // 第193轮 [15]：首屏恢复被接管时同样登记在途恢复来源（归属取
+        // 接管后的当前会话，与 detach 改写后的在途记录一致），替换草稿后
+        // 输入监听器才能清理在途记录
+        inflightRestoredText = question;
+        inflightRestoredOwnerSession = String(sessionId || '');
+        inflightRestoredBaseline = 0;
+        if (inflightRestoredKeyName !== INFLIGHT_QUESTION_OTHER_KEY) {
+          inflightRestoredKeyName = INFLIGHT_QUESTION_KEY;
+        }
+        autoGrow();
+      } else {
         try {
-          appendDraftOverflow(restoredText.slice(2000));
+          safeSessionRemove(INFLIGHT_QUESTION_KEY);
         } catch {
           // 隐私模式忽略
         }
-        restoredText = restoredText.slice(0, 2000);
-        setVitals(
-          'warn', '输入内容超过 2000 字，已截断，请确认后发送'
-        );
+        restoreEmptyStateIfBlank();
       }
-      els.input.value = restoredText;
-      detachedComposerText = restoredText;
-      detachInflightOwnerForDeletedSession();
-      persistDeletedTakeoverDraft();
-      preserveDraftProfile(sendProfile, restoredText);
-      // 第193轮 [15]：首屏恢复被接管时同样登记在途恢复来源（归属取
-      // 接管后的当前会话，与 detach 改写后的在途记录一致），替换草稿后
-      // 输入监听器才能清理在途记录
-      inflightRestoredText = question;
-      inflightRestoredOwnerSession = String(sessionId || '');
-      inflightRestoredBaseline = 0;
-      if (inflightRestoredKeyName !== INFLIGHT_QUESTION_OTHER_KEY) {
-        inflightRestoredKeyName = INFLIGHT_QUESTION_KEY;
-      }
-      autoGrow();
       setVitals('warn', '会话已切换，刚才的主诉未提交，请确认后重新发送');
       return;
     }
@@ -23061,9 +23139,14 @@ async function send(question, composerSubmit = false) {
   const submitProfile = sendProfile;
   if (profileSelectionSeq !== sendProfileSeq) {
     safeSessionRemove(INFLIGHT_QUESTION_KEY);
-    restoreComposer(question);
-    preserveDraftProfile(sendProfile, question);
-    autoGrow();
+    // 第195轮 [17]：程序化发送被拒绝时只提示，不改写输入框/草稿
+    if (composerSubmit) {
+      restoreComposer(question);
+      preserveDraftProfile(sendProfile, question);
+      autoGrow();
+    } else {
+      restoreEmptyStateIfBlank();
+    }
     setVitals('warn', '档案已切换，刚才的主诉未提交，请确认后重新发送');
     return;
   }
@@ -23092,6 +23175,9 @@ async function send(question, composerSubmit = false) {
       } catch {
         // 隐私模式忽略
       }
+    } else {
+      // 第195轮复核三 [10]：程序化发送被拒后恢复欢迎空态
+      restoreEmptyStateIfBlank();
     }
     setVitals(
       'warn',
@@ -23114,10 +23200,15 @@ async function send(question, composerSubmit = false) {
     // 主诉是在另一患者档案下输入的，恢复出的会话绑定不同档案
     //（或未绑定档案、被清空）：不能静默改挂，按草稿冲突把主诉
     // 放回并提示确认
+    // 第195轮 [17]：程序化发送被拒绝时保留用户原输入与草稿归属
     safeSessionRemove(INFLIGHT_QUESTION_KEY);
-    restoreComposer(question);
-    preserveDraftProfile(submitProfile, question);
-    autoGrow();
+    if (composerSubmit) {
+      restoreComposer(question);
+      preserveDraftProfile(submitProfile, question);
+      autoGrow();
+    } else {
+      restoreEmptyStateIfBlank();
+    }
     setVitals('warn', '档案已切换，本轮会诊未提交，请确认后重新发送');
     return;
   }
@@ -24816,7 +24907,13 @@ async function applySelectedProfile() {
   // 等待期间用户是否编辑过补充信息（编辑过则尾部不再重放旧快照）
   let appliedContextSnapshot = null;
   if (sessionId && hasTurns) {
-    if (busy || sendInFlight || retryReconcileInFlight) {
+    // 第195轮 [16]：?action=new 排队主诉等待新建（launchSendQueued）或
+    // 新建在途（creatingSessionPromise）期间同样禁止换档，避免第二次
+    // startNewSession 顶掉正在创建的新会话
+    if (
+      busy || sendInFlight || retryReconcileInFlight
+      || creatingSessionPromise || launchSendQueued
+    ) {
       // 会诊/排队中的主诉尚未提交：换档根本不会开始：不弹确认、
       // 不递增 profileSelectionSeq，避免排队主诉被误判换档而丢失
       window.alert(concurrencyBlockedHint());
@@ -24913,7 +25010,10 @@ async function applySelectedProfile() {
   } else if (sessionId) {
     // 线程为空但 sessionId 仍绑定服务端旧档案（恢复失败/尚未完成）：
     // 换档前必须断开旧会话，否则下一问会被服务端按旧档案回答并落库
-    if (busy || sendInFlight || retryReconcileInFlight) {
+    if (
+      busy || sendInFlight || retryReconcileInFlight
+      || creatingSessionPromise || launchSendQueued
+    ) {
       window.alert(concurrencyBlockedHint());
       els.profileSelect.value = previous;
       return;
@@ -25152,6 +25252,14 @@ function persistDeletedTakeoverDraft(force = false) {
   detachedComposerText = '';
 }
 
+function isUnrenderedDeepLink() {
+  // 第195轮复核 [10]：未消费深链（含导航丢掉 ?session= 后）在渲染完成前
+  const owner = pendingSessionReset ? '' : (sessionId || '');
+  return Boolean(
+    deepLinkedSession && owner && renderedSessionId !== owner
+  );
+}
+
 function adoptedSessionUnrenderedDraft() {
   // 采纳的其它标签页会话尚未渲染完成：期间输入/落盘的草稿属于本页
   // 用户，不能默认归入该会话绑定档案（第一百三十八轮 [12]、
@@ -25169,10 +25277,11 @@ function adoptedSessionUnrenderedDraft() {
   // 第186轮 [20]：深链会话（?session=）在恢复渲染完成前键入的草稿：
   // 档案快照尚未应用，此时键入的文本不属于目标会话绑定的档案，
   // 与采纳会话未渲染同口径写未归属哨兵，发送前必须经用户确认
+  // 第195轮 [5]：未消费深链在导航丢掉 ?session= 后仍按深链处理
+  // （initialSessionFromUrl 为空），同样按未渲染深链打哨兵
   return Boolean(
     ownerSnapshot
     && ownerSnapshot === sessionId
-    && initialSessionFromUrl
     && deepLinkedSession
     && renderedSessionId !== ownerSnapshot
   );
@@ -25326,6 +25435,8 @@ function discardRejectedInflightQuestion(question) {
   // 混合/未归属文本可能按会话档案静默发送（第一百六十四轮 [10]）。
   // 只删除问题文本与本次提交一致的主槽记录；备份槽里的其它会话
   // 记录不受影响。
+  // 第195轮复核三 [10]：程序化常用主诉被拒后恢复欢迎空态
+  restoreEmptyStateIfBlank();
   try {
     const raw = safeSessionGet(INFLIGHT_QUESTION_KEY);
     if (!raw) return;
@@ -26401,7 +26512,9 @@ function restoreInflightQuestion() {
       && !safeSessionGet(DRAFT_PROFILE_KEY)
       && !draftProfileMemory
       && (
-        (initialSessionFromUrl && deepLinkedSession)
+        // 第195轮 [5]：与 adoptedSessionUnrenderedDraft 对齐，未消费
+        // 深链不再要求 URL 仍带 ?session=，以是否已渲染为准
+        (deepLinkedSession && renderedSessionId !== sessionId)
         || adoptedSharedSession
         || safeSessionGet(ADOPTED_SESSION_KEY) === sessionId
       )
@@ -28625,12 +28738,13 @@ els.starters.addEventListener('click', (e) => {
   }
   if (
     adoptedSessionUnrenderedDraft()
-    && !(initialSessionFromUrl && deepLinkedSession)
+    && !isUnrenderedDeepLink()
   ) {
     // 采纳的其它标签页会话尚未渲染：常用主诉不能按该会话绑定档案
     // 静默发送（第一百四十轮 [13]）。第186轮复核 [8]：深链会话
     // 未渲染时不拦截——交给 send() 的深链补恢复重试路径，否则首次
     // 恢复失败后常用主诉会被永久拦在 alert 里
+    // 第195轮复核 [10]：未消费深链丢失 ?session= 后同样交给 send()
     window.alert('正在加载上次会话，请稍后再试。');
     return;
   }

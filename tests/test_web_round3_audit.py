@@ -23,7 +23,9 @@ def test_new_session_invalidates_pending_history_loads(client):
     app_js = _app_js(client)
 
     start = app_js.index("async function startNewSession()")
-    body = app_js[start:start + 400]
+    # 第195轮 [16]：startNewSession 增加新建/排队在途守卫，窗口相应放宽
+    # 复核三 [9]：再增加 ?action=new 复用已在途新建的分支
+    body = app_js[start:start + 900]
     assert "++openSessionSeq" in body
     assert "function clearCurrentSession()" in app_js
     assert app_js.count("clearCurrentSession();") >= 3
