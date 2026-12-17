@@ -986,6 +986,10 @@ _SWITCH_NEGATED_BEFORE_RE = re.compile(
 _SWITCH_TRAILING_NEGATION_RE = re.compile(
     r"^[\s，,、]*(?:(?:但是|但|可是|不过|然而|却|只是|结果|其实|"
     r"实际上)\s*)?"
+    # 第188轮 [9]：连接词与否定词之间允许插入主语/时间副词
+    # （但我还没有换 / 我还没换 / 医生说不换）
+    r"(?:(?:我|我们|本人|患者|医生|大夫|目前|现在|暂时|至今|真的|其实)"
+    r"\s*){0,2}"
     r"(?:还没有?|还没|尚未|未曾|没有|没|未|不曾|并未|并没有)\s*"
     r"(?:有)?\s*(?:开始|去|实际|真正|真的|来得及|再|换过)?\s*"
     r"(?:换|改)(?!变|动|善|进)"
@@ -1128,8 +1132,11 @@ _INTENT_STOP_PREFIX = re.compile(
     # 与药名后语序的 _INTENT_STOP_SUFFIX 对齐（第一百轮 [3]）
     r"|能|能否|能不能|可以|可否|该不该|需不需要|应不应该)"
     r"[^，。；,.!?！？\n]{0,4}"
+    # 第188轮 [10]：停药动词表与 _STOPPED_USE_PREFIX 对齐，
+    # 「想/打算停止服用华法林」是意向而非已停药
     r"(?:停用|停药|停服|停了|停掉|不吃了|不吃|不再吃|不用吃了|不用吃|"
     r"不服|不喝|不服用|不再服用|不用服用|不再服|不口服|"
+    r"停止服用|停止使用|停止服药|停止吃药|停止|暂停服用|暂停|"
     r"不做化疗|不化疗|不再化疗|停止化疗|暂停化疗)\s*$"
 )
 #: 「准备停药/能停药吗」是意向或疑问，不能当作已停药
@@ -1139,7 +1146,8 @@ _INTENT_STOP_SUFFIX = re.compile(
     r"是否|要不要|该不该|何时|什么时候)\s*"
     r"(?:停用|停药|停服|停了|停掉|不吃了|不吃|不再吃|不用吃了|"
     r"不服用|不再服用|不用服用|不再服|"
-    r"不做化疗|不化疗|不再化疗)"
+    r"停止服用|停止使用|停止服药|停止吃药|停止|暂停服用|暂停|"
+    r"不做化疗|不化疗|不再化疗|停止化疗|暂停化疗)"
 )
 #: 药名之前带时长的停药表述：「我已经停用两个月的华法林」
 _STOPPED_USE_PREFIX_LONG = re.compile(
@@ -3679,20 +3687,55 @@ def _patient_self_mentioned(clause: str) -> bool:
         english,
     )
     if worry_frame is not None:
-        worry_tail = re.split(
-            r"\b(?:and|but|because|since|so|though|although|while|"
-            r"whereas|if|when)\b",
-            worry_frame.group(1),
-            maxsplit=1,
-        )[0]
-        if not re.search(
-            r"\b(?:he|she|him|her|his|hers|they|them|their|"
-            r"father|mother|mom|mum|dad|husband|wife|son|daughter|"
-            r"grandma|grandpa|grandmother|grandfather|parents|"
-            r"brother|sister|child|kid|baby)\b|'s\b",
-            worry_tail,
-        ):
-            return True
+        worry_tail = worry_frame.group(1)
+        # 第188轮 [18]：只在有明确 about 宾语时把家属判定限制在 about
+        # 短语本身；没有 about 时（I'm worried because my father takes
+        # warfarin / and my mother takes warfarin）家属词就在原因/并列
+        # 从句里，必须按整段 worried 后文本判断
+        # 第188轮复核 [6]：但主句本身已提到患者本人用药（my warfarin /
+        # my dose 等）时，原因从句里的家属词不能把患者分句整句丢弃
+        about = re.search(r"\babout\b(.*)", worry_tail)
+        if about is not None:
+            scope = re.split(
+                r"\b(?:and|but|because|since|so|though|although|while|"
+                r"whereas|if|when)\b|[.;!?]",
+                about.group(1),
+                maxsplit=1,
+            )[0]
+            if not re.search(
+                r"\b(?:he|she|him|her|his|hers|they|them|their|"
+                r"father|mother|mom|mum|dad|husband|wife|son|daughter|"
+                r"grandma|grandpa|grandmother|grandfather|parents|"
+                r"brother|sister|child|kid|baby)\b|'s\b",
+                scope,
+            ):
+                return True
+        else:
+            main_clause = re.split(
+                r"\b(?:and|but|because|since|so|though|although|while|"
+                r"whereas|if|when)\b|[.;!?,]",
+                worry_tail,
+                maxsplit=1,
+            )[0]
+            patient_own = re.search(
+                r"\bmy\s+(?!father|mother|mom|mum|dad|daddy|husband|wife|"
+                r"son|daughter|grandma|grandpa|grandmother|grandfather|"
+                r"parents|brother|sister|child|kid|baby|family)"
+                r"[a-z]+\b"
+                r"|\bi\s+(?:also\s+|still\s+)?(?:take|am\s+taking|"
+                r"am\s+on|have\s+been\s+taking|use|used)\b",
+                main_clause,
+            )
+            if patient_own is not None:
+                return True
+            if not re.search(
+                r"\b(?:he|she|him|her|his|hers|they|them|their|"
+                r"father|mother|mom|mum|dad|husband|wife|son|daughter|"
+                r"grandma|grandpa|grandmother|grandfather|parents|"
+                r"brother|sister|child|kid|baby)\b|'s\b",
+                worry_tail,
+            ):
+                return True
     if re.search(
         r"(?:(?:^|[\s,;])i\s*'?(?:m|ve)\b"
         # 第183轮 [8]：允许 i 与动词间的 also/still/currently 等副词

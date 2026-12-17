@@ -3330,13 +3330,14 @@ function makeFailureRetry(wrap, retry, label = '重试本次会诊') {
     // 恢复等待期间用户可能切换/新建/删除会话：旧问题不能发到当前会话
     const retrySession = sessionId;
     const retrySeq = openSessionSeq;
+    const retryGeneration = currentSendGeneration;
     // 传输中断不代表服务端没有保存：先核对本轮问答，已落库时恢复而不是重发
     if (sessionId) {
       retryReconcileInFlight = true;
       try {
         const restored = await restoreCurrentSession(
           retry.question, Number(retry.baselineMessageId) || 0,
-          false, Number(retry.startedAt) || 0
+          false, Number(retry.startedAt) || 0, retryGeneration
         );
         if (restored) {
           retry.askTurn?.remove();
@@ -5511,6 +5512,10 @@ function renderStoredMessages(messages, activeSessionId = sessionId, profile = '
 }
 
 let openSessionSeq = 0;
+//: 第188轮 [15]：发送代际序号——每次 send 入口递增；停止对账/重连
+//: 恢复记下发起时的代际，返回时若已有新提问则丢弃旧快照，避免覆盖
+//: 新一轮已完成并显示的答复
+let currentSendGeneration = 0;
 //: 第178轮 [17]：调用方在调用 startNewSession 前登记的 meta，分配序号
 //: 后回填 seq，用于识别 await 期间被另一次 startNewSession 接管
 let pendingSessionCreateMeta = null;
@@ -21682,12 +21687,18 @@ async function handleLaunchAction() {
 
 async function restoreCurrentSession(
   expectedQuestion = '', baselineMessageId = 0, restorePending = false,
-  notBeforeMs = 0
+  notBeforeMs = 0, reconcileSendGeneration = -1
 ) {
   if (!sessionId) return false;
   const expectedSession = sessionId;
   const restoreProfileSeq = profileSelectionSeq;
   const restoreOpenSeq = openSessionSeq;
+  // 第188轮 [15]：对账/重连类恢复的发送代际守卫
+  const restoreGeneration = (
+    reconcileSendGeneration >= 0
+      ? reconcileSendGeneration
+      : null
+  );
   // 深链上下文在成功渲染后才消费：首次恢复失败（后端未启动）时保留，
   // 重连重试仍能回填快照；草稿冲突标志在响应返回后再读取，
   // 覆盖等待期间用户新填写的补充信息
@@ -21720,6 +21731,12 @@ async function restoreCurrentSession(
 
     const data = await res.json();
     if (sessionId !== expectedSession || busy) return false;
+    // 第188轮 [15]：等待期间用户已发起新一轮提问：旧对账快照不能
+    // 覆盖新一轮已完成并显示的答复
+    if (
+      restoreGeneration !== null
+      && restoreGeneration !== currentSendGeneration
+    ) return false;
     // 拉取期间用户切换了档案：晚到的会话恢复不能覆盖新选择
     if (restoreProfileSeq !== profileSelectionSeq) return false;
     // 拉取期间用户新建/清空/打开了其它会话：晚到的快照不能把
@@ -21809,9 +21826,11 @@ async function restoreCurrentSession(
             );
           }
         }
-        if (!String(data.profile || '').trim()) {
+        if (deepLinkReady && !String(data.profile || '').trim()) {
           // 第186轮复核 [9]：未绑定档案的空深链会话恢复后清除
           // 恢复前键入草稿的未归属哨兵，按未指定档案发送
+          // 第188轮 [5]：冲突分支（待重置、表单与旧档案选择保留）不能
+          // 清哨兵，否则下一问会跳过未归属确认按旧档案静默发送
           clearDeepLinkUnassignedDraft();
         }
         consumeDeepLink();
@@ -22141,11 +22160,14 @@ function scheduleAbortReconcile(
 ) {
   // 停止接收不等于服务端没有保存结果；稍后拉取一次会话，
   // 仅当本轮问答已落库时恢复，避免清掉停止提示并重复会诊
+  // 第188轮 [15]：记录发起时的发送代际，新提问开始后旧对账作废
+  const reconcileGeneration = currentSendGeneration;
   let secondTimer = 0;
   setTimeout(async () => {
     if (!busy && sessionId === session) {
       await restoreCurrentSession(
-        question, baselineMessageId, false, startedAt
+        question, baselineMessageId, false, startedAt,
+        reconcileGeneration
       );
       if (inflightReconciledThisRestore) {
         // 首次对账已确认落库并剥离输入框：用户在 1.2s~3.5s 之间
@@ -22158,7 +22180,8 @@ function scheduleAbortReconcile(
   secondTimer = setTimeout(async () => {
     if (!busy && sessionId === session) {
       await restoreCurrentSession(
-        question, baselineMessageId, false, startedAt
+        question, baselineMessageId, false, startedAt,
+        reconcileGeneration
       );
     }
   }, 3500);
@@ -22911,6 +22934,10 @@ async function send(question, composerSubmit = false) {
     resetRail();
   }
 
+  // 第188轮 [15]：只有真正发起新一轮会诊才推进发送代际，供停止对账/
+  // 重连恢复识别晚到的旧快照；此前被拒绝/早退的提交不得改变代际，
+  // 否则会误杀停止/失败对账的自动恢复（复核 [9]）
+  currentSendGeneration += 1;
   busy = true;
   els.send.disabled = true;
   els.stop.hidden = false;

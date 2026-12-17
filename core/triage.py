@@ -582,6 +582,132 @@ _ACUTE_MESSAGE_CONTEXT_RE = re.compile(
     r"(?:发消息|消息|微信|短信|电话|邮件|联系|回复|发信息|发微信|"
     r"发邮件)[^，。；]{0,4}$"
 )
+#: 第188轮 [8]：句级通讯语境（「我给他发消息，他没回应」「他没回应
+#: 我消息」），不再只看匹配前的同分句前缀
+_ACUTE_MESSAGE_WORDS_RE = re.compile(
+    r"发消息|消息|微信|短信|电话|邮件|联系|回复|发信息|发微信|发邮件|"
+    r"朋友圈|语音通话|视频通话"
+)
+#: 第188轮 [8]：儿童发育语境的「还不能说话」不是急性言语不清；
+#: 必须同时有儿童词与发育/年龄线索，且无急性起病修饰
+_ACUTE_DEV_SPEECH_CONTEXT_RE = re.compile(
+    r"(?:正常吗|正常不|正常么|正常嘛|还不会|不会说话?|说话晚|发育|"
+    r"多大会|多大才|几岁|什么时候会|会不会说|语言迟缓|迟迟不)"
+)
+_ACUTE_CHILD_WORD_RE = re.compile(
+    r"(?:宝宝|孩子|小孩|娃|儿子|女儿|婴儿|幼儿|患儿|儿童)"
+)
+_ACUTE_SHORT_AGE_RE = re.compile(
+    r"(?:\d+|[一二两三四五六七八九十]+)\s*(?:岁|个月|月龄|周岁)"
+)
+#: 第188轮复核 [1]：急性起病/外伤/异物等事件词——出现这些线索时
+#: 儿童「不能说话」不是发育性良性语境（复核 [2][4]）
+_ACUTE_SUDDEN_ONSET_RE = re.compile(
+    r"(?:突然|忽然|刚刚|刚才|一下子|立刻|马上|突发|越来越|今早|今晨|"
+    r"摔|跌|撞|磕|砸|掉下|坠落|坠床|烫|误吞|吞了|吞下|呛|卡住|卡到|"
+    r"异物|受伤|被压|高热|发烧|发热|抽|惊厥|溺水|触电|中毒|车祸|"
+    r"后不能|后无法|后说不出|以后不能|之后不能|病后)"
+)
+#: 第188轮 [8]：具体药名/剂型的疗效语境（吃布洛芬/喝美林/对青霉素
+#: 没有反应）与「退烧药没有反应」同口径。
+#: 第188轮复核 [1]：不再用任意拉丁词/裸「X片」通配，避免把
+#: 「做CPR后没有反应」「拍片子后没有反应」误当疗效语境
+_ACUTE_DRUG_NAME_RE = re.compile(
+    r"(?:布洛芬|美林|泰诺林|对乙酰氨基酚|扑热息痛|阿司匹林|"
+    r"青霉素|阿莫西林|头孢|阿奇霉素|红霉素|克林霉素|甲硝唑|"
+    r"氯雷他定|西替利嗪|奥美拉唑|蒙脱石|益生菌|"
+    r"片剂|胶囊|颗粒|口服液|糖浆|混悬液|滴剂|栓剂|注射液|软膏|"
+    r"喷雾剂|散剂|药水|含片|滴丸)[^，。；]{0,4}$"
+)
+#: 第188轮复核 [1][3]：通讯语义豁免只认「回应」直接受消息宾语
+#: 支配或「给患者发消息/联系」后的裸「没回应」分句；呼救电话、
+#: 倒地/昏迷/拍打叫喊等体征语境仍按意识改变处理
+_ACUTE_RESPONSE_SUFFIX_MSG_RE = re.compile(
+    r"^\s*[我你他她]?\s*的?\s*(?:消息|信息|微信|短信|电话|邮件|"
+    r"朋友圈|语音|视频|回执|回复)"
+)
+_ACUTE_DIRECTED_MESSAGE_RE = re.compile(
+    r"发消息|发微信|发短信|发信息|发邮件|打电话|视频通话|语音通话|"
+    r"联系|微信|短信|邮件"
+)
+_ACUTE_STATE_CUE_RE = re.compile(
+    r"倒|躺|晕|昏|摔|跌|撞|抽|吐|喘|呼吸|叫不|喊不|拍|摇|掐|扶|"
+    r"急救|120|救护车|CPR|意识|醒|没气|心跳"
+)
+
+
+def _clause_around(text: str, start: int, end: int) -> str:
+    """第188轮复核：返回匹配所在分句（含匹配本身，逗号即分句边界）。"""
+    left = start
+    while left > 0 and text[left - 1] not in "，。；！？,.!?;\n":
+        left -= 1
+    right = end
+    while right < len(text) and text[right] not in "，。；！？,.!?;\n":
+        right += 1
+    return text[left:right]
+
+
+def _acute_message_exempt(raw: str, match, prefix: str) -> bool:
+    """第188轮复核 [1][3]：「没回应」是否属于通讯语境。"""
+    if "回应" not in match.group(0):
+        return False
+    # 1) 「没回应我消息」：后缀紧跟消息类宾语
+    suffix = _clause_suffix(raw, match.end())
+    if _ACUTE_RESPONSE_SUFFIX_MSG_RE.match(suffix):
+        return True
+    # 2) 同分句前缀直接是「发消息/微信…没有回应」
+    if _ACUTE_MESSAGE_CONTEXT_RE.search(prefix):
+        return True
+    # 3) 「我给他发消息，他没回应」：前一分句是发消息且当前分句
+    #    没有倒地/昏迷/呼救等体征语境
+    clause = _clause_around(raw, match.start(), match.end())
+    if _ACUTE_STATE_CUE_RE.search(clause):
+        return False
+    clause_left = match.start()
+    while clause_left > 0 and raw[clause_left - 1] not in "，。；！？,.!?;\n":
+        clause_left -= 1
+    if clause_left <= 0:
+        return False
+    delim = raw[clause_left - 1]
+    if delim not in "，,":
+        return False
+    prev_end = clause_left - 1
+    prev_left = prev_end
+    while prev_left > 0 and raw[prev_left - 1] not in "，。；！？,.!?;\n":
+        prev_left -= 1
+    prev_clause = raw[prev_left:prev_end]
+    if not _ACUTE_DIRECTED_MESSAGE_RE.search(prev_clause):
+        return False
+    if _ACUTE_CALL_CONTEXT_RE.search(prev_clause) or re.search(
+        r"喊|叫", prev_clause
+    ):
+        # 「我打电话叫他，他没回应」是呼叫语境
+        return False
+    return True
+
+
+def _speech_dev_benign(raw: str, match) -> bool:
+    """第188轮 [8]：儿童发育语境的「还不能说话」按非急症处理。
+
+    第188轮复核 [2][4]：儿童词/年龄/发育线索必须与匹配同分句，
+    分句内有成人主语「我」或急性外伤/异物/起病事件时不豁免。"""
+    matched = match.group(0)
+    if not re.fullmatch(
+        r"(?:无法|不能|没法)(?:说话|发声|出声|言语)", matched
+    ):
+        # 「说不出话/说不了话/讲不出话」等仍是急性失语
+        return False
+    if _ACUTE_SUDDEN_ONSET_RE.search(raw):
+        return False
+    clause = _clause_around(raw, match.start(), match.end())
+    if not _ACUTE_CHILD_WORD_RE.search(clause):
+        return False
+    if re.search(r"我(?!家|们|的?(?:宝宝|孩子|儿子|女儿|娃))", clause):
+        return False
+    return bool(
+        _ACUTE_DEV_SPEECH_CONTEXT_RE.search(clause)
+        or _ACUTE_SHORT_AGE_RE.search(clause)
+    )
 
 
 def _acute_negator_symptom_hits(text: str) -> List[str]:
@@ -599,15 +725,22 @@ def _acute_negator_symptom_hits(text: str) -> List[str]:
             _trailing_negation_in_clause(raw, end, prefix)
         )
 
-    for label, pattern in (
-        ("呼吸困难", _ACUTE_DYSPNEA_NEGATOR_RE),
-        ("言语不清", _ACUTE_SPEECH_NEGATOR_RE),
-        ("意识改变", _ACUTE_CONSCIOUSNESS_NEGATOR_RE),
-    ):
-        for match in pattern.finditer(raw):
-            if _positive(match):
-                hits.append(label)
-                break
+    for match in _ACUTE_DYSPNEA_NEGATOR_RE.finditer(raw):
+        if _positive(match):
+            hits.append("呼吸困难")
+            break
+    for match in _ACUTE_SPEECH_NEGATOR_RE.finditer(raw):
+        if not _positive(match):
+            continue
+        if _speech_dev_benign(raw, match):
+            # 第188轮 [8]：宝宝两岁还不能说话正常吗
+            continue
+        hits.append("言语不清")
+        break
+    for match in _ACUTE_CONSCIOUSNESS_NEGATOR_RE.finditer(raw):
+        if _positive(match):
+            hits.append("意识改变")
+            break
     if "意识改变" not in hits:
         for match in _ACUTE_RESPONSE_NEGATOR_RE.finditer(raw):
             if not _positive(match):
@@ -620,6 +753,11 @@ def _acute_negator_symptom_hits(text: str) -> List[str]:
                 _ACUTE_TREATMENT_CONTEXT_RE.search(prefix)
                 or _ACUTE_MESSAGE_CONTEXT_RE.search(prefix)
             ):
+                continue
+            # 第188轮 [8]：具体药名疗效语境与整句通讯语境同样豁免
+            if _ACUTE_DRUG_NAME_RE.search(prefix):
+                continue
+            if _acute_message_exempt(raw, match, prefix):
                 continue
             hits.append("意识改变")
             break
@@ -2236,6 +2374,9 @@ _ENUM_POSITIVE_CUES = (
     "压榨", "难忍", "明显", "反复",
     # 转折词后的症状是真实主诉（没有呕吐、只是胸痛）
     "只是", "就是", "仅仅", "只为", "仅为", "不过",
+    # 第188轮 [2]：双字转折/追加连接词同样终止枚举否定
+    # （没有胸痛、反而呼吸困难；没有发烧、可是胸痛）
+    "反而", "同时", "可是", "然而", "加上", "而且", "并且", "而是",
     "冷汗", "冒冷汗", "偶发", "偶尔", "偶感", "偶见", "间或",
 )
 
@@ -2719,28 +2860,35 @@ _DEFINITION_MID_RE = re.compile(
 #: 口语化「提问前缀」：去掉后按剩余内容重新判断，避免「我想知道什么是
 #: 咯血」因含「我」被当成患者主诉而触发急症横幅
 _EDUCATIONAL_PREFIX_RE = re.compile(
-    r"^(?:请问(?:一下)?|"
+    # 第188轮 [11]：补全「请问下/麻烦问下/想问下/咨询下/想知道/请告诉我」
+    r"^(?:请问(?:一下|下)?|"
     # 「科普一下什么是胸痛」同样是科普提问前缀
     # （第一百六十二轮 [11]）
-    r"(?:麻烦|能|可以|帮我)?科普(?:一下)?|"
+    r"(?:麻烦|能|可以|帮我)?科普(?:一下|下)?|"
     # 裸「问一下/麻烦问一下」同样是科普提问前缀
     # （第一百五十八轮 [6]）；情态词（能问一下什么是胸痛吗）与
     # 「请教一下」同类（第一百六十三轮 [4]）
-    r"(?:能|可以|可不可以|能不能|麻烦|顺便|再)?问一下|"
-    r"(?:能|可以|可不可以|能不能|麻烦)?请教(?:一下|下)|"
-    r"(?:能|可以|可不可以|能不能|麻烦)?求教(?:一下|下)|"
-    r"我想知道|我想问下|我想问问|我想问个问题|"
+    r"(?:能|可以|可不可以|能不能|麻烦|顺便|再|请问|想问|想|帮我)?"
+    r"问一下|"
+    r"(?:能|可以|可不可以|能不能|麻烦|顺便|再|请问|想问|想|帮我)?"
+    r"问下|"
+    r"(?:能|可以|可不可以|能不能|麻烦)?请教(?:一下|下)?|"
+    r"(?:能|可以|可不可以|能不能|麻烦)?求教(?:一下|下)?|"
+    r"我想知道(?:一下)?|想知道(?:一下)?|"
+    r"我想问下|我想问问|我想问个问题|"
     # 「问个问题：什么是咯血」「我想问个问题」：长框架必须先匹配，
     # 否则被「我想问」截断留下「个问题」（第一百零九轮 [7]）
-    r"问个问题|有个问题|我想问(?:一下)?|"
-    r"想问(?:问|一下|个问题)?|问下|"
+    r"问个问题|有个问题|我想问(?:一下|下)?|"
+    r"(?:麻烦)?想问(?:问|一下|下|个问题)?|借问(?:一下|下)?|"
     # 「帮我查一下什么是咯血」：帮查类框架同样是科普提问；叠词
     # （帮我看看/查查）与「帮忙」同口径（第一百零九轮 [7]、
     # 第一百一十轮 [15]）
     r"(?:帮我|帮忙)(?:查|看|搜|找)(?:查|看|搜|找)?(?:一下|下)?|"
     r"帮我了解(?:一下|下)?|"
-    r"咨询(?:一下)?|想咨询(?:一下)?|"
-    r"我想了解(?:一下|下)?|想了解(?:一下)?|了解一下|听说|我听说|据说)"
+    r"咨询(?:一下|下)?|想咨询(?:一下|下)?|"
+    r"我想了解(?:一下|下)?|想了解(?:一下)?|了解一下|"
+    r"请告诉我|告诉我|"
+    r"听说|我听说|据说)"
 )
 #: 媒体词作为症状发生的时间语境（看视频时胸痛/看了个视频后胸痛）：
 #: 不是被引用的科普内容，不能按科普丢弃（第八十三轮）
@@ -8546,6 +8694,39 @@ def _strip_family_narration(
     return clause
 
 
+#: 第188轮 [1]：家属是施事（被我妈撞到头）或陪同者（和儿子玩时头撞到墙）
+#: 而受伤主体仍是患者本人的分句。施事/陪同者前不得另有家属称谓
+#: （「我爸被我妈撞到头」受伤的是爸爸）。
+_FAMILY_NAME_ALT = "|".join(
+    re.escape(marker)
+    for marker in sorted(_FAMILY_HISTORY_MARKERS, key=len, reverse=True)
+)
+_FAMILY_PASSIVE_INJURY_RE = re.compile(
+    r"被(?:我|俺)?(?:的)?(?:" + _FAMILY_NAME_ALT + r")(?:给|把)?\s*"
+    r"(?:撞|磕|砸|打|推|踢|碰|扇|抡|揍|踩|踹|抓|挠)"
+)
+_FAMILY_COMPANION_RE = re.compile(
+    r"(?:和|跟|与)(?:我|俺)?(?:的)?(?:" + _FAMILY_NAME_ALT + r")"
+    r"(?:一起|一块儿?|一块)?\s*"
+    r"(?:玩|玩闹|打闹|吵架|追逐|追跑|跑步|散步|骑车|打球|踢球|"
+    r"聊天|说话|吃饭|睡觉|走路)"
+)
+
+
+def _family_injury_patient_clause(clause: str) -> bool:
+    """第188轮 [1]：家属作施事/陪同者、患者本人（或省略主语）受伤的分句。"""
+    for pattern in (_FAMILY_PASSIVE_INJURY_RE, _FAMILY_COMPANION_RE):
+        for match in pattern.finditer(clause):
+            before = clause[:match.start()]
+            if any(marker in before for marker in _FAMILY_HISTORY_MARKERS):
+                # 施事/陪同者之前已有家属主体（我爸被我妈撞到）
+                continue
+            rest = clause[match.end():]
+            if not any(marker in rest for marker in _FAMILY_HISTORY_MARKERS):
+                return True
+    return False
+
+
 def _context_child_patient(context: Any) -> bool:
     """当前档案是否是儿童/婴幼儿（家属称谓在此语境下指患者本人）。
 
@@ -8764,6 +8945,9 @@ def _patient_pattern_mention(
                 clause = stripped
             elif _has_patient_subject(clause):
                 pass
+            elif _family_injury_patient_clause(clause):
+                # 第188轮 [1]：被我妈撞到头 / 和儿子玩时头撞到墙
+                pass
             elif child_patient and not _CHILD_RELATIVE_RE.search(
                 clause
             ) and any(
@@ -8811,6 +8995,9 @@ def _patient_head_trauma_mention(
             ):
                 clause = stripped
             elif _has_patient_subject(clause):
+                pass
+            elif _family_injury_patient_clause(clause):
+                # 第188轮 [1]：被我妈撞到头 / 和儿子玩时头撞到墙
                 pass
             elif child_patient and not _CHILD_RELATIVE_RE.search(
                 clause
