@@ -315,9 +315,11 @@ def test_web_fresh_mark_invalidated_on_persist():
     # 落库成功后 fresh 标记必须失效，避免同文本重试被旧历史误判
     # （第一百四十八轮 [9]）
     source = _app_js()
+    # 第193轮：send() 增加在途恢复登记后 if (sendPersisted) 超过 40000 字，
+    # 窗口放宽到 44000（仅窗口长度调整，断言不变）
     send_block = source[
         source.index("async function send("):source.index(
-            "async function send(") + 40000
+            "async function send(") + 44000
     ]
     start = send_block.index("if (sendPersisted)")
     branch = send_block[start:start + 700]

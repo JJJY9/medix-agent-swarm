@@ -2848,15 +2848,36 @@ def _session_filter_conditions(
     """构建历史列表/统计共用的 WHERE 条件与参数。"""
     conditions: List[str] = []
     params: List[Any] = []
+    # 第191轮 [15]：显式空档案筛选（profile="" / 纯空白）只匹配未指定
+    # 档案的会话；只有 None（未提供参数）才表示全部档案，避免跨成员串档
+    has_profile = profile is not None
+    profile = _normalize_profile_name(profile)
+    explicit_empty_profile = bool(has_profile and not profile)
     if query:
-        conditions.append("""
-            (s.title LIKE ? ESCAPE '\\' OR s.id LIKE ? ESCAPE '\\'
-             OR EXISTS (
-                 SELECT 1 FROM messages mm
-                  WHERE mm.session_id = s.id AND mm.content LIKE ? ESCAPE '\\'
-             ))
-        """)
         like = _like_pattern(query)
+        if explicit_empty_profile:
+            # 第193轮 [6][11]：删档续聊会话的旧标题与删除前消息都属于
+            # 已删档案，未指定档案视图下搜索只匹配删除后的消息，旧标题
+            # 不参与搜索（新标题由删除后首问生成，其原文在 messages 中）
+            conditions.append(
+                "((s.title LIKE ? ESCAPE '\\'"
+                " AND (s.tags NOT LIKE '%__deleted_profile__%'"
+                " OR s.tags NOT LIKE '%__deleted_live__%'))"
+                " OR s.id LIKE ? ESCAPE '\\'"
+                " OR EXISTS ("
+                " SELECT 1 FROM messages mm"
+                " WHERE mm.session_id = s.id"
+                " AND mm.content LIKE ? ESCAPE '\\'"
+                " AND " + _deleted_live_message_clause("s", "mm") + "))"
+            )
+        else:
+            conditions.append("""
+                (s.title LIKE ? ESCAPE '\\' OR s.id LIKE ? ESCAPE '\\'
+                 OR EXISTS (
+                     SELECT 1 FROM messages mm
+                      WHERE mm.session_id = s.id AND mm.content LIKE ? ESCAPE '\\'
+                 ))
+            """)
         params.extend([like, like, like])
     if favorites_only:
         conditions.append("s.favorite = 1")
@@ -2866,10 +2887,6 @@ def _session_filter_conditions(
     if tag:
         conditions.append("s.tags LIKE ? ESCAPE '\\'")
         params.append(_tag_like_pattern(tag))
-    # 第191轮 [15]：显式空档案筛选（profile="" / 纯空白）只匹配未指定
-    # 档案的会话；只有 None（未提供参数）才表示全部档案，避免跨成员串档
-    has_profile = profile is not None
-    profile = _normalize_profile_name(profile)
     if has_profile:
         conditions.append("s.profile = ?")
         params.append(profile)
@@ -5053,15 +5070,31 @@ class SessionStore:
                 ids = [row["id"] for row in rows]
                 placeholders = ",".join("?" for _ in ids)
                 like = _like_pattern(query)
-                match_rows = self._conn.execute(
-                    f"""
-                    SELECT session_id, content
-                      FROM messages
-                     WHERE session_id IN ({placeholders}) AND content LIKE ? ESCAPE '\\'
-                     ORDER BY id
-                    """,
-                    [*ids, like],
-                ).fetchall()
+                if explicit_empty_profile:
+                    # 第193轮 [6][11]：删档续聊会话的匹配片段只取删除后
+                    # 消息，删除前患者主诉/高危分级不能经 match_snippet 回显
+                    match_rows = self._conn.execute(
+                        f"""
+                        SELECT m.session_id, m.content
+                          FROM messages m
+                          JOIN sessions s ON s.id = m.session_id
+                         WHERE m.session_id IN ({placeholders})
+                           AND m.content LIKE ? ESCAPE '\\'
+                           AND {_deleted_live_message_clause("s", "m")}
+                         ORDER BY m.id
+                        """,
+                        [*ids, like],
+                    ).fetchall()
+                else:
+                    match_rows = self._conn.execute(
+                        f"""
+                        SELECT session_id, content
+                          FROM messages
+                         WHERE session_id IN ({placeholders}) AND content LIKE ? ESCAPE '\\'
+                         ORDER BY id
+                        """,
+                        [*ids, like],
+                    ).fetchall()
                 for match in match_rows:
                     session_id = match["session_id"]
                     if session_id not in snippets:
@@ -6014,7 +6047,8 @@ class SessionStore:
 
         sql = """
             SELECT m.id AS message_id, m.session_id, m.metadata,
-                   m.created_at, s.title AS session_title
+                   m.created_at, s.title AS session_title,
+                   s.tags AS session_tags, s.updated_at AS session_updated_at
               FROM messages m
               JOIN sessions s ON s.id = m.session_id
              WHERE m.role = 'assistant'
@@ -6052,10 +6086,40 @@ class SessionStore:
                 continue
             if item_rating != rating:
                 continue
+            session_title = row["session_title"]
+            raw_tags = str(row["session_tags"] or "")
+            if (
+                DELETED_PROFILE_SESSION_TAG in raw_tags
+                and DELETED_PROFILE_SESSION_ACTIVE_TAG in raw_tags
+            ):
+                # 第193轮 [18]：删档续聊会话的旧标题属于已删档案，反馈
+                # 列表/导出改用与时间线同口径的删除后首问标题
+                with self._lock:
+                    live_at_row = self._conn.execute(
+                        "SELECT value FROM app_state WHERE key = ?",
+                        (f"deleted_live_at:{row['session_id']}",),
+                    ).fetchone()
+                    live_at = str(
+                        (live_at_row["value"] if live_at_row is not None else "")
+                        or row["session_updated_at"] or ""
+                    )[:40]
+                    first_question = None
+                    if live_at:
+                        first_question = self._conn.execute(
+                            "SELECT content FROM messages m"
+                            " WHERE m.session_id = ? AND m.role = 'user'"
+                            "   AND m.created_at >= ?"
+                            " ORDER BY m.id LIMIT 1",
+                            (row["session_id"], live_at),
+                        ).fetchone()
+                session_title = (
+                    self._make_title(str(first_question["content"] or ""))
+                    if first_question is not None else ""
+                )
             items.append({
                 "message_id": row["message_id"],
                 "session_id": row["session_id"],
-                "session_title": row["session_title"],
+                "session_title": session_title,
                 "rating": item_rating,
                 "comment": str(feedback.get("comment") or "")[:MAX_FEEDBACK_LENGTH],
                 "updated_at": str(feedback.get("updated_at") or row["created_at"]),
@@ -14043,6 +14107,47 @@ class SessionStore:
                 and not _tail_matches(candidate)
                 and _tail_prefers_sibling_any_content(candidate)
             ):
+                # 第193轮 [8]：同秒孪生「删一改一」后第一次重导恢复了被删
+                # 孪生并认领已编辑存活行；第二次重导时组内已无缺行，候选
+                # 自身就是本行来源（import_raw_origin == raw_id）的已编辑
+                # 存活行，应直接认领而不是按被删兄弟内容补插旧副本
+                claimable_by_origin = False
+                if (
+                    raw_id != 0
+                    and candidate not in reserved
+                    and _row_raw_origin(candidate) == raw_id
+                    and not _candidate_from_other_backup(candidate)
+                    and backup_contents
+                    and content_columns
+                ):
+                    own_fp = backup_contents.get(raw_id)
+                    try:
+                        cand_row = self._conn.execute(
+                            f"SELECT {', '.join(content_columns)}"
+                            f" FROM {table} WHERE id = ?",
+                            (candidate,),
+                        ).fetchone()
+                    except sqlite3.Error:
+                        cand_row = None
+                    if cand_row is not None and own_fp is not None:
+                        cand_fp = self._db_content_fingerprint(
+                            cand_row, content_columns
+                        )
+                        # 仅当内容列确实被改成混合版本（既不等于本行旧
+                        # 内容，也不等于任一兄弟备份行）：未改内容只改尾
+                        # 字段成兄弟形态时（round147 保留集契约）仍按
+                        # 被删记录补插旧副本
+                        claimable_by_origin = (
+                            cand_fp != own_fp
+                            and not any(
+                                other_id != raw_id
+                                and other_fp == cand_fp
+                                for other_id, other_fp
+                                in backup_contents.items()
+                            )
+                        )
+                if claimable_by_origin:
+                    return _claim(candidate, mark_moved=True)
                 # 第190轮复核 [3]：停用孪生被重新启用改写了尾字段/内容后，
                 # 候选解析可能落到兄弟刚补插的未编辑副本；行级来源侧车
                 # 唯一指向本行的已编辑存活行时仍认领它，不补插旧副本
@@ -22622,7 +22727,13 @@ class SessionStore:
                 "SELECT id, tags FROM sessions WHERE profile = ?", (name,)
             ).fetchall()
             for row in rows:
-                tags = _parse_tags(row["tags"])
+                # 第193轮 [13]：会话标签可能含健康信息（抑郁/化疗），删档时
+                # 只保留内部标记；否则删档续聊后旧标签会随未指定档案视图/
+                # CSV/list_tags 重新暴露
+                tags = [
+                    tag for tag in _parse_tags(row["tags"])
+                    if str(tag) in _INTERNAL_SESSION_TAGS
+                ]
                 if DELETED_PROFILE_SESSION_TAG not in tags:
                     tags.append(DELETED_PROFILE_SESSION_TAG)
                 self._conn.execute(
@@ -27575,6 +27686,16 @@ class SessionStore:
             )[:10]
             if not old_appointment or attached != int(old_appointment):
                 return
+            # 第193轮 [10]：旧预约仍被其它就诊共享（遗留共享链接）时，
+            # 主 _drop 只解除本就诊链接并保留共享预约，提醒不能被脱钩
+            # 迁到保留预约上，否则另一条就诊的复诊计划失去提醒
+            shared_old = self._conn.execute(
+                "SELECT 1 FROM visit_records"
+                " WHERE followup_appointment_id = ? AND id != ? LIMIT 1",
+                (int(old_appointment), int(visit_id)),
+            ).fetchone()
+            if shared_old is not None:
+                return
             old_row = self._conn.execute(
                 "SELECT status, scheduled_at, owner_visit_id"
                 " FROM appointments WHERE id = ?",
@@ -31587,7 +31708,7 @@ class SessionStore:
         """
         with self._write_and_checkpoint():
             doomed_row = self._conn.execute(
-                "SELECT appointment_id, done, note, due_at"
+                "SELECT appointment_id, done, note, due_at, title"
                 " FROM reminders WHERE id = ?",
                 (int(reminder_id),),
             ).fetchone()
@@ -31631,6 +31752,33 @@ class SessionStore:
                 doomed_appointment = int(
                     doomed_row["appointment_id"] or 0
                 )
+                if doomed_appointment:
+                    # 第193轮 [9]：预约上另建的手工提醒（非自动复诊文案、
+                    # 未被就诊链接）被删除时，若预约上仍有其它待办（如自动
+                    # 复诊提醒），不能把预约写成 opt-out 墓碑，否则取消→
+                    # 恢复预约后自动复诊提醒不再重建。
+                    # 第193轮复核 [R9][R5]：自动复诊文案只认系统生成的
+                    # 备注格式「复诊/就诊 + YYYY-MM-DD」；用户可编辑的标题
+                    # 前缀或裸日期开头的备注（2026-12-20 带医保卡）不算
+                    auto_note_match = _AUTO_REMINDER_PLAN_RE.match(
+                        note_text
+                    )
+                    auto_like_doomed = bool(
+                        auto_note_match is not None
+                        and note_text.startswith(("复诊", "就诊"))
+                    )
+                    linked_doomed = self._conn.execute(
+                        "SELECT 1 FROM visit_records"
+                        " WHERE followup_reminder_id = ? LIMIT 1",
+                        (int(reminder_id),),
+                    ).fetchone() is not None
+                    other_pending = self._conn.execute(
+                        "SELECT 1 FROM reminders"
+                        " WHERE appointment_id = ? AND done = 0 LIMIT 1",
+                        (int(doomed_appointment),),
+                    ).fetchone() is not None
+                    if not (auto_like_doomed or linked_doomed or not other_pending):
+                        doomed_appointment = 0
                 if doomed_appointment:
                     marker_targets.add(doomed_appointment)
                     # 附着提醒的 opt-out 属于预约当前计划：计划日以预约

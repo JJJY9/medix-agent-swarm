@@ -1911,8 +1911,11 @@ def _non_pregnancy_bleeding_site(
         )
     ):
         return False
+    # 第193轮 [3]：产科语境前缀窗口放宽到 12 字：剖宫产术后两腿之间流血
+    # 的 tail 只截 6 字会丢掉「剖宫产」，产科语境误判为非产科
+    obstetric_head = str(prefix or "")[-12:]
     obstetric = any(
-        word in span or word in tail
+        word in span or word in tail or word in obstetric_head
         for word in (
             "剖宫产", "剖腹产", "产妇", "产后", "孕妇", "孕期", "产褥",
         )
@@ -1969,12 +1972,18 @@ def _non_pregnancy_bleeding_site(
             r"(?:手指头|手指|手上|手部|手背|手腕|手臂|手心|手掌|"
             r"胳膊|大腿|小腿|腿部|腿上|膝盖|脚上|脚部|脚背|脚踝|"
             r"脚跟|脚心|脚趾头|脚趾)"
+            # 第193轮复核 [R1]：大腿根部/大腿之间/小腿缝等会阴腹股沟
+            # 委婉描述不是四肢伤情
+            r"(?!之|间|中|根|缝)"
             r"[^，。；;]{0,3}(?:出血|流血|伤口|割|切|划|破|伤)"
             r"|(?:手|脚|腿)(?:出血|流血|伤口|破了|受伤|伤了)"
             # 复核 [5]：裸单字仍允许受控短间隔伤情动词（手割伤/手不小
             # 心划伤/腿磕破），同时排除手术/手机/腿软等非肢体复合词
+            # 第193轮 [3]：裸「腿」后排除之间/间/中/根/缝等会阴委婉描述
+            # （两腿之间出血/腿间流血/腿根部出血），否则阴道出血被当成
+            # 四肢伤情排除，产后出血漏报
             r"|(?:手|脚|腿)(?!术|机|段|续|法|艺|套|表|环|软|麻|疼|痛|"
-            r"酸|抽筋)[^，。；;]{0,3}(?:出血|流血|伤口|割伤|划伤|砍伤|"
+            r"酸|抽筋|之|间|中|根|缝)[^，。；;]{0,3}(?:出血|流血|伤口|割伤|划伤|砍伤|"
             r"擦伤|摔伤|磕伤|碰伤|烫伤|扭伤|崴伤|砸伤|扎伤|刺伤|咬伤|"
             r"夹伤|压伤|挫伤|割破|划破|切破|磕破|摔破|磨破|扎破|"
             r"割到|切到|划到|受伤|伤了)"
@@ -2692,6 +2701,47 @@ _ENUM_MODIFIER_FOLLOW_LEADS = (
 )
 
 
+#: 第193轮 [7]：这些前导词既能修饰原短语，也能修饰下一分句的新症状
+#: （无发热、胸痛，反复咳嗽三天）：后接新症状词时按新分句处理，不能
+#: 跨逗号当成前一被否定症状的阳性修饰
+_ENUM_MODIFIER_NEW_SYMPTOM_LEADS = (
+    "明显", "严重", "剧烈", "反复", "频繁", "经常", "总是", "老是",
+    "偶发", "偶尔", "偶感", "偶见", "阵发", "间或", "间发",
+    "好几次", "多次", "持续", "一直",
+)
+_ENUM_NEW_SYMPTOM_TERMS = (
+    "咳嗽", "咳痰", "咯血", "咳血", "发烧", "发热", "低烧", "高烧",
+    "腹泻", "拉肚子", "呕吐", "恶心", "腹痛", "肚子痛", "肚子疼",
+    "头疼", "头痛", "头晕", "眩晕", "胸闷", "气短", "呼吸困难",
+    "喘息", "气喘", "心悸", "心慌", "水肿", "浮肿", "皮疹", "疹子",
+    "瘙痒", "盗汗", "乏力", "疲劳", "抽搐", "惊厥", "麻木",
+    "发麻", "咽痛", "嗓子疼", "鼻塞", "流鼻涕", "打喷嚏",
+    # 第193轮复核 [R1]：泛称「疼痛」指向前一被否定症状本身
+    # （持续疼痛两小时/剧烈疼痛），不是下一分句的新症状
+    "胸痛", "背痛", "腰痛", "关节痛", "肌肉痛", "抽筋", "打嗝",
+    "反酸", "烧心", "便秘", "便血", "尿频", "尿痛", "血尿", "晕倒",
+)
+#: 第193轮 [5]：枚举否定后以疼痛谓语开头的续句（疼了三天/疼得直冒汗/
+#: 一直疼/持续疼）同样是阳性病程，不能当作空后缀继续否定
+_ENUM_PAIN_CONTINUATION_RE = re.compile(
+    r"(?:一直|持续|还|还是|仍然|仍|现在|目前|正在|在|很|特别|非常|"
+    r"有点|有些|好|太)?(?:在)?(?:疼|痛)"
+    r"(?=$|了|得|的|着|起来|呢|啊|呀|很|厉害|难忍|受不了|不止|不停|"
+    r"不断|直冒汗|冒汗|打滚|死了|极了|[0-9一二两三四五六七八九十半几])"
+)
+_ENUM_PAIN_POSITIVE_RE = re.compile(
+    r"(?:一直|持续|还|还是|仍然|仍|现在|目前|正在|在)\s*(?:在)?\s*"
+    r"(?:疼|痛)"
+    # 第193轮复核 [R5]：裸「疼/痛」必须位于后缀开头/标点或程度副词之后，
+    # 不能把「和腹痛/牙痛」的构词尾字当成阳性疼痛谓语
+    r"|(?:(?:^|(?<=[，。；,.!?！？\s])|(?<=[很太特别好都非常有点些都还也仍更最挺]))"
+    r"(?:疼|痛)\s*(?:了|得|着|起来|呢|死了|极了|厉害|难忍|受不了|"
+    r"不止|不停|不断|直冒汗|打滚))"
+    r"|(?:(?:^|(?<=[，。；,.!?！？\s])|(?<=[很太特别好都非常有点些还也仍更最挺]))"
+    r"(?:疼|痛)(?=$|[，。；,.!?！？\s]))"
+)
+
+
 def _enum_modifier_continuation(rest: str) -> bool:
     """跨过顿号/逗号后的片段是否是紧邻的阳性修饰短语。"""
     text = str(rest or "").lstrip()
@@ -2701,7 +2751,21 @@ def _enum_modifier_continuation(rest: str) -> bool:
         if text.startswith(prefix):
             text = text[len(prefix):].lstrip()
             break
-    if text.startswith(_ENUM_MODIFIER_FOLLOW_LEADS):
+    if _ENUM_PAIN_CONTINUATION_RE.match(text):
+        return True
+    matched_lead = None
+    for lead in _ENUM_MODIFIER_FOLLOW_LEADS:
+        if text.startswith(lead):
+            matched_lead = lead
+            break
+    if matched_lead is not None:
+        if matched_lead in _ENUM_MODIFIER_NEW_SYMPTOM_LEADS:
+            # 第193轮 [7]：前导词后紧跟新症状（反复咳嗽三天/阵发性咳嗽），
+            # 是下一分句而非本短语的修饰
+            remainder = text[len(matched_lead):].lstrip()
+            remainder = re.sub(r"^(?:性|的|地)", "", remainder)
+            if remainder.startswith(_ENUM_NEW_SYMPTOM_TERMS):
+                return False
         return True
     return _POST_DURATION_RE.match(text) is not None
 
@@ -2758,6 +2822,10 @@ def _post_modifier_positive(suffix: str) -> bool:
             ):
                 continue
             return True
+    # 第193轮 [5]：疼痛谓语+时长/程度/持续修饰（疼了三天/疼得直冒汗/
+    # 一直疼/持续疼）是阳性病程，不能继续按枚举否定吞掉
+    if _ENUM_PAIN_POSITIVE_RE.search(suffix) is not None:
+        return True
     if _POST_DURATION_RE.search(suffix) is not None:
         return True
     return _POST_QUANTITY_RE.search(suffix) is not None
@@ -3385,6 +3453,28 @@ _URGENT_HELP_RE = re.compile(
 )
 
 
+_URGENT_HELP_NEGATED_PREFIX_RE = re.compile(
+    # 第193轮复核 [R2]：裸「别」需排除「特别/分别/区别…」构词尾字
+    r"(?:不|不用|不必|无需|无须|没必要|用不着|不需要|"
+    r"(?<![特分区别级类性识离告送辨个])别)\s*$"
+)
+
+
+def _urgent_help_positive(text: str) -> bool:
+    """第193轮 [1]：文本是否含未被前置否定的求助语。
+
+    「问一下咯血需要去医院吗」是明确求助；「科普一下咯血不需要去医院吗」
+    中「需要去医院吗」被「不」否定，不算求助。
+    """
+    source = str(text or "")
+    for match in _URGENT_HELP_RE.finditer(source):
+        before = source[max(0, match.start() - 5):match.start()]
+        if _URGENT_HELP_NEGATED_PREFIX_RE.search(before):
+            continue
+        return True
+    return False
+
+
 def _pregnancy_term_positive(text: str, term: str) -> bool:
     """妊娠词是否以当前（非既往）语义出现；预产期也可能是往年。"""
     text = str(text or "")
@@ -3702,10 +3792,10 @@ def _definition_rest_keeps_patient(
             )
             and _is_red_flag_text(text)
         )
-        or re.search(
-            r"(?:怎么办|怎么处理|如何处理|该怎[么样]办|"
-            r"要不要紧|严重吗)", text
-        ) is not None
+        # 第193轮 [1]：与全局求助语 _URGENT_HELP_RE 同口径（需要去医院吗/
+        # 要不要去急诊/要叫救护车等），之前的窄正则漏掉「需要去医院吗」
+        # 等求助，导致「问一下咯血需要去医院吗」整句被当科普丢弃
+        or _urgent_help_positive(text)
         or any(
             word in text
             for word in (
@@ -3811,10 +3901,7 @@ def _clean_complaint_clause(
             # 真实主诉描述（解释一下抽搐怎么办、突发胸痛是什么病、
             # 抽搐吐白沫是什么病）；纯术语问句（介绍一下呼吸困难、
             # 什么是持续性胸痛）仍按科普丢弃
-            or re.search(
-                r"(?:怎么办|怎么处理|如何处理|该怎[么样]办|"
-                r"要不要紧|严重吗)", rest
-            ) is not None
+            or _urgent_help_positive(rest)
             or any(
                 word in rest
                 for word in (
@@ -6603,9 +6690,63 @@ _EN_ACTIVE_NEGATION_RE = re.compile(
     r"|no longer\s+(?:taking|take|on|using|use)\s*$"
     r"|not\s+on\s*$"
     r"|(?:have|has|had)(?:\s+not|\s*n't)\s+"
-    r"(?:been\s+(?:taking|using)|taken|used)\s*$",
+    r"(?:been\s+(?:taking|using)|taken|used)\s*$"
+    # 第193轮 [14]：never took/taken/used 与 used to take/use 同样是否认
+    # 当前用药（与 medication_safety._NEGATED_USE_PREFIX_EN 同口径）；
+    # never 与动词之间只允许无动作副词，避免把 never forget to take 误判
+    # 第193轮复核 [R3]：加词边界，避免 Whenever 中的 never 被当成否定
+    r"|\b(?:never|not\s+ever)\s+(?:(?:really|actually|even|ever|once)\s+){0,2}"
+    r"(?:took|taken|take|taking|used|use|using|been\s+on|had)\s*$"
+    r"|\bused\s+to\s+(?:take|taking|use|using)\s*$",
     re.I,
 )
+#: 第193轮 [14]：英文远期既往用药（took warfarin last year / a year ago）
+#: 需配合过去式动词前缀才算既往，与 medication_safety 的英文既往口径一致
+_EN_PAST_USE_VERB_PREFIX_RE = re.compile(
+    r"\b(?:took|taken|used|was\s+on|were\s+on)\s+"
+    r"(?:my\s+|the\s+)?(?:last\s+)?\s*$",
+    re.I,
+)
+_EN_PAST_USE_SUFFIX_RE = re.compile(
+    r"^\s*(?:last\s+(?:year|month)|"
+    r"(?:(?:a|one|two|three|\d+|a\s+few|few|several)\s+"
+    r"(?:years?|months?)|years?|months?)\s+ago)\b",
+    re.I,
+)
+#: 第193轮复核 [R2]：never + 现在时习惯句带条件从句（never take
+#: warfarin without food/unless…）预设正在用药，不是否认
+_EN_NEVER_HABIT_PREFIX_RE = re.compile(
+    r"\b(?:never|not\s+ever)\s+(?:(?:really|actually|even|ever|once)\s+){0,2}"
+    r"(?:take|taking|use|using)\s*$",
+    re.I,
+)
+_EN_NEVER_HABIT_CONDITION_RE = re.compile(
+    r"^\s*(?:without|unless|when|whenever|if|except|before|after|"
+    r"on\s+an\s+empty\s+stomach)\b",
+    re.I,
+)
+
+
+def _english_current_use_after_past(window: str) -> bool:
+    """第193轮复核 [R3][R4]：英文否认/既往后是否明确续用本药。
+
+    只认与本药绑定的续用线索（still take it / still taking <本药> /
+    take it now|daily）；裸 daily/every day 与对他药的续用
+    （but I still take metformin）不算，避免绕过否认用药守卫。
+    """
+    text = str(window or "")
+    if not text:
+        return False
+    if _english_still_names_self(text):
+        return True
+    return re.search(
+        r"\b(?:currently|now)\s+(?:taking|using|on)\s+it\b"
+        r"|\b(?:take|takes|taking|use|uses|using)\s+it\s+"
+        r"(?:now|daily|every\s*day|regularly)\b"
+        r"|\bi\s*(?:'m|am)\s+on\s+it\s+now\b",
+        text,
+        re.I,
+    ) is not None
 _ENGLISH_NO_LONGER_RE = re.compile(
     r"\b(?:no\s+longer\s+(?:taking|take|on|using|use)"
     r"|not\s+(?:on|taking|take|using))\b",
@@ -7375,6 +7516,8 @@ _RESTART_TEXT_RE = re.compile(
     r"重新吃|重新服用|重新用|恢复服用|恢复吃"
     r"|又开始吃|又开始服|再次服用|继续服用|继续吃|还在吃|还在服用"
     r"|仍在吃|仍在服用|仍然服用|还在用|仍在用|继续用|还用|仍用"
+    # 第193轮 [2] 同步：「还在服药/仍在服药/继续服药」与服用同口径
+    r"|还在服药|仍在服药|仍然服药|继续服药|还服药|仍服药"
     r"|仍然用|一直在用|仍在使用|继续使用|还在使用"
     r"|还吃|还服用|仍吃|没停过|没间断过|未停过|从未停过|从没停过"
     r"|一直没停|吃到现在|用到现在|吃到今天|用到今天"
@@ -7384,11 +7527,11 @@ _RESTART_TEXT_RE = re.compile(
     # 「现在吃着/目前用着」持续体同样是续用（第一百零二轮 [7][13]）
     r"|(?:现在|目前|当前)在(?:"
     r"吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
-    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|用)"
+    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|服药|用)"
     r"|正在(?:"
     r"吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
-    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|用)"
-    r"|(?:现在|目前|当前)(?:吃着|用着|服用着|口服着)"
+    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|服药|用)"
+    r"|(?:现在|目前|当前)(?:吃着|用着|服用着|口服着|服药着)"
     # 口语「又吃了/又服用了」同样是重启；排除吃饭/吃东西
     r"|又吃了(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
     r"零|点|些|口|(?:两|几|一|半)[口块碗])"
@@ -7435,7 +7578,7 @@ _RESTART_TEXT_RE = re.compile(
     # 轮 [1]）：宾语归属仍由 _restart_names_other_medication 校验
     r"|(?:现在|目前|当前|如今)(?:也|都|又)?(?:在|还)?"
     r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面)"
-    r"|服用|口服|用)(?:着|呢)?"
+    r"|服用|口服|服药|用)(?:着|呢)?"
     # 「孩子出生后吃上了」「生完孩子后又吃上了」：产后时间从句后
     # 省略主语的续用（第一百一十八轮 [5]）
     r"|(?:出生后|出生以后|生完|生了|生下|满月|产后)"
@@ -7463,6 +7606,8 @@ _RESTART_OBJECT_RE = re.compile(
     r"重新吃|重新服用|重新用|恢复服用|恢复吃"
     r"|又开始吃|又开始服|再次服用|继续服用|继续吃|还在吃|还在服用"
     r"|仍在吃|仍在服用|仍然服用|还在用|仍在用|继续用|还用|仍用"
+    # 第193轮 [2] 同步：「还在服药/仍在服药/继续服药」与服用同口径
+    r"|还在服药|仍在服药|仍然服药|继续服药|还服药|仍服药"
     r"|仍然用|一直在用|仍在使用|继续使用|还在使用"
     r"|还吃|还服用|仍吃|没停过|没间断过|未停过|从未停过|从没停过"
     r"|一直没停|吃到现在|用到现在|吃到今天|用到今天"
@@ -7473,10 +7618,10 @@ _RESTART_OBJECT_RE = re.compile(
     # 用于他药归属，换药后不能复活既往药（第一百零二轮 [7][13]）
     r"|(?:现在|目前|当前)在(?:"
     r"吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
-    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|用)"
+    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|服药|用)"
     r"|正在(?:"
     r"吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
-    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|用)"
+    r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|服药|用)"
     r"|(?:现在|最近|目前|当前)(?:吃着|用着|服用着|口服着)"
     # 最近在吃/现在吃上了：宾语同样参与他药归属（第一百零四轮 [1]）；
     # 「吃上」分支必须在前，否则宾语会从「上了…」开始截取
@@ -7487,7 +7632,7 @@ _RESTART_OBJECT_RE = re.compile(
     r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|服|用)"
     r"|(?:现在|目前|当前|如今)(?:也|都|又)?(?:在|还)?"
     r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面)"
-    r"|服用|口服|用)(?:着|呢)?"
+    r"|服用|口服|服药|用)(?:着|呢)?"
     r"|(?:出生后|出生以后|生完|生了|生下|满月|产后)"
     r"[^，。；不没未别]{0,6}(?:又|也|才|就)?"
     r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
@@ -7803,7 +7948,7 @@ _CONTINUATION_AFTER_PAST = re.compile(
     # 同样是当前续用；变更词本身可充当动词（第八十八轮）
     r"|(?:现在|目前|当前|如今)(?:也|都|又)?(?:在|还)?"
     r"(?:吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面)"
-    r"|服用|口服|用)(?:着|呢)?"
+    r"|服用|口服|服药|用)(?:着|呢)?"
     r"|(?:现在|目前|如今)(?:每天|每日|仍|还)?\s*"
     r"(?:(?:改吃|改成|改为|改服|换吃|换成|换为|换服|调到|调成|加到|增加到|"
     r"减到)\s*)?"
@@ -7912,6 +8057,7 @@ def _active_term_mention(text: str, term: str) -> bool:
         # 「华法林以前吃过，现在还在吃/每天吃」：药名之后的续用/持续
         # 用药分句说明仍是当前用药，不能被「以前吃过」判为既往
         continuation_window = text[start:start + len(term) + 40]
+        after_term_window = text[start + len(term):start + len(term) + 40]
         continuation = bool(
             _RESTART_TEXT_RE.search(continuation_window)
             or _CONTINUATION_AFTER_PAST.search(continuation_window)
@@ -7964,7 +8110,29 @@ def _active_term_mention(text: str, term: str) -> bool:
                     )
                 )
                 or _MED_USE_NEGATION_RE.search(prefix) is not None
-                or _EN_ACTIVE_NEGATION_RE.search(prefix) is not None
+                # 第193轮复核 [R3][R4]：英文否认/既往后同句出现绑定本药的
+                # 明确续用（still take it now / still on it）仍按当前用药；
+                # 对他药/裸 daily 的续用不算
+                or (
+                    _EN_ACTIVE_NEGATION_RE.search(prefix) is not None
+                    and not _english_current_use_after_past(
+                        continuation_window
+                    )
+                    and not (
+                        _EN_NEVER_HABIT_PREFIX_RE.search(prefix) is not None
+                        and _EN_NEVER_HABIT_CONDITION_RE.search(
+                            after_term_window
+                        ) is not None
+                    )
+                )
+                # 第193轮 [14]：took warfarin last year / a year ago
+                or (
+                    _EN_PAST_USE_VERB_PREFIX_RE.search(prefix) is not None
+                    and _EN_PAST_USE_SUFFIX_RE.search(suffix) is not None
+                    and not _english_current_use_after_past(
+                        continuation_window
+                    )
+                )
                 or _MED_USE_STOP_SUFFIX_RE.search(suffix) is not None
                 or _MED_USE_PAST_SUFFIX_RE.search(suffix) is not None
             )

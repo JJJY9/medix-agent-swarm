@@ -3350,7 +3350,20 @@ function makeFailureRetry(wrap, retry, label = '重试本次会诊') {
     }
     retry.askTurn?.remove();
     wrap.remove();
-    if (pendingSessionReset) {
+    // 第193轮 [4]：无会话失败卡在切换档案后（applySelectedProfile 的
+    // 无会话分支不清线程也不置 pendingSessionReset）直接重试会把旧患者
+    // 主诉按新档案上下文发送并落库；点击时按别名归一比较失败卡档案与
+    // 当前档案，不一致按档案已切换拒绝
+    const retryProfileName = resolveProfileAliasName(
+      String(retry.profile || '')
+    );
+    const currentRetryProfile = resolveProfileAliasName(
+      String(activeProfileName || readStoredProfile() || '')
+    );
+    if (
+      pendingSessionReset
+      || retryProfileName !== currentRetryProfile
+    ) {
       // 档案已切换：旧患者的问题不能按新档案自动重发
       restoreComposer(retry.question);
       preserveDraftProfile(retry.profile, retry.question);
@@ -22392,57 +22405,63 @@ async function send(question, composerSubmit = false) {
     // restoreComposer 的 saveDraft 会用当前档案重写草稿归属：
     // 必须像其它接管分支一样把提交时的档案写回，否则跨档案
     // 守卫在下次回车时被绕过（第一百四十六轮 [9]）
-    restoreComposer(question);
-    preserveDraftProfile(submittedProfileSnapshot, question);
-    try {
-      // 立即落盘（saveDraft 有 200ms 防抖）：打开中的会话若在防抖
-      // 到期前落定，settleDraftForSession 会按属主暂存而不是把
-      // 无归属草稿连同输入一起清空（第一百四十七轮 [9]）
-      safeSessionSet(DRAFT_KEY, els.input.value || question);
-      safeSessionSet(
-        DRAFT_OWNER_KEY,
-        pendingSessionReset ? '' : (sessionId || '')
-      );
-      if (sessionOpenInFlight) {
-        // 第190轮 [14]：打开期间已有未归属标记时，早退覆写必须保留
-        // unassigned，否则目标无档案时哨兵永不清除
-        let keepMarkerUnassigned = (
-          String(submittedProfileSnapshot || '')
-            === UNASSIGNED_DRAFT_PROFILE
-        );
-        try {
-          const prevReadMarker = safeSessionGet(INFLIGHT_READ_DRAFT_KEY);
-          if (prevReadMarker) {
-            const parsedPrevMarker = JSON.parse(prevReadMarker);
-            if (
-              parsedPrevMarker
-              && String(parsedPrevMarker.target || '')
-                === String(openSessionTarget || '')
-              && parsedPrevMarker.unassigned
-            ) {
-              keepMarkerUnassigned = true;
-            }
-          }
-        } catch {
-          // 隐私模式忽略
-        }
-        const readMarkerPayload = {
-          target: openSessionTarget || '',
-          text: els.input.value,
-        };
-        if (keepMarkerUnassigned) readMarkerPayload.unassigned = true;
+    // 第193轮 [17]：只有手工提交（submit 已预清空输入框）才需要恢复
+    // 文本；程序化发送（常用主诉/再次会诊）被拒绝时不得改写输入框
+    // 与草稿，否则固定问题会拼进用户正在编辑的草稿并被误发
+    if (composerSubmit) {
+      restoreComposer(question);
+      preserveDraftProfile(submittedProfileSnapshot, question);
+      try {
+        // 立即落盘（saveDraft 有 200ms 防抖）：打开中的会话若在防抖
+        // 到期前落定，settleDraftForSession 会按属主暂存而不是把
+        // 无归属草稿连同输入一起清空（第一百四十七轮 [9]）
+        safeSessionSet(DRAFT_KEY, els.input.value || question);
         safeSessionSet(
-          INFLIGHT_READ_DRAFT_KEY,
-          JSON.stringify(readMarkerPayload)
+          DRAFT_OWNER_KEY,
+          pendingSessionReset ? '' : (sessionId || '')
         );
+        if (sessionOpenInFlight) {
+          // 第190轮 [14]：打开期间已有未归属标记时，早退覆写必须保留
+          // unassigned，否则目标无档案时哨兵永不清除
+          let keepMarkerUnassigned = (
+            String(submittedProfileSnapshot || '')
+              === UNASSIGNED_DRAFT_PROFILE
+          );
+          try {
+            const prevReadMarker = safeSessionGet(INFLIGHT_READ_DRAFT_KEY);
+            if (prevReadMarker) {
+              const parsedPrevMarker = JSON.parse(prevReadMarker);
+              if (
+                parsedPrevMarker
+                && String(parsedPrevMarker.target || '')
+                  === String(openSessionTarget || '')
+                && parsedPrevMarker.unassigned
+              ) {
+                keepMarkerUnassigned = true;
+              }
+            }
+          } catch {
+            // 隐私模式忽略
+          }
+          const readMarkerPayload = {
+            target: openSessionTarget || '',
+            text: els.input.value,
+          };
+          if (keepMarkerUnassigned) readMarkerPayload.unassigned = true;
+          safeSessionSet(
+            INFLIGHT_READ_DRAFT_KEY,
+            JSON.stringify(readMarkerPayload)
+          );
+        }
+      } catch {
+        // 隐私模式忽略
       }
-    } catch {
-      // 隐私模式忽略
+      // restoreComposer 的 200ms 防抖会在目标会话落定后把草稿
+      // 属主写回旧会话；本分支已同步落盘，取消该定时器
+      // （第一百七十轮 [16]）。第193轮复核 [R6]：仅手工提交分支
+      // 有同步落盘，程序化发送被拒不能取消用户未落盘的草稿防抖
+      clearTimeout(draftTimer);
     }
-    // restoreComposer 的 200ms 防抖会在目标会话落定后把草稿
-    // 属主写回旧会话；本分支已同步落盘，取消该定时器
-    // （第一百七十轮 [16]）
-    clearTimeout(draftTimer);
     pendingComposerProfile = null;
     window.alert(
       sessionOpenInFlight
@@ -22836,6 +22855,16 @@ async function send(question, composerSubmit = false) {
         els.empty.hidden = false;
       }
       preserveDraftProfile(sendProfile, question);
+      // 第193轮 [15]：深链恢复失败/被接管时同样登记在途恢复来源：
+      // 用户整体替换草稿后输入监听器才能按归属清除在途记录，刷新不再
+      // 把已放弃的旧主诉拼回新草稿。第193轮复核 [R8]：归属取分支结束
+      // 时的当前会话（会话已删除时 detach 已把记录归属改写为空串）
+      inflightRestoredText = question;
+      inflightRestoredOwnerSession = String(sessionId || '');
+      inflightRestoredBaseline = 0;
+      if (inflightRestoredKeyName !== INFLIGHT_QUESTION_OTHER_KEY) {
+        inflightRestoredKeyName = INFLIGHT_QUESTION_KEY;
+      }
       if (!takenOver) {
         setVitals('warn', '会诊记录尚未打开，请稍后重试');
       }
@@ -22891,6 +22920,15 @@ async function send(question, composerSubmit = false) {
       detachInflightOwnerForDeletedSession();
       persistDeletedTakeoverDraft();
       preserveDraftProfile(sendProfile, restoredText);
+      // 第193轮 [15]：首屏恢复被接管时同样登记在途恢复来源（归属取
+      // 接管后的当前会话，与 detach 改写后的在途记录一致），替换草稿后
+      // 输入监听器才能清理在途记录
+      inflightRestoredText = question;
+      inflightRestoredOwnerSession = String(sessionId || '');
+      inflightRestoredBaseline = 0;
+      if (inflightRestoredKeyName !== INFLIGHT_QUESTION_OTHER_KEY) {
+        inflightRestoredKeyName = INFLIGHT_QUESTION_KEY;
+      }
       autoGrow();
       setVitals('warn', '会话已切换，刚才的主诉未提交，请确认后重新发送');
       return;
@@ -24135,6 +24173,9 @@ async function resolveRenamedActiveProfile() {
       // 会按旧名判定「档案已不存在」并拦截或丢弃
       updateInflightQuestionProfile(name, data.name);
       updateDraftProfile(name, data.name);
+      // 第193轮复核 [R10]：跨标签页改名同样登记别名映射，失败卡重试的
+      // 档案一致性比较与保留草稿档案时旧名才能归一到新名
+      profileAliasPairs[String(name)] = String(data.name);
       if (
         name === stored
         && openSessionSeq === resolveNavSeq
@@ -28489,6 +28530,15 @@ els.starters.addEventListener('click', (e) => {
     // 深链预恢复中：常用主诉不能绕过发送锁挤掉正在恢复的问题
     // 第180轮 [13]：重试对账在途期间同样拦截
     setVitals('warn', '正在打开会诊记录，请稍候');
+    return;
+  }
+  if (busy || sessionOpenInFlight) {
+    // 第193轮 [17]：会诊进行中/历史会话打开在途时直接拒绝，不能进入
+    // send 的早退分支把固定常用问题写进输入框并与用户草稿拼接
+    setVitals(
+      'warn',
+      sessionOpenInFlight ? '正在打开会诊记录，请稍候' : '会诊进行中'
+    );
     return;
   }
   if (
