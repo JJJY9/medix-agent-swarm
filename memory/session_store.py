@@ -310,6 +310,49 @@ def _auto_reminder_like(raw: Any) -> bool:
     )
 
 
+#: 第194轮复核 [R7][R10]：API「提醒」按钮生成的系统提醒备注以预约时间
+#: 「YYYY-MM-DD HH:MM」开头
+_API_APPOINTMENT_REMINDER_NOTE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}"
+)
+
+
+def _system_followup_reminder(raw: Any) -> bool:
+    """第194轮复核 [R7][R10]：严格口径的系统自动复诊/就诊提醒。
+
+    - 备注以「复诊/就诊」开头且匹配计划日（删除墓碑与后备扫描共用）；
+    - 或 API「提醒」按钮生成：标题「就诊：/复诊：…」且备注以预约时间
+      「YYYY-MM-DD HH:MM」开头。
+    手工标题/备注（「复诊：带医保卡」「复诊时带医保卡」）不算。
+    """
+    if not isinstance(raw, dict):
+        return False
+    title = str(raw.get("title") or "").strip()
+    note = str(raw.get("note") or "").strip()
+    if (
+        # 第194轮复核 [S5]：系统提醒标题必须是「复诊：/就诊：…」或旧版
+        # 裸标题；标题明显是手工文案（「带医保卡」）时即使备注写成
+        # 「复诊」或「复诊 日期」也不算系统提醒
+        (
+            title.startswith(("复诊：", "就诊："))
+            or title in ("复诊", "就诊")
+        )
+        and re.match(r"^(?:复诊|就诊)(?:\s|$|\d{4}-)", note) is not None
+        and (
+            _AUTO_REMINDER_PLAN_RE.match(note) is not None
+            # 旧版系统提醒的裸备注「复诊/就诊」
+            or note in ("复诊", "就诊")
+        )
+    ):
+        return True
+    if (
+        title.startswith(("就诊：", "复诊："))
+        and _API_APPOINTMENT_REMINDER_NOTE_RE.match(note) is not None
+    ):
+        return True
+    return False
+
+
 def _reschedule_tomb_decision(resched_raw: Any, current_day: Any):
     """解析改期状态并判定墓碑是否属于旧计划（第181轮 [10][11][17]）。
 
@@ -3999,6 +4042,77 @@ class SessionStore:
             ).fetchone()
         return row is not None
 
+    def deleted_profile_message_cutoff(
+        self, session_id: str
+    ) -> Optional[str]:
+        """第194轮 [17]：删档后被续聊的会话返回删除前消息的截止时间。
+
+        返回 None 表示该会话不属于「已删档档案 + 续聊活跃」形态，
+        调用方无需过滤；否则只应返回 created_at >= 截止时间的消息
+        （与 _deleted_live_message_clause 同口径：侧车缺失时回退
+        会话 updated_at/created_at，空串表示不过滤）。
+        """
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tags, created_at, updated_at FROM sessions"
+                " WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            tags = _parse_tags(row["tags"])
+            if DELETED_PROFILE_SESSION_TAG not in tags:
+                return None
+            if DELETED_PROFILE_SESSION_ACTIVE_TAG not in tags:
+                return None
+            cutoff_row = self._conn.execute(
+                "SELECT value FROM app_state WHERE key = ?",
+                (f"deleted_live_at:{session_id}",),
+            ).fetchone()
+            cutoff = str(
+                cutoff_row["value"] if cutoff_row is not None else ""
+            ).strip()
+            if not cutoff:
+                # 与 _deleted_live_message_clause / 第187轮 fail-closed 契约
+                # 一致：侧车缺失（旧备份）时以会话更新时间作为回退截止
+                cutoff = str(
+                    row["updated_at"] or row["created_at"] or ""
+                ).strip()
+            return cutoff
+
+    def deleted_profile_restore_cutoff(
+        self, session_id: str
+    ) -> Optional[str]:
+        """第194轮复核 [R4]：模型上下文恢复用的删档截止时间。
+
+        返回 None 表示普通会话；删档续聊会话返回 deleted_live_at 截止
+        时间；已删档但尚未续聊（尚无活跃标记/侧车）的会话，库内消息
+        全部属于已删档案，返回晚于任何消息的哨兵值（过滤后不恢复任何
+        历史消息）。
+        """
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tags FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            tags = _parse_tags(row["tags"])
+            if DELETED_PROFILE_SESSION_TAG not in tags:
+                return None
+            if DELETED_PROFILE_SESSION_ACTIVE_TAG not in tags:
+                return "9999-12-31T23:59:59"
+        cutoff = self.deleted_profile_message_cutoff(session_id)
+        if cutoff is None:
+            return "9999-12-31T23:59:59"
+        return cutoff
+
     def set_app_state(self, key: str, value: str) -> None:
         """持久化安装级状态（如「曾启用过长期记忆」）。"""
         name = str(key or "").strip()[:80]
@@ -4960,10 +5074,26 @@ class SessionStore:
                 # 第186轮 [7]：已删档会话以未指定档案继续提问（或改绑
                 # 被拒）时，新问答不能继承删除标记而从家庭/未指定统计
                 # 消失：打上活跃标记让本会话重新计入统计
-                if DELETED_PROFILE_SESSION_ACTIVE_TAG not in existing_tags:
-                    active_tags = existing_tags + [
-                        DELETED_PROFILE_SESSION_ACTIVE_TAG
+                # 第194轮 [20]：旧版本留下的删档会话可能仍带删除前的
+                # 用户健康标签；续聊打活跃标记时只保留内部标记，
+                # 不能再把这些标签暴露到未指定视图/标签统计。
+                # 第194轮复核 [R9]：有清洗标记（新版本 delete_profile 或
+                # 首次续聊写入）后，用户标签视为续聊后主动新增并保留
+                tags_marker_key = f"deleted_tags_reset:{session_id}"
+                tags_marker_row = self._conn.execute(
+                    "SELECT 1 FROM app_state WHERE key = ?",
+                    (tags_marker_key,),
+                ).fetchone()
+                if tags_marker_row is None:
+                    active_tags = [
+                        tag for tag in existing_tags
+                        if str(tag) in _INTERNAL_SESSION_TAGS
                     ]
+                else:
+                    active_tags = list(existing_tags)
+                if DELETED_PROFILE_SESSION_ACTIVE_TAG not in active_tags:
+                    active_tags.append(DELETED_PROFILE_SESSION_ACTIVE_TAG)
+                if active_tags != existing_tags:
                     self._conn.execute(
                         "UPDATE sessions SET tags = ? WHERE id = ?",
                         (
@@ -4973,6 +5103,12 @@ class SessionStore:
                             ),
                             session_id,
                         ),
+                    )
+                if tags_marker_row is None:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO app_state(key, value)"
+                        " VALUES (?, ?)",
+                        (tags_marker_key, "1"),
                     )
                 # 第186轮复核 [6]：记录首次删除后继续提问的时间，
                 # 统计查询只纳入此刻之后的消息/元数据
@@ -6668,6 +6804,12 @@ class SessionStore:
                 "SELECT key, value FROM app_state"
                 " WHERE key LIKE 'deleted_live_at:%'"
             ).fetchall()
+            # 第194轮复核 [R9]：删档会话标签已清洗标记随备份往返，
+            # 导入端据此区分旧备份遗留标签与续聊后新增标签
+            deleted_tags_rows = self._conn.execute(
+                "SELECT key FROM app_state"
+                " WHERE key LIKE 'deleted_tags_reset:%'"
+            ).fetchall()
             profile_deletion_rows = self._conn.execute(
                 "SELECT profile_hash, deleted_at FROM profile_deletions"
                 " ORDER BY id"
@@ -6703,6 +6845,11 @@ class SessionStore:
             for row in deleted_live_rows
             if str(row["key"]).startswith("deleted_live_at:")
         }
+        deleted_tags_reset_ids = {
+            str(row["key"])[len("deleted_tags_reset:"):]
+            for row in deleted_tags_rows
+            if str(row["key"]).startswith("deleted_tags_reset:")
+        }
         for row in session_rows:
             item = dict(row)
             item["favorite"] = bool(item.get("favorite"))
@@ -6719,6 +6866,9 @@ class SessionStore:
             if live_at:
                 # 第187轮 [8][11][13]：删档续聊截止时间随会话往返
                 item["deleted_live_at"] = live_at
+            if str(item.get("id") or "") in deleted_tags_reset_ids:
+                # 第194轮复核 [R9]：标签已清洗标记随备份导出
+                item["deleted_tags_reset"] = True
             exported.append({
                 **item,
                 "messages": messages_by_session.get(item["id"], []),
@@ -6848,6 +6998,14 @@ class SessionStore:
         )
         if not row_profile and scope_profile:
             row_profile = str(match_where[1][0])
+        #: 第194轮 [3]：该表/该行按档案分区（profile="" 是合法档案域，
+        #: 不是「未知档案」）；跨档案守卫不能因空档案被 truthiness 跳过
+        profile_column_scoped = bool(
+            columns and columns[0] == "profile"
+        ) or (
+            match_where is not None
+            and str(match_where[0]).strip().lower().startswith("profile")
+        )
         if (
             raw_id <= 0
             and (backup_tails or backup_contents)
@@ -7745,7 +7903,9 @@ class SessionStore:
             current_profile = str(row_profile or "")
             if not current_profile and columns and columns[0] == "profile":
                 current_profile = str(values[0])
-            if not current_profile:
+            if not current_profile and not profile_column_scoped:
+                # 第194轮 [3]：空档案是有效档案域，按档案分区的表照常
+                # 比较空档案与其他成员档案
                 return False
             if raw_id <= 0 or candidate not in backup_ids:
                 # 第185轮 [12]：主键漂移/无 id 备份时候选本地 id 不在
@@ -9635,23 +9795,6 @@ class SessionStore:
                     return False
             return True
 
-        def _candidate_same_profile(candidate: int) -> bool:
-            """候选是否仍属于当前备份行的档案。"""
-            if not row_profile:
-                return False
-            try:
-                row = self._conn.execute(
-                    f"SELECT profile FROM {table} WHERE id = ?",
-                    (candidate,),
-                ).fetchone()
-            except sqlite3.Error:
-                return False
-            if row is None:
-                return False
-            return _normalize_profile_name(
-                str(row["profile"] or "")
-            ) == _normalize_profile_name(row_profile)
-
         def _raw_signature_present(exclude: int) -> bool:
             """不含候选的行里是否已有与本行内容+尾字段完全一致的存活行。
 
@@ -9708,8 +9851,10 @@ class SessionStore:
 
             另一成员的同名同秒记录不是本行的存活版本：恢复备份时
             不能拿它顶替被删记录（第一百五十六轮 [6]）。
+            第194轮 [3]：空档案（profile=""）是有效档案域，只要该表
+            按档案分区就照常比较，不能直接放行。
             """
-            if not row_profile:
+            if not row_profile and not profile_column_scoped:
                 return True
             try:
                 row = self._conn.execute(
@@ -11699,7 +11844,9 @@ class SessionStore:
                     )
                 ):
                     expected_row_profile = str(match_where[1][0])
-                if claimable and expected_row_profile and (
+                if claimable and (
+                    expected_row_profile or profile_column_scoped
+                ) and (
                     _normalize_profile_name(str(row["profile"] or ""))
                     != _normalize_profile_name(expected_row_profile)
                 ):
@@ -12018,7 +12165,7 @@ class SessionStore:
                                 continue
                     candidate_profile = str(row["profile"] or "")
                     if (
-                        row_profile
+                        (row_profile or profile_column_scoped)
                         and candidate_profile != row_profile
                     ):
                         # 自动复诊预约属于原档案的就诊记录：跨档案的
@@ -12443,6 +12590,19 @@ class SessionStore:
                             # 另一条记录：按被删记录补回。被偏向的
                             # 兄弟备份行都另有本地存活行时不能据此
                             # 判歧义（第一百零一轮 [4]）
+                            # 第194轮复核 [R3]：空档案跨档案守卫过滤掉
+                            # 成员行后，本行来源侧车指向的已编辑存活行
+                            # 仍应优先认领，不能按歧义补插旧副本
+                            if raw_id != 0 and _row_raw_origin(
+                                sole
+                            ) != raw_id:
+                                origin_owned = (
+                                    _identity_group_origin_owned_edited()
+                                )
+                                if origin_owned is not None:
+                                    return _claim(
+                                        origin_owned, mark_moved=True
+                                    )
                             return _ambiguous()
                         if (
                             not _tail_matches(sole)
@@ -13792,6 +13952,19 @@ class SessionStore:
                 (*ordered, *extra),
             ).fetchall()
             soft = {int(row["id"]) for row in soft_rows}
+            if soft and any(
+                _candidate_origin_from_sibling(candidate)
+                for candidate in soft
+            ) and raw_id != 0 and any(
+                _row_raw_origin(candidate) == raw_id
+                for candidate in candidates
+            ):
+                # 第194轮 [10]：软字段命中的是兄弟备份行的存活行，而本行
+                # 自己的已编辑存活行就在候选池里（来源侧车指向本行）时，
+                # 优先按来源侧车认领本行存活行，不能被兄弟行顶替后补插
+                origin_owned = _identity_group_origin_owned_edited()
+                if origin_owned is not None:
+                    return _claim(origin_owned, mark_moved=True)
             if len(soft) > 1:
                 tail_exact = {
                     candidate for candidate in soft
@@ -13891,6 +14064,10 @@ class SessionStore:
                         and _candidate_edited(soft_sole)
                         and _candidate_diff_claimable(soft_sole)
                         and not _content_owned_by_other(soft_sole)
+                        # 第194轮 [10]：来源侧车指向同备份兄弟行（其它
+                        # 备份原始主键）的软字段命中行是那条记录的存活
+                        # 行，改标题/改挂后碰巧命中本行软字段也不能认领
+                        and not _candidate_origin_from_sibling(soft_sole)
                     ):
                         candidates = soft
                     else:
@@ -15317,12 +15494,23 @@ class SessionStore:
             tomb_deleted = str(tomb.get("deleted") or "").strip()[:40]
             tomb_plan = str(tomb.get("plan") or "").strip()[:40]
             if tomb_deleted:
-                cursor = self._conn.execute(
-                    "INSERT OR IGNORE INTO app_state(key, value)"
-                    " VALUES (?, ?)",
-                    (f"reminder_deleted_{int(local_appt_id)}", tomb_deleted),
-                )
-                if cursor.rowcount:
+                tomb_key = f"reminder_deleted_{int(local_appt_id)}"
+                existing_tomb = self._conn.execute(
+                    "SELECT value FROM app_state WHERE key = ?",
+                    (tomb_key,),
+                ).fetchone()
+                existing_deleted = str(
+                    existing_tomb["value"] if existing_tomb is not None else ""
+                ).strip()
+                # 第194轮 [11]：本机已有旧墓碑时不能用 INSERT OR IGNORE
+                # 整体丢弃备份墓碑；备份删除时间不早于本机即以备份为准
+                # 覆盖删除时间与计划日侧车，否则保留本机更新的墓碑
+                if not existing_deleted or tomb_deleted >= existing_deleted:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO app_state(key, value)"
+                        " VALUES (?, ?)",
+                        (tomb_key, tomb_deleted),
+                    )
                     if tomb_plan:
                         self._conn.execute(
                             "INSERT OR REPLACE INTO app_state(key, value)"
@@ -15663,6 +15851,21 @@ class SessionStore:
                 )
                 created_at = str(raw.get("created_at") or now)[:40]
                 updated_at = str(raw.get("updated_at") or created_at)[:40]
+                # 第194轮 [15]：会话 updated_at 不能早于其最后一条消息时间
+                # （旧备份缺/旧 updated_at 时回填为最晚消息时间，避免家庭
+                # 总览/健康提示把近期会诊计到旧日期）
+                latest_ts = _canonical_local_time(updated_at) or ""
+                latest_message_at = ""
+                for item in prepared:
+                    message_ts = str(item[3] or "")
+                    message_key = _canonical_local_time(message_ts) or ""
+                    if message_key and (
+                        not latest_ts or message_key > latest_ts
+                    ):
+                        latest_ts = message_key
+                        latest_message_at = message_ts
+                if latest_message_at:
+                    updated_at = latest_message_at[:40]
                 favorite = 1 if raw.get("favorite") in (1, True, "1") else 0
                 archived = 1 if raw.get("archived") in (1, True, "1") else 0
                 raw_tags_value = raw.get("tags") or []
@@ -15672,6 +15875,17 @@ class SessionStore:
                     and DELETED_PROFILE_SESSION_TAG not in tags
                 ):
                     tags.append(DELETED_PROFILE_SESSION_TAG)
+                if DELETED_PROFILE_SESSION_TAG in tags:
+                    # 第194轮 [20]：旧版本备份里的删档会话可能仍带删除前
+                    # 用户健康标签；导入恢复时只保留内部标记，避免标签
+                    # 在未指定视图/标签统计中重新暴露。
+                    # 第194轮复核 [R9]：新版本备份带 deleted_tags_reset
+                    # 标记时，用户标签是删档/续聊后主动新增的，保留
+                    if not raw.get("deleted_tags_reset"):
+                        tags = [
+                            tag for tag in tags
+                            if str(tag) in _INTERNAL_SESSION_TAGS
+                        ]
                 try:
                     profile = _normalize_profile_name(
                         raw.get("profile"), strict=True
@@ -15708,6 +15922,14 @@ class SessionStore:
                     "DELETE FROM memory_cleanup_queue WHERE session_id = ?",
                     (session_id,),
                 )
+                if DELETED_PROFILE_SESSION_TAG in tags:
+                    # 第194轮复核 [R9]：恢复后的删档会话视为已清洗标签
+                    # （旧备份的遗留标签已在上方剥离）
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO app_state(key, value)"
+                        " VALUES (?, ?)",
+                        (f"deleted_tags_reset:{session_id}", "1"),
+                    )
                 # 第187轮 [8][11][13]：删档续聊会话的截止时间侧车随备份
                 # 往返；旧备份缺少该字段时 fail closed，以会话最后更新
                 # 时间为回退截止时间，删档前消息不再重新计入统计
@@ -22312,6 +22534,14 @@ class SessionStore:
                 "UPDATE sessions SET tags = ? WHERE id = ?",
                 (json.dumps(normalized, ensure_ascii=False), session_id),
             )
+            if DELETED_PROFILE_SESSION_TAG in raw_current:
+                # 第194轮复核 [S9]：标签经用户显式覆盖后视为已按删档口径
+                # 清洗，首次续聊不能把这些用户设置清掉
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO app_state(key, value)"
+                    " VALUES (?, ?)",
+                    (f"deleted_tags_reset:{session_id}", "1"),
+                )
         return normalized
 
     def list_tags(
@@ -22739,6 +22969,13 @@ class SessionStore:
                 self._conn.execute(
                     "UPDATE sessions SET profile = '', tags = ? WHERE id = ?",
                     (json.dumps(tags, ensure_ascii=False), row["id"]),
+                )
+                # 第194轮复核 [R9]：标记该会话的标签已按删档口径清洗，
+                # 之后续聊/新加的标签属于用户主动设置，需保留
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO app_state(key, value)"
+                    " VALUES (?, ?)",
+                    (f"deleted_tags_reset:{row['id']}", "1"),
                 )
             return True
 
@@ -24529,6 +24766,23 @@ class SessionStore:
                             link_row["followup_reminder_id"] or 0
                         )
                         if not linked_id:
+                            continue
+                        linked_owner_row = self._conn.execute(
+                            "SELECT appointment_id, done FROM reminders"
+                            " WHERE id = ?",
+                            (linked_id,),
+                        ).fetchone()
+                        if linked_owner_row is not None and int(
+                            linked_owner_row["appointment_id"] or 0
+                        ) != 0 and not int(
+                            linked_owner_row["done"] or 0
+                        ):
+                            # 第194轮 [4]：就诊链接的待办提醒已挂在预约上
+                            # （自动复诊提醒或手工提醒），不是脱钩遗留的
+                            # 旧提醒：不能当脱钩旧提醒改指到另一条
+                            # pending，否则删除手工提醒会误写预约墓碑
+                            # 导致复诊提醒丢失。已完成提醒仍需按下方逻辑
+                            # 改指到重复链/当前待办（round128 契约）
                             continue
                         shared_detached = self._conn.execute(
                             "SELECT 1 FROM visit_records"
@@ -31752,32 +32006,134 @@ class SessionStore:
                 doomed_appointment = int(
                     doomed_row["appointment_id"] or 0
                 )
-                if doomed_appointment:
-                    # 第193轮 [9]：预约上另建的手工提醒（非自动复诊文案、
-                    # 未被就诊链接）被删除时，若预约上仍有其它待办（如自动
-                    # 复诊提醒），不能把预约写成 opt-out 墓碑，否则取消→
-                    # 恢复预约后自动复诊提醒不再重建。
-                    # 第193轮复核 [R9][R5]：自动复诊文案只认系统生成的
-                    # 备注格式「复诊/就诊 + YYYY-MM-DD」；用户可编辑的标题
-                    # 前缀或裸日期开头的备注（2026-12-20 带医保卡）不算
-                    auto_note_match = _AUTO_REMINDER_PLAN_RE.match(
-                        note_text
-                    )
-                    auto_like_doomed = bool(
-                        auto_note_match is not None
-                        and note_text.startswith(("复诊", "就诊"))
-                    )
-                    linked_doomed = self._conn.execute(
+                # 第194轮 [12]：因预约仍有其它待办而被抑制写墓碑的预约，
+                # 后续经就诊链接/归属反查也不能再把它加回墓碑目标
+                suppressed_tomb_targets: set = set()
+                # 第194轮复核 [R7]：系统自动文案用严格判定（含 API「提醒」
+                # 按钮生成的「就诊：…」+预约时间备注），手工文案不算
+                auto_like_doomed = _system_followup_reminder({
+                    "title": doomed_row["title"],
+                    "note": note_text,
+                })
+                if doomed_appointment and not auto_like_doomed:
+                    # 第194轮复核 [T7]：被就诊链接指向本预约的附着提醒
+                    # 是自动复诊提醒（标题被用户改过也仍是），删除即该
+                    # 预约的 opt-out
+                    linked_to_target = self._conn.execute(
                         "SELECT 1 FROM visit_records"
-                        " WHERE followup_reminder_id = ? LIMIT 1",
-                        (int(reminder_id),),
+                        " WHERE followup_reminder_id = ?"
+                        " AND (followup_appointment_id = ?"
+                        " OR followup_appointment_id = 0) LIMIT 1",
+                        (int(reminder_id), int(doomed_appointment)),
                     ).fetchone() is not None
-                    other_pending = self._conn.execute(
+                    # 备注仍须是系统文案（标题被改过的自动提醒）；手工
+                    # 提醒即使被旧链接/半挂接挂到就诊上也不算 opt-out
+                    # （第194轮复核 [T7] 与 [12] 口径兼容）
+                    note_auto_like = (
+                        re.match(
+                            r"^(?:复诊|就诊)(?:\s|$|\d{4}-)", note_text
+                        ) is not None
+                        and (
+                            _AUTO_REMINDER_PLAN_RE.match(note_text)
+                            is not None
+                            or note_text in ("复诊", "就诊")
+                        )
+                    ) or (
+                        _API_APPOINTMENT_REMINDER_NOTE_RE.match(note_text)
+                        is not None
+                    )
+                    if linked_to_target and note_auto_like:
+                        auto_like_doomed = True
+                if doomed_appointment and not auto_like_doomed:
+                    appt_title_row = self._conn.execute(
+                        "SELECT title FROM appointments WHERE id = ?",
+                        (int(doomed_appointment),),
+                    ).fetchone()
+                    doomed_title = " ".join(
+                        str(doomed_row["title"] or "").split()
+                    )
+                    other_direct = self._conn.execute(
                         "SELECT 1 FROM reminders"
                         " WHERE appointment_id = ? AND done = 0 LIMIT 1",
                         (int(doomed_appointment),),
                     ).fetchone() is not None
-                    if not (auto_like_doomed or linked_doomed or not other_pending):
+                    if (
+                        appt_title_row is not None
+                        and doomed_title
+                        and doomed_title == " ".join(
+                            str(appt_title_row["title"] or "").split()
+                        )
+                    ):
+                        # 第194轮复核 [S5] 兼容：与预约同名的附着提醒是
+                        # 系统按预约标题生成的自动提醒（备注可能被用户
+                        # 改写），删除即该预约的 opt-out（round150 契约）。
+                        # 第194轮复核 [T6]：同预约仍有直接待办时它是
+                        # 同名的普通手工提醒，不能绕过「其它待办」抑制
+                        auto_like_doomed = not other_direct
+
+                def _other_pending_for(target_id: int) -> bool:
+                    """第194轮复核 [S6]：目标预约是否仍有待办提醒。
+
+                    与导入墓碑守卫同口径：直接挂在该预约上的待办、经
+                    visit_records.followup_reminder_id 指向该预约的脱钩
+                    待办，以及半挂接就诊（fa=0）的待办都算。
+                    """
+                    target = int(target_id)
+                    if self._conn.execute(
+                        "SELECT 1 FROM reminders"
+                        " WHERE appointment_id = ? AND done = 0 LIMIT 1",
+                        (target,),
+                    ).fetchone() is not None:
+                        return True
+                    if self._conn.execute(
+                        "SELECT 1 FROM visit_records v"
+                        " JOIN reminders r ON r.id = v.followup_reminder_id"
+                        " WHERE v.followup_appointment_id = ?"
+                        " AND r.done = 0 LIMIT 1",
+                        (target,),
+                    ).fetchone() is not None:
+                        return True
+                    appt_row = self._conn.execute(
+                        "SELECT note, owner_visit_id, profile, scheduled_at"
+                        " FROM appointments WHERE id = ?",
+                        (target,),
+                    ).fetchone()
+                    if appt_row is not None:
+                        try:
+                            owner_visit = self._appointment_owner_visit(
+                                appt_row["note"],
+                                appt_row["owner_visit_id"],
+                                str(appt_row["profile"] or ""),
+                                str(appt_row["scheduled_at"] or ""),
+                                check_date=False,
+                            )
+                        except Exception:
+                            owner_visit = 0
+                        if owner_visit:
+                            if self._conn.execute(
+                                "SELECT 1 FROM visit_records v"
+                                " JOIN reminders r"
+                                " ON r.id = v.followup_reminder_id"
+                                " WHERE v.id = ?"
+                                " AND v.followup_appointment_id = 0"
+                                " AND r.done = 0 AND r.appointment_id = 0"
+                                " LIMIT 1",
+                                (int(owner_visit),),
+                            ).fetchone() is not None:
+                                return True
+                    return False
+
+                if doomed_appointment:
+                    other_pending = _other_pending_for(doomed_appointment)
+                    # 第194轮 [12]：预约上仍有其它待办（如自动复诊提醒）时，
+                    # 被删的手工提醒即使被就诊链接（旧备份/遗留半挂接把
+                    # 手工提醒写成 followup_reminder_id）也不能写预约级
+                    # opt-out 墓碑——只有确为自动复诊文案的提醒才是用户
+                    # 放弃整个复诊提醒的信号
+                    if not (
+                        auto_like_doomed or not other_pending
+                    ):
+                        suppressed_tomb_targets.add(doomed_appointment)
                         doomed_appointment = 0
                 if doomed_appointment:
                     marker_targets.add(doomed_appointment)
@@ -32095,6 +32451,17 @@ class SessionStore:
                     marker_targets = day_targets
                 else:
                     plan_day_overrides = {}
+                if marker_targets and not auto_like_doomed:
+                    # 第194轮复核 [R8]：脱钩/仅经就诊链接的手工提醒删除时，
+                    # 目标预约若仍有其它待办（如自动复诊提醒），同样不能
+                    # 写预约级 opt-out 墓碑
+                    for target_id in list(marker_targets):
+                        if _other_pending_for(target_id):
+                            suppressed_tomb_targets.add(int(target_id))
+                if suppressed_tomb_targets:
+                    marker_targets = (
+                        marker_targets - suppressed_tomb_targets
+                    )
                 try:
                     for target_id in marker_targets:
                         self.set_app_state(

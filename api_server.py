@@ -9073,13 +9073,41 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
         if reminder is None:
             # 后备扫描只看未完成提醒：include_done=True 会把已完成
             # 提醒当成安排结果返回
+            # 第194轮 [13]：只认自动复诊/就诊文案的提醒——手工提醒
+            # （如「带医保卡」）可能更早到期，不能写成就诊的
+            # followup_reminder_id，否则删除手工提醒会误写预约墓碑。
+            # 第194轮复核 [R10]：用严格系统文案口径，手工标题/备注
+            # （「复诊：带医保卡」「复诊时带医保卡」）不算自动提醒
+            from memory.session_store import _system_followup_reminder
+
             reminders = store.list_reminders(False, profile)
-            for candidate in reminders:
+            appt_reminders = [
+                candidate for candidate in reminders
                 if int(candidate.get("appointment_id") or 0) == int(
                     appointment["id"]
-                ):
+                )
+            ]
+            for candidate in appt_reminders:
+                if _system_followup_reminder(candidate):
                     reminder = candidate
                     break
+            if reminder is None and len(appt_reminders) == 1:
+                # 第194轮复核 [S10]：唯一的待办标题仍是系统按预约标题
+                # 生成的文案（备注被用户改写过）时复用，避免重复新建
+                # 提醒；第194轮复核 [T9]：手工标题「复诊：带医保卡」与
+                # 预约标题不一致，不能仅凭前缀被当成自动提醒
+                appt_title_text = str(
+                    appointment.get("title") or ""
+                ).strip()
+                only_title = str(
+                    appt_reminders[0].get("title") or ""
+                ).strip()
+                if appt_title_text and only_title in (
+                    appt_title_text,
+                    f"复诊：{appt_title_text}",
+                    f"就诊：{appt_title_text}",
+                ):
+                    reminder = appt_reminders[0]
         if (
             orphan_reminder is not None
             and reminder is not None
@@ -10095,8 +10123,31 @@ async def _weekly_report_impl(
         previous_sessions.extend(
             {"id": session_id} for session_id in previous_session_ids
         )
+    # 第194轮复核 [R11]：当前周期同样按消息日期补齐会诊计数——旧备份
+    # 导入的会话 updated_at 可能停在旧日期而消息在窗口内，否则会出现
+    # consultations.count=0 与 risk=high 自相矛盾
+    try:
+        end_next_day = (
+            datetime.strptime(end, "%Y-%m-%d").date()
+            + timedelta(days=1)
+        ).strftime("%Y-%m-%d")
+    except (ValueError, TypeError):
+        end_next_day = f"{end}~"
+    message_session_ids = await asyncio.to_thread(
+        store.session_ids_with_messages, start, end_next_day, profile
+    )
+    known_session_ids = {
+        str(item.get("id") or "") for item in sessions
+    }
+    for message_session_id in message_session_ids:
+        if message_session_id not in known_session_ids:
+            sessions.append({"id": message_session_id})
     risk_level = ""
     risk_profiles: List[Dict[str, str]] = []
+    # 第194轮 [14]：风险答复按消息 created_at 取窗口，旧备份导入的会话
+    # 可能 updated_at 在窗口外而风险答复在窗口内；R11 已按消息日期把
+    # 这些会话补进 sessions，这里保留 sessions 门控既覆盖该场景又避免
+    # 无任何会诊时为单档案跑全历史风险查询（第194轮复核 [S12]）
     if profile is not None and sessions:
         profile_key = _normalized_profile_key(profile)
         risk_answers = await asyncio.to_thread(
@@ -21828,6 +21879,20 @@ async def get_session_messages(session_id: str, limit: int = 50):
         )
     if stored:
         session = await asyncio.to_thread(store.get_session, session_id)
+        # 第194轮 [17]：删档后被续聊的会话只返回删除之后的消息，
+        # 删除前属于已删档案的对话/元数据不能在未指定视图重新读出
+        cutoff_getter = getattr(
+            store, "deleted_profile_message_cutoff", None
+        )
+        cutoff = (
+            await asyncio.to_thread(cutoff_getter, session_id)
+            if cutoff_getter is not None else None
+        )
+        if cutoff is not None:
+            stored = [
+                m for m in stored
+                if str(m.get("created_at") or "") >= cutoff
+            ]
         return {
             "session_id": session_id,
             "profile": (session or {}).get("profile", ""),

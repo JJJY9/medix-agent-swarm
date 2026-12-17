@@ -2081,10 +2081,36 @@ _NEGATED_USE_PREFIX_EN = re.compile(
     # 第192轮 [6]：never took/taken/used 与 not on 同样是否认用药；
     # 复核 [2]：never 与动词之间只允许无动作副词，避免把
     # never forget to take / never miss taking 误判为否认用药
-    r"|(?:never|not\s+ever)\s+(?:(?:really|actually|even|ever|once)\s+){0,2}"
+    # 第194轮 [8]：加词边界，避免 Whenever 中的 never 被当成否定
+    r"|\b(?:never|not\s+ever)\s+(?:(?:really|actually|even|ever|once)\s+){0,2}"
     r"(?:took|taken|take|taking|used|use|using|been\s+on|had)\s*$"
     r"|not\s+on\s*$",
     re.IGNORECASE,
+)
+#: 第194轮 [7][8]：现在时否认 + 条件从句（never/don't take warfarin
+#: without food/unless…/on an empty stomach）预设正在用药，不是否认。
+#: 第194轮复核 [R5]：覆盖 don't/do not/does not；副词只允许
+#: really/actually（even/ever 等强调否定不豁免）；条件词收窄为真正
+#: 预设服药的条件，when/if/after 等不豁免
+_EN_NEVER_HABIT_PREFIX_RE = re.compile(
+    r"\b(?:"
+    r"(?:never|not\s+ever|do\s+not|don't|does\s+not|doesn't)\s+"
+    r"(?:(?:really|actually)\s+){0,2}"
+    r"(?:took|taken|take|taking|used|use|using|been\s+on|had)"
+    r"|(?:am\s+not|is\s+not|are\s+not|not)\s+(?:currently\s+)?"
+    r"(?:taking|use|using)"
+    r"|(?:have|has|had)(?:\s+not|\s*n't)\s+"
+    r"(?:been\s+(?:taking|using)|taken|used|been\s+on|had)"
+    r")\s*$",
+    re.I,
+)
+#: 第194轮复核 [S3]：条件前允许剂量/频次与可选逗号（5mg, unless…）
+_EN_NEVER_HABIT_CONDITION_RE = re.compile(
+    r"^\s*(?:[\d.]+\s*(?:mg|mcg|ug|g|克|毫克|微克|iu|单位|片|粒)?\s*)?"
+    r"(?:[,，]\s*)?"
+    r"(?:[\d.]+\s*(?:mg|mcg|ug|g|克|毫克|微克|iu|单位|片|粒)?\s*)?"
+    r"(?:without|unless|on\s+an\s+empty\s+stomach)\b",
+    re.I,
 )
 #: 英文否定用药后的近期时长：≤14 天/≤2 周、today/since yesterday
 #: 等仍在抗凝窗口（与 triage._EN_RECENT_STOP_WINDOW 同口径）
@@ -2141,9 +2167,13 @@ _RESTART_USE_SUFFIX = re.compile(
     r"|又开始吃|又开始服用|又开始服|再次服用|继续服用|继续吃|"
     # 第193轮 [2]：补齐「服药」续用（还在服药/仍在服药/继续服药）；
     # 单字「服」已有 接着服，这里只补「服药」复合词避免误伤舒服/服气
-    r"还在吃|还在服用|还在服药|还在服"
+    r"还在吃|还在服用|还在服药|还在服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)"
     r"|仍在吃|仍在服用|仍在服药|仍然服用|仍然服药|还在用|仍在用|继续用|还用|仍用"
     r"|继续服药|一直服药|仍服药"
+    # 第194轮复核 [R1]：裸「服」续用与 triage 同口径（含排除词）
+    r"|仍在服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)|仍然服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)"
+    r"|继续服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)|还服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)"
+    r"|仍服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)"
     r"|一直在用|仍在使用|继续使用|还在使用"
     r"|还吃|还服用|还服药|仍吃|没停过|没间断过|未停过|从未停过|从没停过"
     r"|一直没停|吃到现在|用到现在|吃到今天|用到今天"
@@ -2313,6 +2343,12 @@ def _restart_tail_is_other(tail: str, alias_lower: str) -> bool:
 _RESTART_OBJECT_BEFORE_RE = re.compile(
     r"([一-龥A-Za-z][一-龥A-Za-z0-9]{1,9})\s*(?:也|还|仍|都)?\s*"
     r"(?:还在吃|还在服用|仍在吃|仍在服用|仍然服用|继续吃|继续服用|"
+    # 第194轮 [18]：与 _RESTART_USE_CORE 同步「服药」续用形式
+    r"还在服药|仍在服药|仍然服药|继续服药|正在服药|还服药|仍服药|(?<![还仍正])在服药|"
+    # 第194轮复核 [R6]：裸「服」宾语前置续用（二甲双胍还在服）
+    r"还在服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)|仍在服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)|"
+    r"仍然服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)|继续服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)|"
+    r"还服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)|仍服(?!务|气|装|从|用|药|侍|役|刑|丧|软|老|输|毒|帖|罪|法|勤|饰)|"
     r"还在用|仍在用|继续用|还用|仍用|仍在使用|一直在用|"
     r"继续使用|还在使用|还吃|还服用|仍吃|接着吃|接着服|接着用|"
     r"仍然用)"
@@ -2901,6 +2937,15 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or (
                     _NEGATED_USE_PREFIX_EN.search(prefix)
                     and _EN_RECENT_STOP_WINDOW.search(suffix) is None
+                    # 第194轮 [7][8]：never take warfarin without food
+                    # 这类带条件从句的习惯句预设正在服药，不是否认
+                    and not (
+                        _EN_NEVER_HABIT_PREFIX_RE.search(prefix)
+                        and _EN_NEVER_HABIT_CONDITION_RE.search(
+                            long_suffix
+                        )
+                        is not None
+                    )
                 )
             ):
                 continue
