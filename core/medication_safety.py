@@ -1378,7 +1378,10 @@ def _list_shared_stop_matches(suffix: str, prefix: str = "") -> bool:
 def _third_person_stop_subject(text: str) -> bool:
     """停药分句前最后一段是否只是第三人称主语（他/她去年…）。"""
     tail = str(text or "")
-    if any(marker in tail[-16:] for marker in _FAMILY_MEDICATION_MARKERS):
+    if any(
+        marker in _mask_family_marker_false_friends(tail[-16:])
+        for marker in _FAMILY_MEDICATION_MARKERS
+    ):
         # 「我儿子在吃华法林，他上个月停了」：第三人称指代前文的
         # 家属主语，停药属于该家属的药（第一百二十二轮 [2]）
         return False
@@ -3286,6 +3289,24 @@ _FAMILY_MEDICATION_MARKERS = (
     "my grandpa", "my parents", "my family",
     "my uncle", "my aunt", "my cousin", "my nephew", "my niece",
 )
+
+#: 第191轮 [2]：含家属称谓字样的常见食品/品牌/固定搭配词不是家属
+#: 主语（娃娃菜/老婆饼/婆婆丁/妈咪爱等），判定家属用药前先遮蔽，
+#: 避免同分句里的患者药物相互作用被整句丢弃
+_FAMILY_MARKER_FALSE_FRIENDS = (
+    "娃娃菜", "娃娃鱼", "娃娃脸", "娃哈哈",
+    "老婆饼", "老公饼", "老婆茶",
+    "婆婆丁", "婆婆纳",
+    "妈咪爱", "姑娘果", "女儿红", "女儿茶", "老爸茶",
+)
+
+
+def _mask_family_marker_false_friends(text: str) -> str:
+    """第191轮 [2]：遮蔽含家属称谓字样的食品/品牌词。"""
+    for word in _FAMILY_MARKER_FALSE_FRIENDS:
+        if word in text:
+            text = text.replace(word, "□" * len(word))
+    return text
 #: 患儿档案下这些称谓指患者本人（与 triage 的家属口径一致）
 _CHILD_SELF_MARKERS = (
     "我儿子", "我女儿", "孩子", "宝宝", "患儿", "小朋友", "我娃",
@@ -3535,7 +3556,7 @@ def _patient_self_mentioned(clause: str) -> bool:
         clause,
     )
     if clause != original_clause and not any(
-        marker in clause.lower()
+        marker in _mask_family_marker_false_friends(clause.lower())
         for marker in _FAMILY_MEDICATION_MARKERS
     ):
         if re.search(
@@ -3562,7 +3583,7 @@ def _patient_self_mentioned(clause: str) -> bool:
         )
         and any(cue in clause for cue in ("都", "也", "均", "皆", "一起"))
         and any(
-            marker in lowered_clause
+            marker in _mask_family_marker_false_friends(lowered_clause)
             for marker in _FAMILY_MEDICATION_MARKERS
         )
     )
@@ -3658,7 +3679,8 @@ def _patient_self_mentioned(clause: str) -> bool:
         if re.search(r"(?:吗|么|呢|？|\?)", tail):
             continue
         family_inside = any(
-            marker in between or marker in span
+            marker in _mask_family_marker_false_friends(between)
+            or marker in _mask_family_marker_false_friends(span)
             for marker in _FAMILY_MEDICATION_MARKERS
         )
         # 并列主语必须包含独立的患者「我」：我爸和我妈都吃华法林
@@ -3716,9 +3738,24 @@ def _patient_self_mentioned(clause: str) -> bool:
             r"parents|brother|sister|child|kid|baby|family|"
             r"doctors?|gp|physicians?|nurses?|pharmacists?|friends?|"
             r"neighbou?rs?|colleagues?|coworkers?|boss|teacher|"
-            r"blood\s+pressure|test\s+results?|lab\s+results?|results?|"
+            # 第191轮 [6]：非用药名词后紧跟 medication/medicine/pills
+            # 等用药名词时是患者本人的用药短语（my blood pressure
+            # medication / my pain medication / my sleep medication），
+            # 不能被负向前瞻整句排除
+            r"blood\s+pressure(?!\s+(?:medications?|medicines?|pills?|"
+            r"tabs?|tablets?|drugs?|meds?|rx\b))|"
+            r"test\s+results?|lab\s+results?|results?|"
             r"labs?|tests?|symptoms?|conditions?|disease|illness|diet|"
-            r"sleep|pain|headache|sugars?|cholesterol)\b"
+            r"sleep(?!\s+(?:medications?|medicines?|pills?|aids?|"
+            r"tablets?|drugs?|meds?))|"
+            r"pain(?!\s*(?:killers?|medications?|medicines?|pills?|"
+            r"relievers?|relief|meds?|tablets?))|"
+            r"headache(?!\s+(?:medications?|medicines?|pills?|"
+            r"tablets?))|"
+            r"sugars?(?!\s+(?:medications?|medicines?|pills?|"
+            r"tablets?))|"
+            r"cholesterol(?!\s+(?:medications?|medicines?|pills?|"
+            r"tablets?)))\b"
             r"[a-z]+\b"
             r"|\bi\s+(?:also\s+|still\s+)?(?:take|am\s+taking|"
             r"am\s+on|have\s+been\s+taking|use|used)\b"
@@ -3855,7 +3892,8 @@ def _patient_medication_text(text: str, context: Any = None) -> str:
         drop_next = False
         lowered = current.lower()
         if any(
-            marker in lowered for marker in _FAMILY_MEDICATION_MARKERS
+            marker in _mask_family_marker_false_friends(lowered)
+            for marker in _FAMILY_MEDICATION_MARKERS
         ):
             receiver = (
                 _search_child_patient_receiver(current)
