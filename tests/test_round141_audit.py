@@ -540,7 +540,8 @@ def test_web_input_marks_unassigned_during_adoption():
     # （第一百四十一轮 [11]）
     source = _app_js()
     start = source.index("els.input.addEventListener('input'")
-    block = source[start:start + 3200]
+    # 第189轮复核：输入监听补在途草稿标记/注释后静态窗口放宽
+    block = source[start:start + 4200]
     assert "adoptedSessionUnrenderedDraft()" in block
     assert (
         "safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);"

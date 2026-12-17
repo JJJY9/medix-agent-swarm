@@ -988,10 +988,18 @@ _SWITCH_TRAILING_NEGATION_RE = re.compile(
     r"实际上)\s*)?"
     # 第188轮 [9]：连接词与否定词之间允许插入主语/时间副词
     # （但我还没有换 / 我还没换 / 医生说不换）
-    r"(?:(?:我|我们|本人|患者|医生|大夫|目前|现在|暂时|至今|真的|其实)"
-    r"\s*){0,2}"
-    r"(?:还没有?|还没|尚未|未曾|没有|没|未|不曾|并未|并没有)\s*"
-    r"(?:有)?\s*(?:开始|去|实际|真正|真的|来得及|再|换过)?\s*"
+    # 第189轮 [6]：补持续/转折副词（一直/还是/到现在/仍然）与
+    # 转述动词（医生说不换/建议别换），并支持裸「不换」（现在不换/
+    # 不打算换/不建议换）
+    r"(?:(?:我|我们|本人|患者|医生|大夫|药师|护士|目前|现在|暂时|"
+    r"至今|真的|其实|一直|还是|仍然|仍|仍旧|到现在|直到现在|"
+    r"实际|实际上|并|也|都)\s*){0,3}"
+    r"(?:(?:说|建议|嘱咐|叮嘱|让|叫|要求|表示|认为|"
+    r"告诉(?:我|我们|患者)?)\s*)?"
+    r"(?:还没有?|还没|尚未|未曾|没有|没|未|不曾|并未|并没有|先不|"
+    r"暂时不|别|不要|不)\s*"
+    r"(?:有)?\s*(?:开始|去|实际|真正|真的|来得及|再|换过|换药|"
+    r"建议|打算|准备|计划|考虑|想|能|要)?\s*"
     r"(?:换|改)(?!变|动|善|进)"
     r"(?![^，。；,.!?！？]{0,4}(?:剂量|用法|服法|吃法|用量|频次|"
     r"次数|时间|片|毫克|mg))"
@@ -3694,47 +3702,42 @@ def _patient_self_mentioned(clause: str) -> bool:
         # 从句里，必须按整段 worried 后文本判断
         # 第188轮复核 [6]：但主句本身已提到患者本人用药（my warfarin /
         # my dose 等）时，原因从句里的家属词不能把患者分句整句丢弃
+        # 第189轮 [7]：家属原因后并列出现的患者本人用药（because my
+        # father … and my warfarin dose …）也属于患者分句：按连接词
+        # 切段后只要任一段明确指患者本人用药就保留患者分句
+        patient_own_re = re.compile(
+            r"\bmy\s+(?!father|mother|mom|mum|dad|daddy|husband|wife|"
+            r"son|daughter|grandma|grandpa|grandmother|grandfather|"
+            r"parents|brother|sister|child|kid|baby|family)"
+            r"[a-z]+\b"
+            r"|\bi\s+(?:also\s+|still\s+)?(?:take|am\s+taking|"
+            r"am\s+on|have\s+been\s+taking|use|used)\b"
+        )
+        family_word_re = re.compile(
+            r"\b(?:he|she|him|her|his|hers|they|them|their|"
+            r"father|mother|mom|mum|dad|husband|wife|son|daughter|"
+            r"grandma|grandpa|grandmother|grandfather|parents|"
+            r"brother|sister|child|kid|baby)\b|'s\b"
+        )
+        segments = re.split(
+            r"\b(?:and|but|because|since|so|though|although|while|"
+            r"whereas|if|when)\b|[.;!?,]",
+            worry_tail,
+        )
+        if any(patient_own_re.search(segment) for segment in segments):
+            return True
         about = re.search(r"\babout\b(.*)", worry_tail)
         if about is not None:
-            scope = re.split(
+            about_segments = re.split(
                 r"\b(?:and|but|because|since|so|though|although|while|"
                 r"whereas|if|when)\b|[.;!?]",
                 about.group(1),
-                maxsplit=1,
-            )[0]
-            if not re.search(
-                r"\b(?:he|she|him|her|his|hers|they|them|their|"
-                r"father|mother|mom|mum|dad|husband|wife|son|daughter|"
-                r"grandma|grandpa|grandmother|grandfather|parents|"
-                r"brother|sister|child|kid|baby)\b|'s\b",
-                scope,
-            ):
+            )
+            scope = about_segments[0] if about_segments else ""
+            if not family_word_re.search(scope):
                 return True
         else:
-            main_clause = re.split(
-                r"\b(?:and|but|because|since|so|though|although|while|"
-                r"whereas|if|when)\b|[.;!?,]",
-                worry_tail,
-                maxsplit=1,
-            )[0]
-            patient_own = re.search(
-                r"\bmy\s+(?!father|mother|mom|mum|dad|daddy|husband|wife|"
-                r"son|daughter|grandma|grandpa|grandmother|grandfather|"
-                r"parents|brother|sister|child|kid|baby|family)"
-                r"[a-z]+\b"
-                r"|\bi\s+(?:also\s+|still\s+)?(?:take|am\s+taking|"
-                r"am\s+on|have\s+been\s+taking|use|used)\b",
-                main_clause,
-            )
-            if patient_own is not None:
-                return True
-            if not re.search(
-                r"\b(?:he|she|him|her|his|hers|they|them|their|"
-                r"father|mother|mom|mum|dad|husband|wife|son|daughter|"
-                r"grandma|grandpa|grandmother|grandfather|parents|"
-                r"brother|sister|child|kid|baby)\b|'s\b",
-                worry_tail,
-            ):
+            if not family_word_re.search(worry_tail):
                 return True
     if re.search(
         r"(?:(?:^|[\s,;])i\s*'?(?:m|ve)\b"
