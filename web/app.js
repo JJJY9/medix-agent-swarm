@@ -5722,6 +5722,23 @@ async function openSession(id) {
     const incomingDraftOwner = safeSessionGet(DRAFT_OWNER_KEY);
     const incomingDraftText = safeSessionGet(DRAFT_KEY) || '';
     const incomingDraftProfile = safeSessionGet(DRAFT_PROFILE_KEY);
+    // 第190轮 [14]：打开请求在途期间用户新键入的未归属草稿标记写在
+    // await 快照之后，响应返回后重新读取，不能沿用请求前的 false
+    try {
+      const latestInflightMarker = safeSessionGet(INFLIGHT_READ_DRAFT_KEY);
+      if (latestInflightMarker) {
+        const parsedLatestMarker = JSON.parse(latestInflightMarker);
+        if (
+          parsedLatestMarker
+          && String(parsedLatestMarker.target || '') === id
+          && parsedLatestMarker.unassigned
+        ) {
+          inflightTypingUnassigned = true;
+        }
+      }
+    } catch {
+      // 隐私模式忽略
+    }
     settleDraftForSession(id, data.profile || '');
     sessionId = id;
     if (
@@ -22004,6 +22021,19 @@ async function restoreCurrentSession(
       markContextCleared();
       clearDeepLinkUnassignedDraft();
     }
+    if (
+      !pendingReset
+      && data.source !== 'memory'
+      && !String(data.profile || '').trim()
+      && (
+        (deepLinkedSession && !deepLinkEdited)
+        || adoptedSession
+      )
+    ) {
+      // 第190轮 [15]：深链/采纳会话未绑定档案时，恢复前或首屏在途
+      // 草稿打的未归属哨兵没有目标档案可冲突，恢复完成后清除
+      clearDeepLinkUnassignedDraft();
+    }
     let inflightReconciled = false;
     if (expectedQuestion) {
       // 对账确认本轮问答已落库并渲染：从输入框移除这段主诉（可能
@@ -22364,12 +22394,36 @@ async function send(question, composerSubmit = false) {
         pendingSessionReset ? '' : (sessionId || '')
       );
       if (sessionOpenInFlight) {
+        // 第190轮 [14]：打开期间已有未归属标记时，早退覆写必须保留
+        // unassigned，否则目标无档案时哨兵永不清除
+        let keepMarkerUnassigned = (
+          String(submittedProfileSnapshot || '')
+            === UNASSIGNED_DRAFT_PROFILE
+        );
+        try {
+          const prevReadMarker = safeSessionGet(INFLIGHT_READ_DRAFT_KEY);
+          if (prevReadMarker) {
+            const parsedPrevMarker = JSON.parse(prevReadMarker);
+            if (
+              parsedPrevMarker
+              && String(parsedPrevMarker.target || '')
+                === String(openSessionTarget || '')
+              && parsedPrevMarker.unassigned
+            ) {
+              keepMarkerUnassigned = true;
+            }
+          }
+        } catch {
+          // 隐私模式忽略
+        }
+        const readMarkerPayload = {
+          target: openSessionTarget || '',
+          text: els.input.value,
+        };
+        if (keepMarkerUnassigned) readMarkerPayload.unassigned = true;
         safeSessionSet(
           INFLIGHT_READ_DRAFT_KEY,
-          JSON.stringify({
-            target: openSessionTarget || '',
-            text: els.input.value,
-          })
+          JSON.stringify(readMarkerPayload)
         );
       }
     } catch {
@@ -26161,6 +26215,27 @@ function restoreInflightQuestion() {
           draftProfileMemory = profile;
           safeSessionSet(DRAFT_PROFILE_KEY, profile);
         }
+      } catch {
+        // 隐私模式忽略
+      }
+    } else if (
+      !owner
+      && sessionId
+      && !safeSessionGet(DRAFT_PROFILE_KEY)
+      && !draftProfileMemory
+      && (
+        (initialSessionFromUrl && deepLinkedSession)
+        || adoptedSharedSession
+        || safeSessionGet(ADOPTED_SESSION_KEY) === sessionId
+      )
+    ) {
+      // 第190轮 [5]：无会话归属的在途主诉恢复到首屏时，若本页即将恢复
+      // 深链/采纳共享会话（其自身绑定档案与病史），草稿必须标为未归属，
+      // 避免首屏恢复完成后按目标会话档案静默发送。
+      // 第190轮复核 [13]：已有真实档案归属的草稿不覆盖，保留跨档案拦截
+      try {
+        draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;
+        safeSessionSet(DRAFT_PROFILE_KEY, UNASSIGNED_DRAFT_PROFILE);
       } catch {
         // 隐私模式忽略
       }

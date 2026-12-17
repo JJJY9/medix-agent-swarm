@@ -6578,6 +6578,13 @@ class SessionStore:
             bucket["plan" if tomb_match.group(1) else "deleted"] = (
                 str(row["value"] or "")[:40]
             )
+        # 第190轮 [11]：只有 plan 没有 deleted 的孤儿侧车不是墓碑，
+        # 不随备份导出（否则会在其它安装抢占正确计划日）
+        reminder_tombstones = {
+            key: bucket
+            for key, bucket in reminder_tombstones.items()
+            if bucket.get("deleted")
+        }
 
         payload = {
             "version": 1,
@@ -6830,6 +6837,22 @@ class SessionStore:
                 and backup_contents.get(origin_raw)
                 == backup_contents.get(raw_id)
             )
+            # 第190轮 [3]：双胞胎豁免只在候选未被本地编辑、或两条备份行
+            # 尾字段也完全相同（真正可互换的副本）时成立；已编辑候选的
+            # 归属以来源侧车为准，避免兄弟行抢走编辑行并复活旧内容
+            twin_interchangeable = bool(
+                same_content_twin
+                and (
+                    not _candidate_edited(candidate)
+                    or (
+                        backup_tails is not None
+                        and origin_raw in backup_tails
+                        and raw_id in backup_tails
+                        and backup_tails.get(origin_raw)
+                        == backup_tails.get(raw_id)
+                    )
+                )
+            )
             if (
                 origin_raw is not None
                 and origin_raw != raw_id
@@ -6837,7 +6860,7 @@ class SessionStore:
                 # 恢复重插后漂移的旧备份 raw id 不在此集合
                 # （第一百五十八轮 [9]）
                 and origin_raw in (backup_ids or ())
-                and not (same_content_twin and _tail_matches(candidate))
+                and not (twin_interchangeable and _tail_matches(candidate))
             ):
                 # 行级来源指向另一条备份行：这是那条记录的存活行，
                 # 只有内容完全相同的同秒孪生可互为替代副本。
@@ -12037,6 +12060,14 @@ class SessionStore:
                                 return _claim(
                                     owned_edited, mark_moved=True
                                 )
+                            # 第190轮 [10]：已改挂并编辑的存活行不在当前
+                            # 档案身份组内，按行级来源侧车认领它，避免
+                            # 第二次重导把编辑前旧副本再插一条
+                            origin_owned = _identity_group_origin_owned_edited()
+                            if origin_owned is not None:
+                                return _claim(
+                                    origin_owned, mark_moved=True
+                                )
                             return _ambiguous()
                         # 组已满：候选属于兄弟行，跳过漂移认领，
                         # 交给后面的软字段/尾字段分支选对本行版本
@@ -13795,6 +13826,27 @@ class SessionStore:
                 and not _tail_matches(candidate)
                 and _tail_prefers_sibling_any_content(candidate)
             ):
+                # 第190轮复核 [3]：停用孪生被重新启用改写了尾字段/内容后，
+                # 候选解析可能落到兄弟刚补插的未编辑副本；行级来源侧车
+                # 唯一指向本行的已编辑存活行时仍认领它，不补插旧副本
+                if not _candidate_edited(candidate):
+                    origin_pool = [
+                        other for other in claimed
+                        if other not in moved and other not in matched
+                        and other not in reserved
+                        and _candidate_edited(other)
+                        and _row_raw_origin(other) == raw_id
+                        and not _candidate_from_other_backup(other)
+                    ]
+                    if (
+                        len(origin_pool) == 1
+                        and origin_pool[0] != candidate
+                    ):
+                        claimed_origin = _claim(
+                            origin_pool[0], mark_moved=True
+                        )
+                        if claimed_origin is not None:
+                            return claimed_origin
                 # 内容列被本地编辑成与本行相同时，尾字段仍可能明确
                 # 属于另一条同秒记录（不同剂量/症状的孪生）；组内
                 # 已无缺行时每条备份行都有存活版本，尾字段偏好只会
@@ -14938,17 +14990,43 @@ class SessionStore:
                 pending_row = None
             if pending_row is not None:
                 continue
-            for field, key_prefix in (
-                ("deleted", "reminder_deleted_"),
-                ("plan", "reminder_deleted_plan_"),
-            ):
-                value = str(tomb.get(field) or "").strip()[:40]
-                if not value:
-                    continue
+            # 第190轮 [11]：写入新的删除墓碑时以备份计划日为准覆盖
+            # 遗留旧 plan 侧车（原 INSERT OR IGNORE 会被本机旧 D1 抢占）
+            tomb_deleted = str(tomb.get("deleted") or "").strip()[:40]
+            tomb_plan = str(tomb.get("plan") or "").strip()[:40]
+            if tomb_deleted:
+                cursor = self._conn.execute(
+                    "INSERT OR IGNORE INTO app_state(key, value)"
+                    " VALUES (?, ?)",
+                    (f"reminder_deleted_{int(local_appt_id)}", tomb_deleted),
+                )
+                if cursor.rowcount:
+                    if tomb_plan:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO app_state(key, value)"
+                            " VALUES (?, ?)",
+                            (
+                                f"reminder_deleted_plan_"
+                                f"{int(local_appt_id)}",
+                                tomb_plan,
+                            ),
+                        )
+                    else:
+                        self._conn.execute(
+                            "DELETE FROM app_state WHERE key = ?",
+                            (
+                                "reminder_deleted_plan_"
+                                f"{int(local_appt_id)}",
+                            ),
+                        )
+            elif tomb_plan:
                 self._conn.execute(
                     "INSERT OR IGNORE INTO app_state(key, value)"
                     " VALUES (?, ?)",
-                    (f"{key_prefix}{int(local_appt_id)}", value),
+                    (
+                        f"reminder_deleted_plan_{int(local_appt_id)}",
+                        tomb_plan,
+                    ),
                 )
 
     def import_data(
@@ -24399,6 +24477,11 @@ class SessionStore:
                                 "DELETE FROM app_state WHERE key = ?",
                                 (f"reminder_deleted_{int(appointment_id)}",),
                             )
+                            # 第190轮 [11]：重建提醒同时撤销旧计划日侧车
+                            self._conn.execute(
+                                "DELETE FROM app_state WHERE key = ?",
+                                (f"reminder_deleted_plan_{int(appointment_id)}",),
+                            )
                             self._conn.execute(
                                 "UPDATE visit_records"
                                 " SET followup_reminder_id = ?,"
@@ -30470,6 +30553,12 @@ class SessionStore:
                 "DELETE FROM app_state WHERE key = ?",
                 (f"reminder_deleted_{int(appointment_id)}",),
             )
+            # 第190轮 [11]：同时清除旧计划日侧车，避免遗留的
+            # reminder_deleted_plan_* 随备份导出成只有 plan 的脏墓碑
+            self._conn.execute(
+                "DELETE FROM app_state WHERE key = ?",
+                (f"reminder_deleted_plan_{int(appointment_id)}",),
+            )
             # 第181轮 [5]：接管成功后回写双向链接（visit.followup_
             # appointment_id / appointment.owner_visit_id），不留
             # fa=0 半挂接，否则改档案或取消预约时会残留跨成员幽灵提醒
@@ -30593,6 +30682,11 @@ class SessionStore:
                 self._conn.execute(
                     "DELETE FROM app_state WHERE key = ?",
                     (f"reminder_deleted_{int(appointment_key)}",),
+                )
+                # 第190轮 [11]：旧计划日侧车一并清除
+                self._conn.execute(
+                    "DELETE FROM app_state WHERE key = ?",
+                    (f"reminder_deleted_plan_{int(appointment_key)}",),
                 )
             if row is not None:
                 return {**dict(row), "done": False}, False

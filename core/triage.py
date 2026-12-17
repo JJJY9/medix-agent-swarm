@@ -231,7 +231,15 @@ _TRAILING_NEGATION_RE = re.compile(
     r"(?:没有|没了|未|不(?:再)?有|没|无)"
     r"(?:再|再次)?"
     r"(?:出现|发生|发作|复发|觉得|感到|感觉到)?"
-    r"(?:了)?\s*$"
+    # 第190轮 [9]：口语否认句末语气词（胸痛没有啊/没有呀/没有哦）
+    r"(?:了)?[啊呀哦呢啦]?\s*$"
+)
+#: 第190轮 [9]：问句后另起分句的纯否定答句（「胸痛？没有啊」经
+#: patient_complaint_text 归一为「胸痛，没有啊」）
+_PURE_NEGATION_ANSWER_RE = re.compile(
+    r"^\s*(?:都|也|全都|全|均)?(?:没有|没了|未|不(?:再)?有|没|无)"
+    r"(?:再|再次)?(?:出现|发生|发作|复发|觉得|感到|感觉到)?"
+    r"(?:了)?[啊呀哦呢啦]?\s*$"
 )
 
 
@@ -354,7 +362,20 @@ def _trailing_negation_in_clause(
     limit = len(text)
     while boundary < limit and text[boundary] not in "，。；！？,.!?;\n":
         boundary += 1
-    if not _trailing_negation_covers(text[end:boundary]):
+    covered = _trailing_negation_covers(text[end:boundary])
+    if not covered and not text[end:boundary].strip() and boundary < limit:
+        # 第190轮 [9]：「胸痛？没有啊」问句后另起分句的纯否定答句
+        if text[boundary] in "，,":
+            next_start = boundary + 1
+            next_end = next_start
+            while next_end < limit and text[next_end] not in "，。；！？,.!?;\n":
+                next_end += 1
+            covered = (
+                _PURE_NEGATION_ANSWER_RE.match(
+                    text[next_start:next_end]
+                ) is not None
+            )
+    if not covered:
         return False
     # 后续分句的复发描述撤销后置否定：「胸痛没有了，现在又疼了」
     # （第一百三十四轮 [3]）
@@ -559,7 +580,9 @@ _ACUTE_DYSPNEA_NEGATOR_RE = re.compile(
     # 复合词，避免「没有呼吸系统疾病」等真否定被当急症
     r"(?:没有?|无)呼吸(?!急促|加快|增快|过快|困难|费力|不畅|顺畅|"
     r"均匀|道|系统|衰竭|窘迫|音|机|暂停|感染|内科|科|功能|监测|"
-    r"支持|症状|疾病|病史|问题|异常|不适|不舒服|障碍)|"
+    r"支持|症状|疾病|病史|问题|异常|不适|不舒服|障碍|"
+    # 第190轮 [6]：常见阴性补语（没有呼吸变快/加速/性酸中毒）
+    r"变快|加速|变慢|性|费力|慢)|"
     r"呼吸(?:已)?(?:停止|骤停)|呼吸心跳骤停"
 )
 _ACUTE_SPEECH_NEGATOR_RE = re.compile(
@@ -568,11 +591,14 @@ _ACUTE_SPEECH_NEGATOR_RE = re.compile(
     r"不能言语"
 )
 _ACUTE_CONSCIOUSNESS_NEGATOR_RE = re.compile(
-    r"(?:没有?|无)意识(?!到|地|模糊|不清|障碍|丧失|异常|恢复|清醒)|"
+    # 第190轮 [6]：负向前瞻补齐常见阴性补语（意识改变/水平下降/混乱/受损）
+    r"(?:没有?|无)意识(?!到|地|模糊|不清|障碍|丧失|异常|恢复|清醒|"
+    r"改变|变化|水平|混乱|受损|下降|减退)|"
     r"失去(?:了)?意识|"
     # 第189轮 [4]：心跳/脉搏缺失与心跳骤停同属意识丧失类急症
     # 第189轮复核 [3][10]：排除血氧/仪/监测/感觉/骤停/病史等
     r"(?:没有?|无)(?:心跳|脉搏)(?!加快|增快|过快|过速|太快|快|慢|"
+    r"加速|"
     r"过缓|不齐|不规则|有力|无力|血氧|仪|监测|设备|机器|感觉|"
     r"骤停|停止|疾病|病史|问题|异常|不适)|"
     r"摸不到(?:脉搏|心跳)|"
@@ -587,9 +613,18 @@ _ACUTE_RESPONSE_NEGATOR_RE = re.compile(
 _ACUTE_CALL_CONTEXT_RE = re.compile(
     r"(?:喊|叫|呼唤|呼叫|拍打?|摇|刺激)[^，。；]{0,6}$"
 )
+#: 第190轮复核 [1]：匹配前后窗口内出现叫应/疼痛刺激后无应答的线索，
+#: 即使前缀命中原有治疗/接种语境也按意识改变急症处理
+_ACUTE_UNRESPONSIVE_NEAR_RE = re.compile(
+    r"(?:喊|叫|呼唤|呼叫|拍打?|摇|掐|弹足底|弹脚心|刺激|按压)"
+    r"[^，。；]{0,6}?(?:没反应|没有反应|无反应|也不?应|不应|没应声|"
+    r"没应|不醒|无应答)"
+)
 _ACUTE_TREATMENT_CONTEXT_RE = re.compile(
     r"(?:吃药|用药|服药|药物|退烧药|退热药|止痛药|抗生素|消炎药|"
     r"降压药|药|打针|输液|治疗|处理|冷敷|热敷|物理降温|雾化|"
+    # 第190轮 [7]：接种/注射后的「没有反应」是疗效/接种反应语境
+    r"疫苗|接种|预防针|打(?:完|过|了)?针|注射|"
     r"吃了|喝了|服了|用了|打了)[^，。；]{0,4}$"
 )
 _ACUTE_MESSAGE_CONTEXT_RE = re.compile(
@@ -613,6 +648,17 @@ _ACUTE_CHILD_WORD_RE = re.compile(
 )
 _ACUTE_SHORT_AGE_RE = re.compile(
     r"(?:\d+|[一二两三四五六七八九十]+)\s*(?:岁|个月|月龄|周岁)"
+)
+#: 第190轮 [16]：成人失语主语只认紧接言语不能的「我（现在/也/…）」，
+#: 「我担心/我一直在想宝宝…」中的「我」是家长叙述者
+_ADULT_SPEECH_SUBJECT_RE = re.compile(
+    r"我(?!家|们|的?(?:宝宝|孩子|儿子|女儿|娃))"
+    # 第190轮复核 [5]：排除家长心理/转述动词（我担心宝宝不能说话），
+    # 其余任意有界修饰语（今天/最近/一直不能说话）都算成人失语主语
+    r"(?![^，。；]{0,4}?(?:担心|害怕|怕|觉得|以为|认为|怀疑|希望|"
+    r"听说|发现|记得|知道|告诉|难过|焦虑|着急|纠结|想问|请教))"
+    r"[^，。；]{0,6}?"
+    r"(?:不能|无法|没法|不会|说不了|讲不了|说不出|讲不出)"
 )
 #: 第188轮复核 [1]：急性起病/外伤/异物等事件词——出现这些线索时
 #: 儿童「不能说话」不是发育性良性语境（复核 [2][4]）
@@ -709,11 +755,25 @@ _ACUTE_ONSET_NEGATED_PREFIX_RE = re.compile(
 )
 
 
-def _acute_onset_present(raw: str) -> bool:
+#: 第190轮 [16]：别分句里只有这些具体外伤/异物/中毒事件才取消儿童
+#: 发育豁免；时间副词（刚才/突然）与「昨天发烧」等别句叙述不算
+_ACUTE_CROSS_CLAUSE_EVENT_TERMS = frozenset({
+    "摔", "跌", "撞", "磕", "砸", "掉下", "坠落", "坠床", "烫", "误吞",
+    "吞了", "吞下", "呛", "卡住", "卡到", "异物", "受伤", "被压", "抽",
+    "惊厥", "溺水", "触电", "中毒", "车祸",
+    # 第190轮复核 [6]：急性功能丧失/进行性恶化线索跨分句同样取消豁免
+    "后不能", "后无法", "后说不出", "以后不能", "之后不能", "病后",
+    "越来越",
+})
+
+
+def _acute_onset_present(raw: str, clause: str = "") -> bool:
     """第189轮 [9]：文本中是否有真实（非否定、非检查）急性事件线索。
 
     第188轮的整段子串搜索会把「没有发烧」「抽血检查」「没有抽搐过」
-    「没有摔过」误当急性起病事件并取消儿童发育豁免。"""
+    「没有摔过」误当急性起病事件并取消儿童发育豁免。
+    第190轮 [16]：给出匹配所在分句时，别分句只认具体外伤/异物/中毒
+    事件，家属担忧叙述里的「刚才」与别句「昨天发烧」不再取消豁免。"""
     for match in _ACUTE_SUDDEN_ONSET_RE.finditer(raw):
         term = match.group(0)
         if term == "抽":
@@ -731,6 +791,10 @@ def _acute_onset_present(raw: str) -> bool:
             prefix = prefix[cut + 1:]
         if _ACUTE_ONSET_NEGATED_PREFIX_RE.search(prefix):
             continue
+        if clause and term not in _ACUTE_CROSS_CLAUSE_EVENT_TERMS:
+            onset_clause = _clause_around(raw, match.start(), match.end())
+            if onset_clause != clause:
+                continue
         return True
     return False
 
@@ -739,20 +803,24 @@ def _speech_dev_benign(raw: str, match) -> bool:
     """第188轮 [8]：儿童发育语境的「还不能说话」按非急症处理。
 
     第188轮复核 [2][4]：儿童词/年龄/发育线索必须与匹配同分句，
-    分句内有成人主语「我」或急性外伤/异物/起病事件时不豁免。"""
+    分句内有成人主语「我」或急性外伤/异物/起病事件时不豁免。
+    第190轮 [16]：「我担心/我觉得/我一直」等家长心理动词不是成人
+    失语主语；急性事件线索按分句区分（见 _acute_onset_present）。"""
     matched = match.group(0)
     if not re.fullmatch(
         r"(?:无法|不能|没法)(?:说话|发声|出声|言语)", matched
     ):
         # 「说不出话/说不了话/讲不出话」等仍是急性失语
         return False
-    # 第189轮 [9]：只认真实（非否定、非检查）的急性事件线索
-    if _acute_onset_present(raw):
-        return False
     clause = _clause_around(raw, match.start(), match.end())
+    # 第189轮 [9]：只认真实（非否定、非检查）的急性事件线索
+    if _acute_onset_present(raw, clause):
+        return False
     if not _ACUTE_CHILD_WORD_RE.search(clause):
         return False
-    if re.search(r"我(?!家|们|的?(?:宝宝|孩子|儿子|女儿|娃))", clause):
+    # 第190轮 [16]：只有「我（现在/也/…）不能说话」这类成人失语才
+    # 取消发育豁免；「我很担心宝宝两岁还不能说话」的「我」是家长
+    if _ADULT_SPEECH_SUBJECT_RE.search(clause):
         return False
     return bool(
         _ACUTE_DEV_SPEECH_CONTEXT_RE.search(clause)
@@ -797,6 +865,14 @@ def _acute_negator_symptom_hits(text: str) -> List[str]:
                 continue
             prefix = _clause_prefix(raw, match.start())
             if _ACUTE_CALL_CONTEXT_RE.search(prefix):
+                hits.append("意识改变")
+                break
+            # 第190轮复核 [1]：接种/疗效语境只豁免单纯的「没有反应」，
+            # 若附近有叫他也不应/掐他没反应等无应答证据仍按急症处理
+            near_window = raw[
+                max(0, match.start() - 8): match.end() + 24
+            ]
+            if _ACUTE_UNRESPONSIVE_NEAR_RE.search(near_window):
                 hits.append("意识改变")
                 break
             if (
@@ -4154,7 +4230,9 @@ _EDUCATION_TOPIC_REFERENCE_RE = re.compile(
     r"(?:文章|视频|新闻|帖子|百科|科普|教程)"
     r"|(?:文章|视频|新闻|帖子|百科|科普|教程)"
     r"[^，。；,.!?！？\n]{0,6}"
-    r"(?:里|上|中)?(?:说|讲|写|介绍|提到|看到)"
+    # 第190轮 [1]：「说不出话/讲不出话」中的说/讲不是引述动词
+    r"(?:里|上|中)?(?:说(?!不出|不了|不清|不明|话)|"
+    r"讲(?!不出|不了|不清|明)|写|介绍|提到|看到)"
     # 「胸痛的文章/孕期出血的视频」：所有格主题引用
     # （第九十八轮 [14]）
     r"|[^，。；,.!?！？\n]{0,12}的(?:相关|有关)?"
@@ -4173,7 +4251,10 @@ _EDUCATION_QUOTE_LEAD_RE = re.compile(
     r"(?:网上|文章|视频|新闻|帖子|百科|教程|科普|讲座|报道|书上|"
     r"电视|广播|收音机|报纸|听说|据说)"
     r"[^，。；]{0,8}?"
-    r"(?:说|讲|写|提到|指出|介绍|称|教|报道|表示|认为|"
+    # 第190轮 [1]：「看视频时突然说不出话」里的说不是引述动词，
+    # 排除病态言语短语（说不出/说不了/说不清/说不出话/讲不出…）
+    r"(?:说(?!不出|不了|不清|不明|话)|讲(?!不出|不了|不清|明)|"
+    r"写|提到|指出|介绍|称|教|报道|表示|认为|"
     r"看到|刷到|见到|听说)"
 )
 #: 引用之后同分句「我+症状」：真实主诉被连写在同一分句里
@@ -5470,6 +5551,9 @@ def continuation_object_matches(obj: str, clause: str) -> bool:
     # 「我也在吃了/我也在吃药」：剥离助词与数量词后无宾语或只剩
     # 泛指名词，都是对前药的指代
     obj = re.sub(r"(?:了|啦|着|过|呢|啊|呀|吧|的)+$", "", obj)
+    # 第190轮 [8]：「吃上了/用上了/吃起来了」的趋向补语不是宾语
+    # （「我也吃上药了」的「上药」剥成泛指「药」）
+    obj = re.sub(r"^(?:上|起来|下去|起)(?=药|药物|$)", "", obj)
     obj = re.sub(r"^[一两二三四五六七八九十几半]+[片粒袋包支瓶]", "", obj)
     obj = obj.strip(" 　")
     if (
@@ -8765,15 +8849,19 @@ _FAMILY_PASSIVE_INJURY_RE = re.compile(
     # 第189轮 [5]：被儿子传染/感染同样把症状算到患者本人
     # 第189轮复核 [2][9]：修饰语改为定长可选、工具窗排除用/拿并限
     # 4 字，避免吞入后文家属主语与嵌套量词回溯（ReDoS）
-    r"(?:不小心|一下|猛地|狠狠地?|从后面|从侧面|从旁边)?\s*"
-    r"(?:(?:用|拿)[^，。；用拿]{0,4})?\s*"
-    r"(?:推倒)?"
+    # 第190轮 [2]：状语与工具可任意顺序最多 3 段（被我妈拿手机
+    # 不小心砸到头），每段仍定长，工具窗仍限 4 字
+    r"(?:(?:不小心|一下|猛地|狠狠地?|从后面|从侧面|从旁边|推倒|"
+    r"(?:用|拿)[^，。；用拿]{0,4})\s*){0,3}"
     r"(?:撞|磕|砸|打|推|踢|碰|扇|抡|揍|踩|踹|抓|挠|传染|感染)"
 )
 _FAMILY_COMPANION_RE = re.compile(
     r"(?:和|跟|与)(?:我|俺)?(?:的)?(?:" + _FAMILY_NAME_ALT + r")"
     r"(?:一起|一块儿?|一块)?\s*"
-    r"(?:玩|玩闹|打闹|吵架|追逐|追跑|跑步|散步|骑车|打球|踢球|"
+    # 第190轮 [2]：补齐打篮球/打架/摔跤/吵了一架等陪同活动
+    r"(?:玩|玩闹|玩耍|打闹|打架|打篮球|打羽毛球|打乒乓球|打排球|"
+    r"打网球|打牌|打球|踢足球|踢球|摔跤|吵架|吵了一?架|争执|"
+    r"追逐|追跑|跑步|散步|骑车|运动|锻炼|健身|游泳|爬山|跳舞|"
     r"聊天|说话|吃饭|睡觉|走路)"
 )
 
@@ -8812,6 +8900,12 @@ def _family_injury_patient_clause(clause: str) -> bool:
                     continue
             rest = clause[match.end():]
             if not any(marker in rest for marker in _FAMILY_HISTORY_MARKERS):
+                # 第190轮复核 [7][12]：匹配后的受伤主语是第三人称
+                # 「他/她」且没有患者主语时，受伤的是家属而不是患者
+                if re.search(r"[他她]", rest) and not re.search(
+                    r"(?:我|本人|患者|自己|宝宝|孩子)", rest
+                ):
+                    continue
                 return True
     return False
 

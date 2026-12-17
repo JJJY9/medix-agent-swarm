@@ -406,8 +406,13 @@ def test_family_attention_uses_latest_outside_window(
         overview = client.get("/api/family/overview").json()
         mom = next(p for p in overview["profiles"] if p["name"] == "妈妈")
         dad = next(p for p in overview["profiles"] if p["name"] == "爸爸")
-        assert (mom.get("attention") or {}).get("label") == "血压偏高", mom
-        assert (dad.get("attention") or {}).get("label") == "血糖偏高", dad
+        # 第190轮 [13]：10 天前读数触发的是 30 天窗口告警，需标注窗口
+        assert (mom.get("attention") or {}).get("label") == (
+            "近 30 天血压偏高"
+        ), mom
+        assert (dad.get("attention") or {}).get("label") == (
+            "近 30 天血糖偏高"
+        ), dad
     finally:
         store.close()
 

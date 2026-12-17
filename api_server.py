@@ -6359,7 +6359,19 @@ def _evaluate_medication_safety(
                 for alert in (safety.get("alerts") or [])
             ]
         )
-        safety = {"level": "warning", "alerts": merged[:15]}
+        # 第190轮 [12]：三类模块上限合计最多 18 条，不再截断到 15 条
+        # 丢弃末尾基础相互作用/过敏告警；count 与 by_source 按全量统计，
+        # 与家庭总览 medication_lab_safety 口径一致
+        source_counts: Dict[str, int] = {}
+        for alert in merged:
+            source_key = str(alert.get("source") or "base")
+            source_counts[source_key] = source_counts.get(source_key, 0) + 1
+        safety = {
+            "level": "warning",
+            "alerts": merged,
+            "count": len(merged),
+            "by_source": source_counts,
+        }
     return safety
 
 
@@ -11412,10 +11424,13 @@ def _build_health_insights(
 
     critical = report.get("critical_alerts") or {}
     if critical.get("count"):
+        # 第190轮 [4]：危急值回溯含 180 天新鲜期内记录时，标题窗口
+        # 用 window_days 而不是 days，避免「近 30 天」与日期标注矛盾
+        critical_window = int(critical.get("window_days") or days)
         insights.append(_health_insight(
             "critical",
             "danger",
-            f"近 {days} 天出现 {critical['count']} 次危急值",
+            f"近 {critical_window} 天出现 {critical['count']} 次危急值",
             "、".join(critical.get("items") or [])[:200],
             "请立即复测；如仍异常，联系医生或前往急诊。",
             "metric",
@@ -12647,6 +12662,62 @@ async def health_insights(profile: Optional[str] = None, days: int = 30):
     report = await _weekly_report_impl(
         profile=profile, days=days, include_previous=False
     )
+    # 第190轮 [4]：危急值回溯与家庭总览同口径，扫描 180 天新鲜期内
+    # days 窗口之外的读数，避免同页「总览报危急、健康提示报正常」
+    from core.lab_values import STALE_AFTER_DAYS
+    from memory.session_store import METRIC_TYPES, critical_metric_alerts
+
+    critical = dict(report.get("critical_alerts") or {})
+    window_start = str(report.get("start") or "")
+    window_end = str(report.get("end") or "")
+    # 第190轮复核 [10]：list_metrics 的 days 含今天共 N 天，180 天新鲜期
+    # 边界（age == 180）需要取 181 天再按日期过滤，与总览口径一致
+    fresh_cutoff_day = (
+        datetime.now() - timedelta(days=STALE_AFTER_DAYS)
+    ).strftime("%Y-%m-%d")
+    fresh_metrics = await asyncio.to_thread(
+        store.list_metrics, profile, None, 100000, STALE_AFTER_DAYS + 1
+    )
+    extra_count = 0
+    critical_items = list(critical.get("items") or [])
+    family_scope = profile is None
+    for item in fresh_metrics or []:
+        day = str(item.get("measured_at") or "")[:10]
+        if day and day < fresh_cutoff_day:
+            continue
+        if window_start and window_end and (
+            window_start <= day <= window_end
+        ):
+            # 已由周报窗口计数
+            continue
+        alerts = critical_metric_alerts(
+            item.get("metric"), item.get("value1"),
+            item.get("value2"),
+        )
+        if not alerts:
+            continue
+        extra_count += 1
+        if len(critical_items) < 5:
+            label = METRIC_TYPES.get(
+                item.get("metric"), (item.get("metric"), "", (0, 0))
+            )[0]
+            value = f"{float(item.get('value1') or 0):g}"
+            if item.get("value2") is not None:
+                value += f"/{float(item['value2']):g}"
+            unit = item.get("unit") or ""
+            text = f"{label} {value} {unit}".strip()
+            if family_scope:
+                member = (
+                    str(item.get("profile") or "") or "未指定档案"
+                )
+                text = f"{member}：{text}"
+            suffix = f"（{day[5:]}）" if day else ""
+            critical_items.append(f"{text}{suffix}")
+    if extra_count:
+        critical["count"] = int(critical.get("count") or 0) + extra_count
+        critical["items"] = critical_items[:5]
+        critical["window_days"] = STALE_AFTER_DAYS
+    report["critical_alerts"] = critical
     insights = _build_health_insights(
         report,
         safety=safety,
@@ -16910,6 +16981,66 @@ async def family_overview(days: int = 7):
         if at > entry["latest_at"]:
             entry["latest_at"] = at
 
+    # 第190轮 [13]：近 max(days,30) 天分级告警是否由 days 窗口外的
+    # 旧读数触发（血压/血糖/目标超标/指标未达标），供 attention 标注窗口
+    window_bp_peaks: Dict[str, List[float]] = {}
+    window_glucose_groups: Dict[str, Dict[str, List[float]]] = {}
+    window_target_over_counts: Dict[str, Dict[str, int]] = {}
+    for item in window_metrics:
+        profile_key = item.get("profile") or ""
+        metric = str(item.get("metric") or "")
+        try:
+            value1 = float(item.get("value1") or 0)
+            value2 = (
+                float(item["value2"])
+                if item.get("value2") is not None else None
+            )
+        except (TypeError, ValueError):
+            continue
+        if metric == "bp":
+            peak = window_bp_peaks.setdefault(profile_key, [0.0, 0.0])
+            peak[0] = max(peak[0], value1)
+            peak[1] = max(peak[1], value2 or 0.0)
+        if metric == "glucose" and (
+            profile_key, "glucose"
+        ) not in target_map:
+            group = window_glucose_groups.setdefault(profile_key, {
+                "fasting": [0.0, 0], "postprandial": [0.0, 0],
+                "random": [0.0, 0],
+            })
+            context = str(item.get("context") or "unspecified")
+            if context in ("fasting", "unspecified"):
+                group["fasting"][0] += value1
+                group["fasting"][1] += 1
+            elif context == "postprandial":
+                group["postprandial"][0] += value1
+                group["postprandial"][1] += 1
+            elif context in ("bedtime", "random"):
+                group["random"][0] += value1
+                group["random"][1] += 1
+        target = target_map.get((profile_key, metric))
+        if (
+            target is not None
+            and metric
+            and metric not in DAILY_ACCUMULATING_METRICS
+            and metric_over_target(metric, value1, value2, target)
+        ):
+            counts = window_target_over_counts.setdefault(profile_key, {})
+            counts[metric] = counts.get(metric, 0) + 1
+
+    def _window_glucose_alert(profile_key: str) -> bool:
+        group = window_glucose_groups.get(profile_key)
+        if not group:
+            return False
+        fasting = group["fasting"]
+        postprandial = group["postprandial"]
+        random_group = group["random"]
+        return bool(
+            (fasting[1] and fasting[0] / fasting[1] >= 7)
+            or (postprandial[1] and postprandial[0] / postprandial[1] >= 11.1)
+            or (random_group[1] and random_group[0] / random_group[1] >= 11.1)
+        )
+
     profiles = []
     attention_window_names: set = set()
     for name in names:
@@ -17052,6 +17183,35 @@ async def family_overview(days: int = 7):
                 return int(attention_symptom.get("max_severity") or 0) > int(
                     symptom.get("max_severity") or 0
                 )
+            # 第190轮 [13]：30 天分级产生的血压/血糖/目标/未达标告警
+            # 若 days 窗口内没有达标触发读数，同样标注「近 30 天」
+            if attention_label == "血压偏高":
+                peak = window_bp_peaks.get(name) or [0.0, 0.0]
+                if attention.get("level") == "warning":
+                    return not (peak[0] >= 160 or peak[1] >= 100)
+                return not (peak[0] >= 140 or peak[1] >= 90)
+            if attention_label == "血糖偏高":
+                return not _window_glucose_alert(name)
+            if attention_label.startswith("指标未达标"):
+                return not any(
+                    item.get("over_target")
+                    and not item.get("stale")
+                    and str(item.get("measured_at") or "")[:10] >= cutoff
+                    for item in (metrics or [])
+                )
+            member_target_alert = target_alert_by_profile.get(name)
+            if member_target_alert and attention_label == str(
+                member_target_alert.get("label") or ""
+            ):
+                counts = window_target_over_counts.get(name) or {}
+                wmax = max(counts.values()) if counts else 0
+                peak = window_bp_peaks.get(name) or [0.0, 0.0]
+                w_heavy = bool(
+                    "bp" in counts and (peak[0] >= 160 or peak[1] >= 100)
+                )
+                if str(member_target_alert.get("level") or "info") == "warning":
+                    return not (wmax >= 2 or w_heavy)
+                return wmax == 0
             return False
 
         if attention.get("level") != "ok" and _attention_from_older_window():

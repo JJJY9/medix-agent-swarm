@@ -395,7 +395,8 @@ def test_restored_snapshot_bound_to_question():
     # （第八十八轮起）
     start = source.index("async function send(question")
     # send 前部新增启动等待持久化（第一百一十九轮 [9]）：窗口放宽
-    head = source[start:start + 5600]
+    # 第190轮复核 [14]：在途打开早退分支新增标记保留块，窗口放宽到 7000
+    head = source[start:start + 7000]
     assert (
         "String(question || '').trim() !== lastRestoredComposerQuestion"
         in head
