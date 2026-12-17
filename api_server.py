@@ -5021,6 +5021,10 @@ async def list_sessions(
     risk = str(risk or "").strip().lower()
     if risk and risk not in RISK_FILTER_VALUES:
         raise HTTPException(status_code=400, detail="不支持的风险筛选")
+    # 第192轮 [5]：显式空档案筛选下按删除时间截断删档续聊会话用量
+    explicit_empty_profile = (
+        profile is not None and not _normalized_profile_key(profile)
+    )
 
     store = get_session_store()
     if risk:
@@ -5063,6 +5067,7 @@ async def list_sessions(
                 stats_batch = await asyncio.to_thread(
                     store.usage_by_session,
                     [item["id"] for item in batch_matched],
+                    deleted_live_cutoff=explicit_empty_profile,
                 )
                 matched_stats.update(stats_batch)
                 for stat in stats_batch.values():
@@ -5147,7 +5152,8 @@ async def list_sessions(
     }
     feedback = combined["feedback"]
     stats = await asyncio.to_thread(
-        store.usage_by_session, [item["id"] for item in sessions]
+        store.usage_by_session, [item["id"] for item in sessions],
+        deleted_live_cutoff=explicit_empty_profile,
     )
 
     summary: Dict[str, Any] = {
@@ -5353,7 +5359,10 @@ async def export_sessions_csv(
         items = filtered
 
     usage = await asyncio.to_thread(
-        store.usage_by_session, [item["id"] for item in items]
+        store.usage_by_session, [item["id"] for item in items],
+        deleted_live_cutoff=(
+            profile is not None and not _normalized_profile_key(profile)
+        ),
     )
     rows = [[
         "会话编号", "标题", "档案", "标签", "收藏", "归档",
@@ -8736,9 +8745,28 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
         linked_appointment_id = int(visit.get("followup_appointment_id") or 0)
         if linked_appointment_id:
             appointment = store.get_appointment(linked_appointment_id)
-            if appointment and int(
+            linked_owner = int(
                 appointment.get("owner_visit_id") or 0
-            ) not in (0, int(visit.get("id") or 0)):
+            ) if appointment else 0
+            if appointment and linked_owner == 0:
+                # 第192轮 [13]：遗留标记型预约按备注标记解析归属，
+                # 标记属于另一条就诊时不能抢占/释放其链接
+                try:
+                    linked_owner = int(
+                        store._appointment_owner_visit(
+                            appointment.get("note"),
+                            0,
+                            _normalized_profile_key(
+                                appointment.get("profile") or ""
+                            ),
+                            str(appointment.get("scheduled_at") or ""),
+                        ) or 0
+                    )
+                except Exception:
+                    linked_owner = 0
+            if appointment and linked_owner not in (
+                0, int(visit.get("id") or 0)
+            ):
                 # 遗留共享链接：预约 owner 属于另一条就诊，不能复用；
                 # 按未安排处理走新建/接管流程。否则后续写链接会因
                 # owner 校验失败，端点误报 404「记录不存在」
@@ -16064,6 +16092,8 @@ async def family_overview(days: int = 7):
 
     metrics_by_profile: Dict[str, List[Dict[str, Any]]] = {}
     critical_by_profile: Dict[str, Dict[str, Any]] = {}
+    # 第192轮复核 [6]：记录实际计入危急值的全部读数日期（最新 + 回溯）
+    critical_days_by_profile: Dict[str, List[str]] = {}
     stale_critical_by_profile: Dict[str, List[str]] = {}
     from core.lab_values import STALE_AFTER_DAYS as METRIC_STALE_DAYS
     from memory.session_store import critical_metric_alerts
@@ -16135,9 +16165,20 @@ async def family_overview(days: int = 7):
             })
             entry["count"] += 1
             if len(entry["items"]) < 3:
-                entry["items"].append(
-                    f"{label} {format_metric_value(item)}"
+                # 第192轮 [14]：最新危急读数不是今天时带日期，与窗口内
+                # 回溯条目同口径，避免旧读数被当成当前危急值
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                crit_suffix = (
+                    f"（{measured_day[5:]}）"
+                    if measured_day and measured_day != today_str else ""
                 )
+                entry["items"].append(
+                    f"{label} {format_metric_value(item)}{crit_suffix}"
+                )
+            if measured_day:
+                critical_days_by_profile.setdefault(
+                    profile, []
+                ).append(measured_day)
         metrics_by_profile.setdefault(profile, []).append({
             "metric": metric,
             "label": label,
@@ -16235,6 +16276,8 @@ async def family_overview(days: int = 7):
             "count": 0, "items": [],
         })
         entry["count"] += 1
+        if day:
+            critical_days_by_profile.setdefault(profile, []).append(day)
         if len(entry["items"]) < 3:
             suffix = f"（{day[5:]}）" if day else ""
             entry["items"].append(
@@ -17176,6 +17219,16 @@ async def family_overview(days: int = 7):
             # 第184轮复核三 [9]：只判断最终胜出的触发来源是否来自
             # days 窗口之外，不能因其它类别的计数差异误标注
             attention_label = str(attention.get("label") or "")
+            if attention_label.startswith("危急值"):
+                # 第192轮 [14]：危急读数来自 180 天新鲜期但超出 days
+                # 窗口时按近 180 天窗口标注；复核 [6] 改为使用完整
+                # 危急值日期集合（最新 + 180 天回溯扫描），任一读数
+                # 在窗口外即统一标注「近 180 天」（与 [15] 同口径）
+                crit_days = [
+                    day for day in critical_days_by_profile.get(name, [])
+                    if day
+                ]
+                return any(day < cutoff for day in crit_days)
             if attention_label.startswith("化验危急值"):
                 return int(attention_labs.get("critical") or 0) > int(
                     labs.get("critical") or 0
@@ -17192,18 +17245,49 @@ async def family_overview(days: int = 7):
             # 若 days 窗口内没有达标触发读数，同样标注「近 30 天」
             if attention_label == "血压偏高":
                 peak = window_bp_peaks.get(name) or [0.0, 0.0]
+                # 第192轮 [16]：详情峰值取自近 30 天聚合，窗口内峰值
+                # 更小说明详情含窗口外旧值，同样按近 30 天标注
+                full_peak = bp_peaks.get(name) or [0.0, 0.0]
+                if peak[0] < full_peak[0] or peak[1] < full_peak[1]:
+                    return True
                 if attention.get("level") == "warning":
                     return not (peak[0] >= 160 or peak[1] >= 100)
                 return not (peak[0] >= 140 or peak[1] >= 90)
             if attention_label == "血糖偏高":
-                return not _window_glucose_alert(name)
+                # 第192轮 [16]：详情均值按血糖组优先级取自近 30 天，
+                # 胜出组含窗口外读数时同样标注近 30 天
+                full_group = glucose_groups.get(name) or {}
+                win_group = window_glucose_groups.get(name) or {}
+                winner = ""
+                for group_key, threshold in (
+                    ("fasting", 7),
+                    ("postprandial", 11.1),
+                    ("random", 11.1),
+                ):
+                    bucket = full_group.get(group_key)
+                    if bucket and bucket[1] and (
+                        bucket[0] / bucket[1] >= threshold
+                    ):
+                        winner = group_key
+                        break
+                if not winner:
+                    return not _window_glucose_alert(name)
+                win_bucket = win_group.get(winner)
+                win_count = int(win_bucket[1]) if win_bucket else 0
+                full_count = int(full_group[winner][1])
+                return full_count > win_count
             if attention_label.startswith("指标未达标"):
-                return not any(
+                # 第192轮 [15]：任一未达标读数来自 days 窗口外时整条
+                # 告警按 max(days,30) 窗口标注，不把旧读数当近 N 天结论
+                return any(
                     item.get("over_target")
                     and not item.get("stale")
-                    and str(item.get("measured_at") or "")[:10] >= cutoff
+                    and str(item.get("measured_at") or "")[:10] < cutoff
                     for item in (metrics or [])
                 )
+            if attention_label == "最近会诊提示高风险":
+                # 第192轮 [21]：高危会诊来自 30 天窗口而超出 days 窗口
+                return not bool(risk_in_period.get(name, False))
             member_target_alert = target_alert_by_profile.get(name)
             if member_target_alert and attention_label == str(
                 member_target_alert.get("label") or ""
@@ -17231,11 +17315,17 @@ async def family_overview(days: int = 7):
             # 第184轮复核 [11]：触发关注的是超出本视图 days 窗口的
             # 8–30 天记录时，明确标注近 N 天窗口，避免与 days 展示
             # 计数/CSV 化验列互相矛盾
+            # 第192轮 [14]：危急值来自 180 天新鲜期，窗口按 180 天标注
+            older_window_days = (
+                METRIC_STALE_DAYS
+                if str(attention.get("label") or "").startswith("危急值")
+                else max(days, 30)
+            )
             attention = {
                 **attention,
-                "label": f"近 {max(days, 30)} 天"
+                "label": f"近 {older_window_days} 天"
                 f"{attention.get('label') or ''}",
-                "window_days": max(days, 30),
+                "window_days": older_window_days,
                 "in_period": False,
             }
         profiles.append({

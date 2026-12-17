@@ -1132,6 +1132,9 @@ def _bracket_stop_is_recent(suffix: str) -> bool:
 _PAST_USE_SUFFIX = re.compile(
     r"^(?:\s*(?:我|本人))?\s*(?:以前|之前|曾经|曾|既往|过去)\s*"
     r"(?:吃过|服用过|服过|用过)(?!量)"
+    # 第192轮 [6]：相对时间词（去年/上个月…）同样可是既往用药
+    r"|^(?:\s*(?:我|本人))?\s*(?:去年|前年|上年|上个月|上月|"
+    r"上上个月)\s*(?:吃过|服用过|服过|用过)(?!量)"
 )
 #: 「想/打算/准备停用华法林」「打算不吃华法林」是意图，当前仍在用药
 _INTENT_STOP_PREFIX = re.compile(
@@ -1644,6 +1647,12 @@ _PAST_USE_PREFIX = re.compile(
     r"[^，。；,.!?！？\n]{0,4}"
     r"(?:服用|口服|吃|用|注射|打|含服|滴|喷|喝|饮)"
     r"(?:过|了|过几次|过几次了)\s*(?:的)?\s*$"
+    # 第192轮 [6]：去年/前年/上个月吃过华法林仍是既往用药；
+    # 必须带完成体「过/了」，「上个月开始吃/去年一直吃」仍是当前用药
+    r"|(?:去年|前年|上年|上个月|上月|上上个月)"
+    r"[^，。；,.!?！？\n]{0,4}"
+    r"(?:服用|口服|吃|用|注射|打|含服|滴|喷|喝|饮)"
+    r"(?:过|了)(?!开始|到现在|至今)\s*(?:的)?\s*$"
 )
 #: 既往用药后的剂量延续（「以前吃2mg，现在吃5mg/一片」）：
 #: 仍是当前用药，不能按既往史跳过药名
@@ -2068,7 +2077,13 @@ _NEGATED_USE_PREFIX_EN = re.compile(
     r"(?:do not|don't|didn't|does not|not)\s+(?:take|taking|use|using)"
     r"\s*$|no longer\s+(?:taking|take|on|using|use)\s*$"
     r"|(?:have|has|had)(?:\s+not|\s*n't)\s+"
-    r"(?:been\s+(?:taking|using)|taken|used)\s*$",
+    r"(?:been\s+(?:taking|using)|taken|used)\s*$"
+    # 第192轮 [6]：never took/taken/used 与 not on 同样是否认用药；
+    # 复核 [2]：never 与动词之间只允许无动作副词，避免把
+    # never forget to take / never miss taking 误判为否认用药
+    r"|(?:never|not\s+ever)\s+(?:(?:really|actually|even|ever|once)\s+){0,2}"
+    r"(?:took|taken|take|taking|used|use|using|been\s+on|had)\s*$"
+    r"|not\s+on\s*$",
     re.IGNORECASE,
 )
 #: 英文否定用药后的近期时长：≤14 天/≤2 周、today/since yesterday
@@ -2519,7 +2534,26 @@ def _continuous_restart_matches(follow: str, alias_lower: str) -> bool:
             return True
     return False
 _PAST_USE_PREFIX_EN = re.compile(
-    r"(?:used to|previously|formerly)\s+(?:take|taking|use|using)?\s*$",
+    r"(?:used to|previously|formerly)\s+(?:take|taking|use|using)?\s*$"
+    # 第192轮 [6]：Last year I took warfarin / A year ago I took warfarin
+    r"|(?:last\s+(?:year|month)|(?:(?:a|one|two|three|\d+|a\s+few|few|"
+    r"several)\s+(?:years?|months?)|years?|months?)\s+ago)"
+    r"\s*(?:i\s+|he\s+|she\s+|they\s+)?(?:took|taken|used)"
+    r"\s+(?:my\s+)?(?:last\s+)?\s*$",
+    re.IGNORECASE,
+)
+#: 第192轮 [6]：英文药名后的远期时间语（took warfarin last year /
+#: a year ago）必须配合过去式动词前缀才按既往用药（I took warfarin
+#: this morning 仍是今天服药）
+_PAST_USE_VERB_PREFIX_EN = re.compile(
+    r"\b(?:took|taken|used|was\s+on|were\s+on)\s+"
+    r"(?:my\s+|the\s+)?(?:last\s+)?\s*$",
+    re.IGNORECASE,
+)
+_PAST_USE_SUFFIX_EN = re.compile(
+    r"^\s*(?:last\s+(?:year|month)|"
+    r"(?:(?:a|one|two|three|\d+|a\s+few|few|several)\s+"
+    r"(?:years?|months?)|years?|months?)\s+ago)\b",
     re.IGNORECASE,
 )
 
@@ -2827,6 +2861,11 @@ def _alias_matches(text: str, alias: str) -> bool:
                     and not _bracket_stop_is_recent(suffix)
                 )
                 or _PAST_USE_SUFFIX.search(suffix)
+                # 第192轮 [6]：took warfarin last year / a year ago
+                or (
+                    _PAST_USE_VERB_PREFIX_EN.search(prefix)
+                    and _PAST_USE_SUFFIX_EN.search(suffix)
+                )
                 or _STOPPED_USE_SUFFIX_EN.search(suffix)
                 or _EN_DOSE_STOP_RE.search(suffix)
                 or (
@@ -2985,6 +3024,11 @@ def _alias_matches(text: str, alias: str) -> bool:
                 and not _bracket_stop_is_recent(suffix)
             )
             or _PAST_USE_SUFFIX.search(suffix)
+            # 第192轮 [6]：took warfarin last year / a year ago
+            or (
+                _PAST_USE_VERB_PREFIX_EN.search(prefix)
+                and _PAST_USE_SUFFIX_EN.search(suffix)
+            )
             # 否定既往用药后紧跟拟用询问（没吃过布洛芬，想吃一片
             # 可以吗）仍按拟用参与相互作用；拟用宾语是其它药/食物
             # 时豁免不生效（第一百五十四轮 [7]、第一百五十五轮 [6]）
@@ -3298,6 +3342,9 @@ _FAMILY_MARKER_FALSE_FRIENDS = (
     "老婆饼", "老公饼", "老婆茶",
     "婆婆丁", "婆婆纳",
     "妈咪爱", "姑娘果", "女儿红", "女儿茶", "老爸茶",
+    # 第192轮 [18]：含亲属字的高频食品/品牌词同样不是家属主语
+    "老干妈", "老妈蹄花", "老妈兔头", "袋鼠妈妈", "宝宝霜",
+    "宝宝金水", "老爹鞋",
 )
 
 
