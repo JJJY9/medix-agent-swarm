@@ -12,7 +12,7 @@ Mem0 优势：
 - 内置去重和摘要
 """
 from typing import Dict, List, Any, Optional, Iterator
-from datetime import datetime
+from datetime import datetime, timedelta
 from loguru import logger
 import math
 import os
@@ -20,6 +20,35 @@ import threading
 import time
 
 from core.session_context import session_memory_scope
+
+
+def _memory_timestamp_before(stamp: str, cutoff: str) -> bool:
+    """第193轮 [12]：metadata.timestamp 是否早于删除时间窗 cutoff。
+
+    写入时间戳是微秒精度（datetime.now().isoformat()），而清理队列的
+    cutoff 可能是秒精度（timespec="seconds"）；不能按字符串比较——
+    「2026-06-17T10:00:00.500000」字符串上大于「2026-06-17T10:00:00」，
+    同秒写入的已删档案摘要会漏删。按 datetime 比较；秒精度 cutoff
+    覆盖整秒（删除发生在该秒内某时刻）。缺少/无法解析的时间戳按更早处理。
+    """
+    stamp_text = str(stamp or "").strip()
+    cutoff_text = str(cutoff or "").strip()
+    if not stamp_text:
+        return True
+    if not cutoff_text:
+        return False
+    try:
+        stamp_dt = datetime.fromisoformat(stamp_text)
+        cutoff_dt = datetime.fromisoformat(cutoff_text)
+    except (TypeError, ValueError):
+        return stamp_text < cutoff_text
+    if stamp_dt.tzinfo is not None and cutoff_dt.tzinfo is None:
+        stamp_dt = stamp_dt.replace(tzinfo=None)
+    elif stamp_dt.tzinfo is None and cutoff_dt.tzinfo is not None:
+        cutoff_dt = cutoff_dt.replace(tzinfo=None)
+    if cutoff_dt.microsecond == 0:
+        return stamp_dt < cutoff_dt + timedelta(seconds=1)
+    return stamp_dt < cutoff_dt
 
 #: 初始化失败后的重试冷却时间（秒），避免每次读写都重建客户端
 REINIT_COOLDOWN_SECONDS = 300.0
@@ -456,8 +485,9 @@ class LongTermMemory:
                 return False
             if before:
                 stamp = str(meta.get("timestamp") or "")
-                # 缺少时间戳的旧条目按更早处理
-                return not stamp or stamp < before
+                # 缺少时间戳的旧条目按更早处理；按 datetime 比较
+                # （秒精度 cutoff 覆盖整秒，第193轮 [12]）
+                return _memory_timestamp_before(stamp, before)
             return True
 
         deleted = self._delete_matching(
@@ -482,7 +512,7 @@ class LongTermMemory:
 
         def _older(meta: Dict[str, Any]) -> bool:
             stamp = str(meta.get("timestamp") or "")
-            return not stamp or stamp < cutoff
+            return _memory_timestamp_before(stamp, cutoff)
 
         return self._delete_matching(str(user_id or "medix_local")[:120], _older)
 

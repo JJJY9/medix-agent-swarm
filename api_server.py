@@ -17301,6 +17301,17 @@ async def family_overview(days: int = 7):
                     for metric, full_count in full_counts.items()
                 ):
                     return True
+                # 第193轮 [16]：目标告警详情的血压峰值取自近 30 天聚合
+                # （bp_show_peaks），窗口内峰值更小说明详情含窗口外达标
+                # 读数的高值，同样按近 30 天标注
+                if "bp" in full_counts:
+                    show = bp_show_peaks.get(name) or {}
+                    win_peak = window_bp_peaks.get(name) or [0.0, 0.0]
+                    if (
+                        float(show.get("sys", 0.0) or 0.0) > win_peak[0]
+                        or float(show.get("dia", 0.0) or 0.0) > win_peak[1]
+                    ):
+                        return True
                 wmax = max(counts.values()) if counts else 0
                 peak = window_bp_peaks.get(name) or [0.0, 0.0]
                 w_heavy = bool(
@@ -22735,7 +22746,14 @@ def _erase_long_term_before(
 def _cleanup_target_recreated(
     store: Any, profile: str, session_id: str, since: str
 ) -> bool:
-    """删除后同名档案/同号会话是否已重建。"""
+    """删除后同名档案/同号会话是否已重建。
+
+    第193轮复核 [R4][R6][R7]：删档时旧会话行只解绑不删除、data-only 档案
+    按约定保留健康数据——把它们判为「未重建」会走无时间窗的整段清理，
+    误删删档后续聊/新建 data-only 数据写入的新记忆。同秒写入的旧摘要
+    改由 long_term._memory_timestamp_before 的解析式比较（秒级 cutoff
+    覆盖整秒）删除，所以仍存在目标继续走时间窗清理即可。
+    """
     if not since:
         return False
     try:
