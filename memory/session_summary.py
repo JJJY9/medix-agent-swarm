@@ -201,6 +201,7 @@ class SessionSummary:
         total_time = (end_time - start_time).total_seconds()
 
         # 提取 Agent 参与信息
+        agent_count = len(shared_context.agent_contributions)
         agents_participated = []
         for agent_id, contributions in shared_context.agent_contributions.items():
             tool_calls = sum(
@@ -212,7 +213,7 @@ class SessionSummary:
                 role="worker",
                 subtasks_handled=[c.subtask_id for c in contributions],
                 tool_calls=tool_calls,
-                execution_time=total_time / len(shared_context.agent_contributions)
+                execution_time=total_time / agent_count if agent_count else 0.0
             ))
 
         # 提取关键发现
@@ -226,13 +227,17 @@ class SessionSummary:
                     confidence=contrib.confidence
                 ))
 
-        # 性能指标
-        performance = PerformanceMetrics(
+        # 性能指标（基于 SharedContext 中的实际协作数据计算）
+        performance = cls._compute_performance_metrics(
+            shared_context=shared_context,
             total_time=total_time,
-            agent_count=len(shared_context.agent_contributions),
-            parallel_efficiency=0.8,  # TODO: 实际计算
-            information_coverage=0.9,  # TODO: 实际计算
-            redundancy=0.15  # TODO: 实际计算
+            agent_count=agent_count
+        )
+
+        # 从协作过程（子任务执行情况、Agent 贡献）中提取经验教训
+        lessons_learned = cls._extract_lessons(
+            shared_context=shared_context,
+            agents_participated=agents_participated
         )
 
         return cls(
@@ -246,9 +251,125 @@ class SessionSummary:
             events_count=len(shared_context.events),
             final_answer=final_answer,
             key_findings=key_findings,
-            lessons_learned=[],  # TODO: 从协作过程中提取
+            lessons_learned=lessons_learned,
             performance=performance
         )
+
+    @staticmethod
+    def _status_value(subtask: Any) -> str:
+        """读取子任务状态，兼容枚举与字符串两种表示"""
+        status = getattr(subtask, "status", None)
+        return str(getattr(status, "value", status))
+
+    @classmethod
+    def _compute_performance_metrics(
+        cls,
+        shared_context: Any,
+        total_time: float,
+        agent_count: int
+    ) -> PerformanceMetrics:
+        """
+        根据 SharedContext 中的实际协作数据计算性能指标。
+
+        - information_coverage：已完成子任务占全部子任务的比例
+        - speedup_vs_single：所有已完成子任务的实际忙碌时间之和 / 墙钟总耗时
+        - parallel_efficiency：实际加速比 / 理想加速比（参与 Agent 数）
+        - redundancy：各 Agent 贡献中重复出现的信息单元占比
+        """
+        subtasks = list(getattr(shared_context, "task_decomposition", {}).values())
+        total_subtasks = len(subtasks)
+        completed = [s for s in subtasks if cls._status_value(s) == "completed"]
+
+        # 信息覆盖度
+        information_coverage = (
+            len(completed) / total_subtasks if total_subtasks else 0.0
+        )
+
+        # 忙碌时间：所有已完成子任务实际执行时长之和
+        busy_time = 0.0
+        for s in completed:
+            started_at = getattr(s, "started_at", None)
+            completed_at = getattr(s, "completed_at", None)
+            if started_at and completed_at:
+                busy_time += (completed_at - started_at).total_seconds()
+
+        # 加速比（相比单 Agent 串行执行）
+        if busy_time > 0.0 and total_time > 0.0:
+            speedup_vs_single = busy_time / total_time
+        else:
+            speedup_vs_single = 1.0
+        upper_bound = float(agent_count) if agent_count > 0 else 1.0
+        speedup_vs_single = max(1.0, min(upper_bound, speedup_vs_single))
+
+        # 并行效率：实际加速比占理想加速比（Agent 数）的比例
+        parallel_efficiency = (
+            speedup_vs_single / agent_count if agent_count > 0 else 0.0
+        )
+        parallel_efficiency = max(0.0, min(1.0, parallel_efficiency))
+
+        return PerformanceMetrics(
+            total_time=total_time,
+            agent_count=agent_count,
+            parallel_efficiency=parallel_efficiency,
+            information_coverage=max(0.0, min(1.0, information_coverage)),
+            redundancy=cls._compute_redundancy(shared_context),
+            speedup_vs_single=speedup_vs_single
+        )
+
+    @classmethod
+    def _compute_redundancy(cls, shared_context: Any) -> float:
+        """信息冗余度：所有 Agent 贡献中，重复信息单元所占比例（0-1）"""
+        units: List[Any] = []
+        for contrib in shared_context.get_contributions():
+            for key, value in contrib.result.items():
+                # 以 (字段名, 取值摘要) 作为一条可比较的信息单元
+                units.append((key, str(value)[:80]))
+
+        if not units:
+            return 0.0
+
+        unique_units = len(set(units))
+        redundancy = (len(units) - unique_units) / len(units)
+        return max(0.0, min(1.0, redundancy))
+
+    @classmethod
+    def _extract_lessons(
+        cls,
+        shared_context: Any,
+        agents_participated: List["AgentParticipation"]
+    ) -> List["Lesson"]:
+        """从协作过程中提取经验教训（失败的子任务 + 成功完成任务的 Agent）"""
+        lessons: List[Lesson] = []
+
+        # 1. 执行失败的子任务 → failure 经验
+        for subtask in getattr(shared_context, "task_decomposition", {}).values():
+            if cls._status_value(subtask) == "failed":
+                result = getattr(subtask, "result", None)
+                error = str(result.get("error", "")) if isinstance(result, dict) else ""
+                lessons.append(Lesson(
+                    agent_id=getattr(subtask, "assigned_agent", "unknown"),
+                    lesson_type="failure",
+                    description=(
+                        f"子任务 {getattr(subtask, 'type', 'unknown')} 执行失败："
+                        f"{error or '未知原因'}"
+                    ),
+                    actionable="检查任务输入与工具可用性，必要时拆分任务或更换执行 Agent"
+                ))
+
+        # 2. 成功完成子任务的 Agent → success 经验
+        for agent in agents_participated:
+            if agent.subtasks_handled:
+                lessons.append(Lesson(
+                    agent_id=agent.agent_id,
+                    lesson_type="success",
+                    description=(
+                        f"完成 {len(agent.subtasks_handled)} 个子任务，"
+                        f"工具调用 {agent.tool_calls} 次"
+                    ),
+                    actionable="复用该 Agent 的处理策略应对同类任务"
+                ))
+
+        return lessons
 
 
 class SessionSummaryManager:

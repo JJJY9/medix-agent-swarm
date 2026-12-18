@@ -2,24 +2,26 @@
 
 基于 Skills-Agent 两层架构的多智能体协作医疗助手系统，融合 Agent Loop、Agent Swarm、记忆管理和 Milvus 知识库。
 
-## 📌 项目来源与改动说明
+## 📌 项目背景
 
-**本仓库的核心代码（Agent 架构、Skills、Swarm 协作、记忆系统、知识库）由他人编写，非本人原创。**
-本人在此基础上完成了 Windows 平台适配、缺陷修复与 Web 前端开发。
+本项目基于 MediX 多智能体医疗助手二次开发，已获原作者授权公开。
 
-原项目未附带 LICENSE 文件，按默认著作权法属于「保留所有权利」。因此本仓库目前设为**私有**，
-未经原作者许可不应公开分发或用于商业用途。
+原始版本运行于 macOS，依赖 Milvus Lite 与作者本机配置文件。本版本完成了 Windows 平台适配、
+后端接口化与整套前端界面开发，改动清单见下。
 
-### 本版本相对原项目的主要改动
+### 本版本完成的工作
 
-| 改动 | 说明 |
-|------|------|
-| 修复模块文件名 | `swarm/events.py` 和 `validation/auto_fixer.py` 被改名为带时间戳的备份名，导致 `import swarm` 直接失败 |
-| 移除硬编码路径 | `core/llm_client.py` 里写死了 macOS 路径，改为按文件位置动态解析，并支持 `.env` 覆盖 |
-| 新增 Windows 向量库降级 | Milvus Lite 官方不支持 Windows，`knowledge/local_vector_store.py` 用 numpy 实现了接口一致的本地向量库，自动接管 |
-| 新增 Web 界面 | `api_server.py`（FastAPI）+ `web/`（原生 HTML/CSS/JS），含 SSE 流式接口与会诊面板 |
-| 修复 GBK 编码崩溃 | 中文 Windows 控制台默认 GBK，打印 emoji 抛 `UnicodeEncodeError` |
-| 新增工程配套 | `.vscode/` 运行配置、`.env.example`、运行截图脚本、端到端验证脚本 |
+| 方向 | 问题 | 做法 |
+|------|------|------|
+| 平台适配 | Milvus Lite 官方只发布 Linux / macOS wheel，Windows 上 `MilvusClient` 直接报 `No module named 'milvus_lite'` | 实现接口对齐的纯 numpy 向量库作为降级后端，`MedicalKnowledgeBase` 无需区分平台，自动接管 |
+| 平台适配 | 中文 Windows 控制台默认 GBK，打印 emoji 抛 `UnicodeEncodeError` 导致 CLI 启动即崩 | 两个入口统一重配置 stdout/stderr 编码 |
+| 配置重构 | `core/llm_client.py` 写死作者本机的 macOS 路径，换机器就无法导入 | 改为按文件位置动态解析，并支持 `.env` 覆盖，环境变量优先级高于配置文件 |
+| 缺陷修复 | `swarm/events.py`、`validation/auto_fixer.py` 被改名成带时间戳的备份名，`import swarm` 直接失败 | 恢复文件名 |
+| 后端 | 原项目只有命令行交互入口 | 新增 `api_server.py`（FastAPI），提供同步问答与 SSE 流式问答接口 |
+| 前端 | 原项目无界面 | 从零实现 `web/`：心电监护可视化、多科室协作面板、分节意见书渲染、窄屏响应式布局 |
+| 工程配套 | — | VSCode 调试配置、`.env` 配置机制、运行截图脚本、端到端验证脚本 |
+
+> 底层架构（Agent Loop、Agent Swarm、Skills 体系、记忆系统、Milvus 知识库）由原作者设计实现。
 
 ## 📋 项目概述
 
