@@ -353,6 +353,13 @@ def _system_followup_reminder(raw: Any) -> bool:
     return False
 
 
+#: 第196轮复核 [10]：预约改名后缀分隔符（旧标题须是有界前缀）
+_REMINDER_RENAME_SUFFIX_SEPARATORS = (
+    "（", "(", " ", "　", "-", "—", "–", "－", "·", "/", "／",
+    "，", ",", "：", ":", "【", "[",
+)
+
+
 def _reminder_auto_for_appointment(
     raw: Any, appt_title: Any, backup_appt_title: Any = ""
 ) -> bool:
@@ -383,6 +390,26 @@ def _reminder_auto_for_appointment(
             if bare
         }
         if bare_title and appt_bares and bare_title not in appt_bares:
+            # 第196轮 [10]：只有提醒/CSV 导入时没有备份预约标题，本地
+            # 预约被改名会让自动复诊提醒的标题对不上；预约本身也是
+            # 「复诊：/就诊：」系统文案、提醒仍为严格系统文案且原标题
+            # 是预约新标题的有界前缀（高血压 → 高血压（调整））时，按
+            # 同一自动提醒处理。第196轮复核 [10]：不能做无边界子串
+            # 包含（手工「复诊：血压」「复诊：带医保卡」会被吞掉）
+            if (
+                not str(backup_appt_title or "").strip()
+                and appt.startswith(("复诊：", "就诊："))
+                and _system_followup_reminder(raw)
+                and len(bare_title) >= 2
+                and any(
+                    bare.startswith(bare_title)
+                    and bare[len(bare_title):len(bare_title) + 1]
+                    in _REMINDER_RENAME_SUFFIX_SEPARATORS
+                    for bare in appt_bares
+                    if bare and bare != bare_title
+                )
+            ):
+                return True
             return False
         return _system_followup_reminder(raw) or (
             bool(bare_title) and bare_title in appt_bares
@@ -3225,6 +3252,40 @@ def _validate_export_payload(payload: Dict[str, Any]) -> None:
         )
 
 
+#: 第196轮复核 [8][9]：parse_risk_level 可解析的风险分级词形（SQL 预过滤）。
+#: 不用裸「风险/危」：普通「降低复发风险/危险症状」答复会挤占候选窗口。
+_RISK_ANSWER_KEYWORDS = (
+    "风险等级", "风险程度", "风险评级", "综合风险", "整体风险",
+    "高风险", "高度风险", "中风险", "中等风险", "低风险",
+    "风险较低", "风险不高", "风险：", "风险:",
+    "高危", "中危", "低危", "紧急",
+)
+
+
+def _risk_answer_keyword_sql(alias: str) -> str:
+    """风险候选答复的关键词 SQL 预过滤片段。"""
+    return "(" + " OR ".join(
+        f"{alias}.content LIKE '%{keyword}%'"
+        for keyword in _RISK_ANSWER_KEYWORDS
+    ) + ")"
+
+
+def _risk_tag_rank_sql(alias: str) -> str:
+    """第196轮复核 [3]：显式「风险等级」且带等级词的答复优先。
+
+    仅提及「风险等级」但无等级词的不可解析答复（风险等级需结合检查
+    判断）不能盖掉更新的可解析分级。
+    """
+    level_like = " OR ".join(
+        f"{alias}.content LIKE '%{word}%'"
+        for word in ("高", "中", "低", "紧急")
+    )
+    return (
+        f"(CASE WHEN {alias}.content LIKE '%风险等级%'"
+        f" AND ({level_like}) THEN 0 ELSE 1 END)"
+    )
+
+
 class SessionStore:
     """基于 SQLite 的会话与消息存储。"""
 
@@ -5240,18 +5301,13 @@ class SessionStore:
                      ORDER BY m.id DESC LIMIT 1) AS last_answer,
                    (SELECT substr(content, 1, 2000) FROM messages m
                      WHERE m.session_id = s.id AND m.role = 'assistant'
-                       AND (
-                           content LIKE '%风险等级%'
-                           OR content LIKE '%高危%'
-                           OR content LIKE '%中危%'
-                           OR content LIKE '%低危%'
-                           OR content LIKE '%紧急%'
-                       ){live_clause}
+                       AND {_risk_answer_keyword_sql('m')}{live_clause}
                      AND content NOT LIKE '%风险等级：不确定%'
                      -- 优先真正的分级答复：普通追问里的「紧急就医」
                      -- 不应盖掉本会话最近一次风险等级评估
-                     ORDER BY (CASE WHEN content LIKE '%风险等级%'
-                                    THEN 0 ELSE 1 END), m.id DESC
+                     -- 第196轮复核 [3][8]：词表覆盖高风险等解析写法，
+                     -- 且需带等级词才算显式分级
+                     ORDER BY {_risk_tag_rank_sql('m')}, m.id DESC
                      LIMIT 1) AS last_risk_answer
               FROM sessions s
         """
@@ -5421,17 +5477,10 @@ class SessionStore:
                        SELECT substr(m.content, 1, 2000)
                          FROM messages m
                         WHERE m.session_id = s.id AND m.role = 'assistant'
-                          AND (
-                              content LIKE '%风险等级%'
-                              OR content LIKE '%高危%'
-                              OR content LIKE '%中危%'
-                              OR content LIKE '%低危%'
-                              OR content LIKE '%紧急%'
-                          )
+                          AND {_risk_answer_keyword_sql('m')}
                         AND content NOT LIKE '%风险等级：不确定%'
                           AND {live_message_clause}
-                        ORDER BY (CASE WHEN content LIKE '%风险等级%'
-                                       THEN 0 ELSE 1 END), m.id DESC
+                        ORDER BY {_risk_tag_rank_sql('m')}, m.id DESC
                         LIMIT 1
                    ) AS last_risk_answer"""
         with self._lock:
@@ -5533,14 +5582,8 @@ class SessionStore:
                              FROM messages m
                             WHERE m.session_id = l.id
                               AND m.role = 'assistant'
-                              AND (
-                                  m.content LIKE '%风险等级%'
-                                  OR m.content LIKE '%高危%'
-                                  OR m.content LIKE '%中危%'
-                                  OR m.content LIKE '%低危%'
-                                  OR m.content LIKE '%紧急%'
-                              )
-                            ORDER BY m.id DESC LIMIT 1
+                              AND {_risk_answer_keyword_sql('m')}
+                            ORDER BY {_risk_tag_rank_sql('m')}, m.id DESC LIMIT 1
                        ),
                        (
                            SELECT substr(m.content, 1, 2000)
@@ -5556,14 +5599,8 @@ class SessionStore:
                              FROM messages m
                             WHERE m.session_id = l.id
                               AND m.role = 'assistant'
-                              AND (
-                                  m.content LIKE '%风险等级%'
-                                  OR m.content LIKE '%高危%'
-                                  OR m.content LIKE '%中危%'
-                                  OR m.content LIKE '%低危%'
-                                  OR m.content LIKE '%紧急%'
-                              )
-                            ORDER BY m.id DESC LIMIT 1
+                              AND {_risk_answer_keyword_sql('m')}
+                            ORDER BY {_risk_tag_rank_sql('m')}, m.id DESC LIMIT 1
                        ),
                        (
                            SELECT m.created_at
@@ -5605,20 +5642,16 @@ class SessionStore:
                        ROW_NUMBER() OVER (
                            PARTITION BY s.profile
                            ORDER BY
-                               CASE WHEN m.content LIKE '%风险等级%'
-                                    THEN 0 ELSE 1 END,
+                               {_risk_tag_rank_sql('m')},
                                m.created_at DESC, m.id DESC
                        ) AS rn
                   FROM messages m
                   JOIN sessions s ON s.id = m.session_id
                  WHERE m.role = 'assistant'
-                   AND (
-                       m.content LIKE '%风险等级%'
-                       OR m.content LIKE '%高危%'
-                       OR m.content LIKE '%中危%'
-                       OR m.content LIKE '%低危%'
-                       OR m.content LIKE '%紧急%'
-                   )
+                   -- 第196轮 [5]、复核 [8][9]：预过滤覆盖 parse_risk_level
+                   -- 支持的高风险/高度风险/中等风险/风险较低/综合风险：高
+                   -- 等写法，且不匹配普通「风险/危险」措辞
+                   AND {_risk_answer_keyword_sql('m')}
                    -- 模板化的「风险等级：不确定」无法解析，不应挤占
                    -- 回溯窗口把更早的真正分级答复挤出候选
                    AND m.content NOT LIKE '%风险等级：不确定%'
@@ -5705,12 +5738,16 @@ class SessionStore:
             " (SELECT substr(m4.content, 1, 2000) FROM messages m4"
             "   WHERE m4.session_id = s.id AND m4.role = 'assistant'"
             "   AND m4.created_at >= ? AND m4.created_at < ?"
-            "   AND (m4.content LIKE '%风险等级%'"
-            "     OR m4.content LIKE '%高危%' OR m4.content LIKE '%中危%'"
-            "     OR m4.content LIKE '%低危%' OR m4.content LIKE '%紧急%')"
-            "   AND m4.content NOT LIKE '%风险等级：不确定%'"
+            "   AND " + _risk_answer_keyword_sql("m4")
+            + "   AND m4.content NOT LIKE '%风险等级：不确定%'"
             "   AND " + live_m4
-            + " ORDER BY m4.created_at DESC, m4.id DESC LIMIT 1"
+            # 第196轮 [13][17]、复核 [3][8]：与 list_sessions_for_timeline
+            # 同口径，词表覆盖高风险等解析写法，且只有带等级词的显式
+            # 「风险等级」答复优先，普通追问里的紧急就医/高危字样
+            # 不能盖掉本会话最近一次风险分级
+            + " ORDER BY " + _risk_tag_rank_sql("m4")
+            + ", m4.created_at DESC, m4.id DESC"
+            " LIMIT 1"
             ") AS last_risk_answer"
             " FROM messages m JOIN sessions s ON s.id = m.session_id"
             f" WHERE {' AND '.join(conditions)}"
@@ -7494,6 +7531,17 @@ class SessionStore:
                         and stored_src == current_scope
                         and stored_raw == str(raw_id)
                     )
+                    if (
+                        not cache_hit
+                        and current_scope
+                        and stored_src != current_scope
+                    ):
+                        # 第196轮 [9]：已有其它来源侧车不覆盖，但为本来源
+                        # 追加行级 raw 映射，重导本来源备份仍可认领
+                        self._append_import_row_origin_alias(
+                            table, candidate, raw_id, current_scope
+                        )
+                        cache_hit = True
                 if cache_hit:
                     origin_cache = state.get((table, "__raw_origins__"))
                     if isinstance(origin_cache, dict):
@@ -7571,7 +7619,49 @@ class SessionStore:
                                     ):
                                         raw_text = str(local_key)
                                     else:
-                                        continue
+                                        # 第196轮 [9]：合并多来源备份后
+                                        # 重导后一来源：主侧车仍属首个
+                                        # 来源，按多来源映射取本来源的
+                                        # 原始主键
+                                        extra_raw = (
+                                            self._extra_import_row_origin(
+                                                table,
+                                                local_key,
+                                                current_source,
+                                            )
+                                            if current_source else None
+                                        )
+                                        if extra_raw is None:
+                                            continue
+                                        raw_text = str(extra_raw)
+                                else:
+                                    # 第196轮 [4]：本安装自己的备份里行原始
+                                    # 主键恒为导出时本地 id；从更早本机备份
+                                    # 恢复插入的行换了新本地 id，侧车仍是
+                                    # 旧原始主键，旧原始主键已不在本备份时
+                                    # 按本地 id 归一化，避免重导补插旧副本
+                                    own_source = str(
+                                        self.get_app_state(
+                                            "backup_source_id"
+                                        )
+                                        or ""
+                                    )
+                                    try:
+                                        stored_raw_int = int(raw_text)
+                                    except (TypeError, ValueError):
+                                        stored_raw_int = None
+                                    if (
+                                        own_source
+                                        and current_source == own_source
+                                        and not stored_source.startswith(
+                                            "legacy:"
+                                        )
+                                        and backup_ids
+                                        and stored_raw_int
+                                        not in backup_ids
+                                        and local_key in backup_ids
+                                    ):
+                                        raw_text = str(local_key)
                             else:
                                 # 第一百五十一轮写入的纯数字侧车：
                                 # 仅当该行的导入来源包含当前备份源，且
@@ -15627,11 +15717,89 @@ class SessionStore:
             stored_source, sep, _raw_text = value.rpartition(":")
             if not sep or stored_source.startswith("legacy:"):
                 continue
-            if stored_source == own_source:
-                continue
+            # 第196轮 [4]：本安装备份中行原始主键恒为导出时本地 id，
+            # 本机来源的侧车（含旧原始主键）同样按本地 id 认领
             if local_id == raw_value:
                 hits.append(local_id)
         return hits
+
+    def _append_import_row_origin_alias(
+        self, table: str, local_id: Any, raw_id: Any, source: str
+    ) -> None:
+        """第196轮 [9]：合并多来源备份时追加其它来源的行级 raw 映射。
+
+        主侧车 import_raw_origin 只保存首个来源；被后续来源认领的行
+        把「来源:原始主键」追加到多来源映射，重导任一包含该记录的
+        备份仍能按行级来源认领编辑后的存活行。
+        """
+        src = str(source or "").strip()
+        if not src:
+            return
+        try:
+            local_value = int(local_id)
+            raw_value = int(raw_id)
+        except (TypeError, ValueError):
+            return
+        if local_value <= 0:
+            return
+        entry = f"{src}:{raw_value}"[:200]
+        key = f"import_raw_origin_multi:{table}:{local_value}"
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM app_state WHERE key = ?", (key,)
+            ).fetchone()
+            entries: List[str] = []
+            if row is not None:
+                try:
+                    parsed = json.loads(str(row["value"] or "[]"))
+                except (TypeError, ValueError):
+                    parsed = []
+                if isinstance(parsed, list):
+                    entries = [str(x) for x in parsed if x]
+            if entry not in entries:
+                entries.append(entry)
+            self._conn.execute(
+                "INSERT INTO app_state(key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, json.dumps(entries, ensure_ascii=False)[:4000]),
+            )
+        except sqlite3.Error:
+            pass
+
+    def _extra_import_row_origin(
+        self, table: str, local_id: Any, source: str
+    ) -> Optional[int]:
+        """第196轮 [9]：读取多来源映射里属于 source 的原始主键。"""
+        src = str(source or "").strip()
+        if not src:
+            return None
+        try:
+            local_value = int(local_id)
+        except (TypeError, ValueError):
+            return None
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM app_state WHERE key = ?",
+                (f"import_raw_origin_multi:{table}:{local_value}",),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(str(row["value"] or "[]"))
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed, list):
+            return None
+        for item in parsed:
+            stored_src, sep, stored_raw = str(item or "").rpartition(":")
+            if sep and stored_src == src:
+                try:
+                    return int(stored_raw)
+                except (TypeError, ValueError):
+                    continue
+        return None
 
     def _record_import_row_origin(
         self, table: str, local_id: Any, raw_id: Any

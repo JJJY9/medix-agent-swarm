@@ -2475,7 +2475,7 @@ def _auth_global_budget_retry(request: Request) -> float:
     """
     if not (
         _is_ipv6_source_key(_budget_source_key(request))
-        or _forwarded_address_unprovable(request)
+        or _forwarded_budget_unprovable(request)
     ):
         return 0.0
     blocked, retry = auth_failure_limiter_ipv6_global.is_blocked("ipv6")
@@ -2520,6 +2520,28 @@ def _forwarded_address_unprovable(request: Request) -> bool:
         and _is_trusted_proxy_peer(peer)
         and _forwarded_client_address(request)
         and not _forwarded_appended_address(request)
+    )
+
+
+def _forwarded_address_declared_unresolved(request: Request) -> bool:
+    """第196轮复核 [5]：受信代理声明了地址头但解析失败（unknown/畸形）
+    且代理追加项不可证明；与「可解析但来自客户端左项」同属不可证明来源，
+    同样计入 IPv6 全局失败预算。"""
+    peer = request.client.host if request.client else ""
+    return bool(
+        _trust_proxy_headers()
+        and _is_trusted_proxy_peer(peer)
+        and not _forwarded_client_address(request)
+        and not _forwarded_appended_address(request)
+        and _has_forwarded_address_header(request)
+    )
+
+
+def _forwarded_budget_unprovable(request: Request) -> bool:
+    """第196轮复核 [4][5]：全局失败预算需覆盖的来源不可证明情形。"""
+    return (
+        _forwarded_address_unprovable(request)
+        or _forwarded_address_declared_unresolved(request)
     )
 
 
@@ -4211,11 +4233,12 @@ async def require_access_token(request: Request, call_next):
             if not known_token:
                 if (
                     _is_ipv6_source_key(_budget_source_key(request))
-                    or _forwarded_address_unprovable(request)
+                    or _forwarded_budget_unprovable(request)
                 ):
                     # 闸门分支同样受「不按前缀分桶」的 IPv6 全局失败
                     # 预算约束：多级/多元素代理头下轮换 /64 不能靠每次
                     # 新桶绕过硬上限；正确令牌仍直通
+                    # 第196轮复核 [5]：解析失败的声明头同样是不可证明来源
                     global_blocked, global_retry = (
                         auth_failure_limiter_ipv6_global.is_blocked("ipv6")
                     )
@@ -4487,6 +4510,32 @@ async def require_access_token(request: Request, call_next):
                     # 受信代理改写出的回环别名（127.0.0.2…）不能各自开
                     # 新桶：回环来源的失败统一按代理对端计数
                     limiter_key = loopback_bucket_key
+                # 第196轮 [12]、复核 [4][5]：IPv6 全局失败预算记账提前到
+                # spoof-src 单源封顶之前——不可证明来源的失败同样计入全局
+                # 预算，不能被提前 429 截断（否则全局 60 次/5 分钟上限
+                # 永不触发、比较闸门前的全局预检形同虚设）
+                if (
+                    _is_ipv6_source_key(budget_key)
+                    or _forwarded_budget_unprovable(request)
+                ):
+                    # 跨 /64 轮换源地址：全局预算同样计数，超过后
+                    # 整段 IPv6 比较被限速，而不是每 /64 各有一份额度；
+                    # NAT64 单地址桶同样计入，否则轮换映射地址放大猜解。
+                    # 单源贡献上限：同一 /64 最多消耗 10 次，不能一家
+                    # 打满整份预算（第七十九轮）
+                    if _forwarded_budget_unprovable(request):
+                        # 第196轮复核 [4]：不可证明来源的「单源」键来自
+                        # 客户端可伪造的左项，固定伪造地址也会被单源上限
+                        # 截断而永远到不了全局上限；每次失败都计入全局
+                        auth_failure_limiter_ipv6_global.check("ipv6")
+                    else:
+                        source_budget_ok, _source_retry = (
+                            _ipv6_source_budget_limiter().check(
+                                f"ipv6-src:{budget_key}"
+                            )
+                        )
+                        if source_budget_ok:
+                            auth_failure_limiter_ipv6_global.check("ipv6")
                 if gate_unprovable:
                     # 来源地址不可证明（仅来自客户端可影响的左项）：
                     # 失败记入独立 spoof 桶，绝不写进被害者真实地址桶
@@ -4566,22 +4615,6 @@ async def require_access_token(request: Request, call_next):
                     )
                 else:
                     allowed, retry_after = limiter.check(limiter_key)
-                if (
-                    _is_ipv6_source_key(budget_key)
-                    or _forwarded_address_unprovable(request)
-                ):
-                    # 跨 /64 轮换源地址：全局预算同样计数，超过后
-                    # 整段 IPv6 比较被限速，而不是每 /64 各有一份额度；
-                    # NAT64 单地址桶同样计入，否则轮换映射地址放大猜解。
-                    # 单源贡献上限：同一 /64 最多消耗 10 次，不能一家
-                    # 打满整份预算（第七十九轮）
-                    source_budget_ok, _source_retry = (
-                        _ipv6_source_budget_limiter().check(
-                            f"ipv6-src:{budget_key}"
-                        )
-                    )
-                    if source_budget_ok:
-                        auth_failure_limiter_ipv6_global.check("ipv6")
                 if not allowed:
                     return add_security_headers(JSONResponse(
                         status_code=429,
@@ -9078,7 +9111,10 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
             # followup_reminder_id，否则删除手工提醒会误写预约墓碑。
             # 第194轮复核 [R10]：用严格系统文案口径，手工标题/备注
             # （「复诊：带医保卡」「复诊时带医保卡」）不算自动提醒
-            from memory.session_store import _system_followup_reminder
+            from memory.session_store import (
+                _reminder_auto_for_appointment,
+                _system_followup_reminder,
+            )
 
             reminders = store.list_reminders(False, profile)
             appt_reminders = [
@@ -9091,14 +9127,26 @@ def _schedule_followup_sync(store, visit_id: int) -> Dict[str, Any]:
                 if _system_followup_reminder(candidate):
                     reminder = candidate
                     break
+            appt_title_text = str(
+                appointment.get("title") or ""
+            ).strip()
+            if reminder is None and appt_title_text:
+                # 第196轮 [11]：备注被改写的自动复诊提醒（标题仍是系统
+                # 「复诊：/就诊：+预约标题」文案）即使预约上另有手工待办
+                # 也按标题识别复用，不受唯一待办数量限制
+                auto_matched = [
+                    candidate for candidate in appt_reminders
+                    if _reminder_auto_for_appointment(
+                        candidate, appt_title_text
+                    )
+                ]
+                if len(auto_matched) == 1:
+                    reminder = auto_matched[0]
             if reminder is None and len(appt_reminders) == 1:
                 # 第194轮复核 [S10]：唯一的待办标题仍是系统按预约标题
                 # 生成的文案（备注被用户改写过）时复用，避免重复新建
                 # 提醒；第194轮复核 [T9]：手工标题「复诊：带医保卡」与
                 # 预约标题不一致，不能仅凭前缀被当成自动提醒
-                appt_title_text = str(
-                    appointment.get("title") or ""
-                ).strip()
                 only_title = str(
                     appt_reminders[0].get("title") or ""
                 ).strip()
@@ -20434,6 +20482,28 @@ async def export_health_dossier(
     dossier_known_ids = {
         str(item.get("id") or "") for item in sessions
     }
+    dossier_msg_by_id = {
+        str(item.get("id") or ""): item
+        for item in dossier_msg_sessions
+        if str(item.get("id") or "")
+    }
+    for item in sessions:
+        # 第196轮 [14]：by_updated 命中的续聊旧会话按窗口内活动日期与
+        # 窗口内风险答复展示，与时间线/月历口径一致，不把几十天前的
+        # 创建日期和窗口外旧风险放进「近 N 天会诊」
+        msg_item = dossier_msg_by_id.get(str(item.get("id") or ""))
+        if msg_item is None:
+            continue
+        if str(item.get("created_at") or "")[:10] < str(cutoff)[:10]:
+            last_at = str(msg_item.get("last_at") or "")
+            if last_at:
+                item["created_at"] = last_at
+                item["updated_at"] = last_at
+            window_risk = msg_item.get("risk_text") or ""
+            item["risk_text"] = window_risk
+            # 第196轮复核 [11]：同时覆盖 last_answer，避免窗口内没有
+            # 助手答复时渲染回退到全历史旧答复显示窗口外旧风险
+            item["last_answer"] = window_risk
     for msg_session in dossier_msg_sessions:
         sid = str(msg_session.get("id") or "")
         if not sid or sid in dossier_known_ids:

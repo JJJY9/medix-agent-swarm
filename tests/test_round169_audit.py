@@ -330,9 +330,17 @@ def test_web_overflow_removal_respects_owner():
     ).read_text(encoding="utf-8").replace("\r\n", "\n")
     assert "function draftOverflowOwnedBySession(ownerValue)" in source
     assert "function draftOverflowOwnedByCurrentSession()" in source
+    # 第196轮 [15]：页面加载后从未展示过的溢出尾部（draftOverflowHidden）
+    # 不能因清空输入被静默删除，仅 else 分支移除
     assert (
         "if (draftOverflowOwnedBySession(ownerSnapshot)) {\n"
-        "          safeSessionRemove(DRAFT_OVERFLOW_KEY);"
+        "          if (draftOverflowHidden) {\n"
+    ) in source
+    assert (
+        "          } else {\n"
+        "            safeSessionRemove(DRAFT_OVERFLOW_KEY);\n"
+        "          }\n"
+        "        }"
     ) in source
     # 会话作用域守卫见第一百七十轮 [10]
     assert source.count(
