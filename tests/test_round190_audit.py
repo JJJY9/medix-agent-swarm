@@ -243,7 +243,10 @@ def test_inflight_restored_on_bound_session_marked_unassigned():
     block = source[start:start + 5200]
     assert "adoptedSharedSession" in block
     assert "draftProfileMemory = UNASSIGNED_DRAFT_PROFILE;" in block
-    assert "initialSessionFromUrl && deepLinkedSession" in block
+    # 第195轮 [5]：未消费深链丢掉 ?session= 后不再要求 URL 参数，
+    # 以「深链未渲染」为准
+    assert "deepLinkedSession && renderedSessionId !== sessionId" in block
+    assert "(initialSessionFromUrl && deepLinkedSession)" not in block
 
 
 # ---------------------------------------------------------------- [6]

@@ -501,7 +501,9 @@ def test_frontend_round52_guards():
             "const controller = new AbortController();", send_start
         )
     ]
-    assert "els.empty && !els.thread.querySelector('.turn')" in send
+    # 第195轮复核二 [12]：空态恢复抽成 restoreEmptyStateIfBlank（受
+    # composerSubmit 限制改为程序化拒绝同样恢复）
+    assert "restoreEmptyStateIfBlank();" in send
     # 第六十八轮：合并草稿时按主诉移除，不再要求输入框与主诉全等
     assert "const remaining = stripInflightQuestion(" in app_js
     api_source = (ROOT / "api_server.py").read_text(encoding="utf-8")

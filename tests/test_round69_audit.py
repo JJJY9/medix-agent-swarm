@@ -597,7 +597,8 @@ def test_frontend_takeover_and_inflight_merge():
     # 接管分支保留提交时的档案归属（否则可被送进另一位患者的会话）
     marker = "会话已切换，刚才的主诉未提交，请确认后重新发送"
     marker_index = source.index(marker)
-    takeover = source[max(0, marker_index - 600):marker_index]
+    # 第195轮复核 [9]：接管分支包进 composerSubmit 守卫，窗口相应放宽
+    takeover = source[max(0, marker_index - 900):marker_index]
     # 第八十五轮：接管时合并等待期间的新草稿，detached 文本取合并结果
     assert "detachedComposerText = restoredText;" in takeover
     assert "preserveDraftProfile(sendProfile, restoredText);" in takeover

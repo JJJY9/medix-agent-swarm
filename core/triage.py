@@ -15,6 +15,9 @@ from core.context import medication_context_text
 from core.medication_safety import (
     DRUG_GROUPS as _DRUG_GROUPS,
     _AMBIGUOUS_SHORT_ALIASES,
+    # 第195轮 [19]：与 medication_safety 共用英文习惯句条件正则，
+    # 消除剂量/频次/时间状语与逗号槽位在两处的差异
+    _EN_NEVER_HABIT_CONDITION_RE,
 )
 from core.medication_text import (
     BRAND_DRUG_NAME_RE as _BRAND_DRUG_NAME_RE,
@@ -956,7 +959,14 @@ _STROKE_VARIANT_RE = re.compile(
     r"左边胳膊|右边胳膊|左边手臂|右边手臂|左边手|右边手|"
     r"左边腿|右边腿|左边脚|右边脚|左侧胳膊|右侧胳膊|"
     r"左侧手臂|右侧手臂|左侧手|右侧手|左侧腿|右侧腿|"
-    r"左侧脚|右侧脚|左边臂|右边臂)"
+    r"左侧脚|右侧脚|左边臂|右边臂|"
+    # 第195轮 [1]：「一边手脚无力/偏侧肢体无力/右边身体发麻」等常见
+    # 口语的单侧写法同样按卒中样单侧肢体无力处理
+    # 第195轮复核 [5]：「一边手」排除手机/手术等构词；「一边…一边…」
+    # 连词句式在匹配循环中用 _stroke_conjunction_limb_skip 跳过
+    r"一边手脚|一边手(?!机|术|洗|续|段|动(?!不了|弹不得|不动)|册|感|艺|表)|"
+    r"一边脚|一边胳膊|一边手臂|一边腿|一边身子|一边身体|一边肢体|"
+    r"偏侧肢体|偏侧手脚|偏侧身体|偏侧身子|左边身体|右边身体)"
     r"(?P<limb_gap>[^，。；,.!?！？\n]{0,5}?)"
     # 口语描述词：无力/没力气/使不上劲/不听使唤（第一百七十轮 [1]）；
     # 「没有力气/不听使唤」自带否定字但这里是谓语而非间隔，不会被
@@ -997,6 +1007,27 @@ def _stroke_gap_negated(gap: str) -> bool:
     return _STROKE_GAP_NEG_RE.search(
         _STROKE_GAP_INFIX_RE.sub("", gap)
     ) is not None
+
+
+def _stroke_conjunction_limb_skip(text: str, variant, kind: str) -> bool:
+    """第195轮复核 [5]：连词句式「一边…一边…」中的一侧不是单侧肢体。
+
+    「一边吃饭一边腿发软」「一边看视频一边手发麻」命中的是后一个
+    「一边」，同分句前面已有另一个「一边」时应跳过。
+    """
+    if kind != "limb":
+        return False
+    limb = variant.groupdict().get("limb") or ""
+    if not limb.startswith("一边"):
+        return False
+    # 第195轮复核二 [7]：回看至句末标点（允许逗号/分号分隔的连词句式
+    # 「一边吃饭，一边腿发软」），句内前文已有「一边」时跳过
+    window = text[max(0, variant.start() - 40):variant.start()]
+    boundary = max(
+        (window.rfind(ch) for ch in "。！？!?\n"), default=-1
+    )
+    window = window[boundary + 1:]
+    return re.search(r"一边[^。！？!?]{0,20}$", window) is not None
 
 #: 胸部压榨感/闷痛的修饰变体（胸口像压了块石头）不在此处理：
 #: 只兜底「部位+修饰+疼/痛」，避免与其它规则混淆
@@ -2770,9 +2801,14 @@ _ENUM_PAIN_CONTINUATION_RE = re.compile(
     r"不断|直冒汗|冒汗|打滚|死了|极了|[0-9一二两三四五六七八九十半几]|"
     # 第194轮复核 [T1]：疼痛名词后的病程/时长变体（疼痛持续三天/
     # 已持续两小时/加重/加剧/恶化/越来越重/一直/有三天）
+    # 第195轮 [3]：已经三天/已经有三天/有明显加重/至今未缓解/仍未缓解
     r"持续|一直|加重|加剧|恶化|越来越|更|"
-    r"已(?:持续|经持续|有|[0-9一二两三四五六七八九十半几])|"
-    r"有[0-9一二两三四五六七八九十半几])"
+    r"已(?:经)?(?:持续|有|[0-9一二两三四五六七八九十半几])|"
+    r"已(?:经)?(?:明显|持续)?(?:加重|加剧|恶化)|"
+    r"有(?:明显)?(?:加重|加剧|恶化|缓解|好转)|"
+    r"有[0-9一二两三四五六七八九十半几]|"
+    r"至今(?:仍|还)?(?:未|没有?)(?:明显)?(?:缓解|好转)|"
+    r"(?:仍|还|均)(?:然)?(?:未|没有?|不)(?:明显)?(?:缓解|好转))"
 )
 _ENUM_PAIN_POSITIVE_RE = re.compile(
     r"(?:一直|持续|还|还是|仍然|仍|现在|目前|正在|在)\s*(?:在)?\s*"
@@ -2785,6 +2821,59 @@ _ENUM_PAIN_POSITIVE_RE = re.compile(
     r"|(?:(?:^|(?<=[，。；,.!?！？\s])|(?<=[很太特别好都非常有点些还也仍更最挺]))"
     r"(?:疼|痛)(?=$|[，。；,.!?！？\s]))"
 )
+
+
+#: 第195轮复核 [1]：省略「疼痛/疼」谓语的同症状程度续句（一直很厉害/
+#: 持续难受得很/持续更厉害/持续非常严重）仍属本短语的阳性修饰，
+#: 改默认新分句后不能把这类程度描述吞成下一分句
+_ENUM_DEGREE_CONTINUATION_RE = re.compile(
+    r"^(?:(?:很|非常|特别|太|更|更加|异常|格外|极其|十分|比较|越发|愈发)"
+    r"\s*(?:厉害|剧烈|严重|明显|难忍|难受|重)"
+    r"|难受(?:得很)?|得(?:厉害|要命|很))"
+)
+
+
+#: 第195轮复核二 [1]、复核三 [3]：省略「疼痛/疼」谓语的程度/出汗续句
+#: （持续剧痛/持续出冷汗/持续出虚汗/冒虚汗/流冷汗/持续得非常厉害）
+#: 同样属本短语的阳性修饰
+_ENUM_SAME_PHRASE_EXTRA_RE = re.compile(
+    r"^(?:剧痛|剧疼|(?:出|冒|流)?(?:虚汗|冷汗|大汗)|出汗|"
+    r"全身冷汗|满身(?:大)?汗|直冒汗|冒冷汗|冷汗|大汗|大汗淋漓|"
+    r"得(?:非常|特别|格外|很)?(?:厉害|严重|剧烈|难受))"
+)
+
+
+def _enum_same_phrase_continuation(remainder: str) -> bool:
+    """第195轮 [7]：前导修饰词后的片段是否仍是同一症状的续写。
+
+    仅疼痛病程（持续疼痛两小时/剧烈疼痛）、程度续句（一直很厉害）、
+    同词程度/时长续写或「发作」算同一短语；腰疼/寒战/耳鸣等其它
+    症状一律视为下一分句。
+    """
+    text = str(remainder or "").lstrip()
+    if not text:
+        return True
+    if _ENUM_PAIN_CONTINUATION_RE.match(text):
+        return True
+    extra_match = _ENUM_SAME_PHRASE_EXTRA_RE.match(text)
+    if extra_match:
+        rest = text[extra_match.end():].lstrip()
+        return not rest.startswith(_ENUM_NEW_SYMPTOM_TERMS)
+    degree_match = _ENUM_DEGREE_CONTINUATION_RE.match(text)
+    if degree_match:
+        # 第195轮复核 [1]：程度续句后不能再接其它症状名词
+        rest = text[degree_match.end():].lstrip()
+        if not rest or rest.startswith(("了", "的", "啊", "呀", "呢")):
+            return True
+        if rest.startswith(_ENUM_NEW_SYMPTOM_TERMS):
+            return False
+        return _POST_DURATION_RE.match(rest) is not None
+    for lead in _ENUM_MODIFIER_FOLLOW_LEADS:
+        if text.startswith(lead):
+            return True
+    if text.startswith(("发作", "发作性")):
+        return True
+    return _POST_DURATION_RE.match(text) is not None
 
 
 def _enum_modifier_continuation(rest: str) -> bool:
@@ -2813,9 +2902,12 @@ def _enum_modifier_continuation(rest: str) -> bool:
         if matched_lead in _ENUM_MODIFIER_NEW_SYMPTOM_LEADS:
             # 第193轮 [7]：前导词后紧跟新症状（反复咳嗽三天/阵发性咳嗽），
             # 是下一分句而非本短语的修饰
+            # 第195轮 [7]：有限症状白名单改为默认新分句——只有确为同一
+            # 症状的病程/程度续写才并回本短语，腰疼/寒战/耳鸣等白名单外
+            # 新症状不再把前面被枚举否定的胸痛反转成阳性急症
             remainder = text[len(matched_lead):].lstrip()
             remainder = re.sub(r"^(?:性|的|地)", "", remainder)
-            if remainder.startswith(_ENUM_NEW_SYMPTOM_TERMS):
+            if not _enum_same_phrase_continuation(remainder):
                 return False
         return True
     return _POST_DURATION_RE.match(text) is not None
@@ -3471,8 +3563,11 @@ _URGENT_HELP_RE = re.compile(
     r"(?:要不要|用不用|需不需要|该不该)"
     r"\s*(?:马上|立刻|立即|赶紧|尽快|现在就|现在|就)?\s*"
     r"(?:去|到|送|上|叫|打)?\s*"
-    r"(?:医院|急诊|看(?:一下)?医生|看大夫|医生|救护车|急救|120)"
+    r"(?:医院|急诊|就医|就诊|(?:看|挂)急诊|看(?:一下)?医生|看大夫|医生|救护车|急救|120)"
     r"(?:看看|检查|就诊|瞧一瞧)?\s*[吗嘛呢]?|"
+    # 第195轮 [2]：「需要就医吗/需要看急诊吗/要紧不要紧/有事吗」同属
+    # 真实求助，不能再被科普前缀剥离当纯科普丢弃
+    r"要紧不要紧|有事(?:吗|么|呢|不)|"
     # 紧迫副词（马上/赶紧…）+ 医院：自述需要立即就医，可省略疑问
     # 标记（第一百一十二轮 [5]）
     r"(?:需要|要|应该)\s*(?:马上|立刻|立即|赶紧|尽快|现在就)\s*"
@@ -3482,11 +3577,13 @@ _URGENT_HELP_RE = re.compile(
     # （第一百一十一轮 [14]、第一百一十二轮 [3]）
     r"(?:需要|要去|要|应该|该)"
     r"\s*(?:马上|立刻|立即|赶紧|尽快|现在就|现在|就)?\s*"
-    r"(?:去|到)?\s*(?:医院|急诊)(?:看看|检查|就诊|瞧一瞧)?"
+    r"(?:去|到)?\s*(?:医院|急诊|就医|就诊|看急诊|挂急诊)(?:看看|检查|就诊|瞧一瞧)?"
     r"(?=[^，。；,.!?！？\n]{0,12}(?:吗(?!丁啉|啡)|嘛|呢)"
     r"|[^，。；,.!?！？\n]{0,12}(?<![什怎那这多要甚])么\s*$)|"
     # 常见求助载体：看医生/看大夫/送医院/叫救护车/打120
     # （第一百一十五轮 [1]）
+    # 第195轮复核 [4]：就医/就诊/看急诊/挂急诊 不放无提问约束的分支，
+    # 否则「科普一下胸痛什么情况需要就医」被误判为求助
     r"(?:需要|要|应该|得|该)\s*(?:去|到|送|上|叫|打)?\s*"
     r"(?:看(?:一下)?医生|看大夫|医生|救护车|急救|120)"
     # 「得去医院吗/要去急诊吗」必须是疑问形态；「明天要去医院
@@ -3511,16 +3608,29 @@ _URGENT_HELP_NEGATED_PREFIX_RE = re.compile(
 )
 
 
+_URGENT_HELP_FRAME_BEFORE_RE = re.compile(
+    # 第195轮复核 [4]、复核二 [6]：「什么情况需要就医」「哪些症状需要
+    # 看急诊」「什么程度的胸痛需要就医」是科普框架而非患者求助；
+    # 疑问词与情态动词之间允许短名词（症状/胸痛/病/程度）
+    r"(?:什么(?:程度)?|哪些|何种|哪种|哪几种|什么时候|何时|如何|怎么|怎样)"
+    r"[^，。；,.!?！？\n]{0,10}$"
+)
+
+
 def _urgent_help_positive(text: str) -> bool:
     """第193轮 [1]：文本是否含未被前置否定的求助语。
 
     「问一下咯血需要去医院吗」是明确求助；「科普一下咯血不需要去医院吗」
     中「需要去医院吗」被「不」否定，不算求助。
+    第195轮复核 [4]：「什么情况需要就医」这类科普框架前的匹配不算求助。
     """
     source = str(text or "")
     for match in _URGENT_HELP_RE.finditer(source):
         before = source[max(0, match.start() - 5):match.start()]
         if _URGENT_HELP_NEGATED_PREFIX_RE.search(before):
+            continue
+        frame_before = source[max(0, match.start() - 16):match.start()]
+        if _URGENT_HELP_FRAME_BEFORE_RE.search(frame_before):
             continue
         return True
     return False
@@ -3670,6 +3780,8 @@ def _worry_stroke_variant_positive(text: str) -> bool:
                     text[max(0, variant.start() - 8):variant.start()],
                 )
             ):
+                continue
+            if _stroke_conjunction_limb_skip(text, variant, kind):
                 continue
             if _variant_positive_mention(
                 text, variant.start(), variant.end()
@@ -3910,6 +4022,21 @@ def _clean_complaint_clause(
         # 第192轮 [8]：裸红旗词（科普一下咯血/了解一下胸痛/问一下胸痛）
         # 是纯科普提问，须与「什么是…」定义分支同口径要求患者/病程/
         # 求助/急症修饰等证据，否则整句丢弃
+        # 第195轮 [2]：「帮我看看胸痛/医生，帮我看看咯血」是求助查看而非
+        # 科普提问：剥离前缀后的裸红旗不按纯科普丢弃；定义问句仍由递归
+        # 分支（什么是…）判为科普
+        # 第195轮复核二 [5]：含检索/科普框架（资料/原因/指南/论文…）时不
+        # 放行，继续走下方科普丢弃门槛
+        if re.match(r"^(?:帮我|帮忙)(?:看|查|搜|找)", clause) and not re.search(
+            r"资料|文章|原因|科普|知识|介绍|是什么|有哪些|怎么|如何|为什么|"
+            r"症状|定义|意思|区别|指南|论文|文献|诊疗|饮食|禁忌|护理|方法|"
+            r"为啥|是啥|咋回事|能不能|可以吗",
+            rest,
+        ):
+            return _clean_complaint_clause(
+                rest, patient_context_seen, help_follows,
+                course_follows, symptom_context_seen,
+            )
         if (
             _is_red_flag_text(rest)
             and not _definition_rest_keeps_patient(
@@ -6782,12 +6909,8 @@ _EN_NEVER_HABIT_PREFIX_RE = re.compile(
 )
 #: 第194轮复核 [S3]：与 medication_safety 统一收窄为真正预设服药的条件，
 #: when/if/after/except/before 等不豁免
-_EN_NEVER_HABIT_CONDITION_RE = re.compile(
-    r"^\s*(?:[\d.]+\s*(?:mg|mcg|ug|g|克|毫克|微克|iu|单位|片|粒)?\s*)?"
-    r"(?:[,，]\s*)?"
-    r"(?:without|unless|on\s+an\s+empty\s+stomach)\b",
-    re.I,
-)
+#: 第195轮 [19]：正则直接复用 medication_safety._EN_NEVER_HABIT_CONDITION_RE
+#: （见文件顶部 import），两模块不再各维护一份
 
 
 def _english_current_use_after_past(window: str) -> bool:
@@ -10010,6 +10133,8 @@ def detect_red_flags(text: str, context: Any = None) -> Dict[str, Any]:
                 # 否定词被匹配区吞掉：嘴角没歪/半边身子没有麻木/
                 # 说话不含糊不是红旗（第一百六十八轮 [4][10]）；
                 # 忍不住/不自主/无故不是否定（第一百六十九轮 [5]）
+                continue
+            if _stroke_conjunction_limb_skip(text, variant, kind):
                 continue
             if kind == "mouth" and (
                 re.search(r"(?:气|笑|吓|惊|冻)", gap)

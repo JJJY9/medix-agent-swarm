@@ -414,7 +414,8 @@ def test_session_flow_guards_are_present():
     assert "initialSessionFromUrl !== previousTabSession" in app_js
 
     start = app_js.index("async function startNewSession()")
-    body = app_js[start:start + 1800]
+    # 第195轮 [16]/复核三 [9]：startNewSession 新增在途守卫与快捷方式复用，窗口放宽
+    body = app_js[start:start + 2200]
     assert "seq !== openSessionSeq || busy" in body
 
     detach_start = app_js.index("async function detachSessionForProfileChange()")

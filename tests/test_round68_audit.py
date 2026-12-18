@@ -377,9 +377,10 @@ def test_frontend_round68_guards():
         source.index("async function applySelectedProfile"):
         source.index("function autoGrow")
     ]
-    # 第180轮 [13]：换档守卫增加重试对账锁
+    # 第180轮 [13]：换档守卫增加重试对账锁；第195轮 [16]/复核 [2]：
+    # 分支 1/2 再增加新建/排队在途守卫
     assert apply_block.count(
-        "if (busy || sendInFlight || retryReconcileInFlight) {"
+        "busy || sendInFlight || retryReconcileInFlight"
     ) >= 2
     seq_block = source[
         source.index("if (profileSelectionSeq !== sendProfileSeq) {"):

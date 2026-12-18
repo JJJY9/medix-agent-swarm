@@ -13296,6 +13296,45 @@ async def health_timeline(
         item for item in raw_sessions
         if not is_deleted_profile_session(item.get("tags") or [])
     ]
+    # 第195轮复核 [8]：与总览/周报同口径，按消息日期补入 created_at 在
+    # 窗口外但窗口内有消息的旧会话
+    try:
+        timeline_msg_end = (
+            (
+                datetime.strptime(day, "%Y-%m-%d").date()
+                + timedelta(days=1)
+            ).isoformat()
+            if day
+            else (datetime.now().date() + timedelta(days=1)).isoformat()
+        )
+    except (ValueError, OverflowError):
+        timeline_msg_end = f"{day}~" if day else "9999-12-31~"
+    try:
+        raw_msg_sessions = await asyncio.to_thread(
+            store.sessions_with_messages_between,
+            start, timeline_msg_end, profile,
+        )
+    except Exception:
+        raw_msg_sessions = []
+    timeline_known_ids = {
+        str(item.get("id") or "") for item in raw_sessions
+    }
+    for msg_session in raw_msg_sessions:
+        sid = str(msg_session.get("id") or "")
+        if not sid or sid in timeline_known_ids:
+            continue
+        timeline_known_ids.add(sid)
+        last_at = str(msg_session.get("last_at") or "")
+        raw_sessions.append({
+            "id": sid,
+            "profile": msg_session.get("profile") or "",
+            "title": msg_session.get("title") or "",
+            "created_at": last_at,
+            "updated_at": last_at,
+            "message_count": int(msg_session.get("message_count") or 0),
+            "tags": msg_session.get("tags") or [],
+            "risk_text": msg_session.get("risk_text") or "",
+        })
     targets = await asyncio.to_thread(store.list_metric_targets, None)
     target_map = {
         (item.get("profile") or "", item.get("metric")): item
@@ -14557,6 +14596,38 @@ async def health_calendar(profile: Optional[str] = None, month: str = ""):
         item for item in raw_sessions
         if not is_deleted_profile_session(item.get("tags") or [])
     ]
+    # 第195轮复核 [8]：月历同样补入按消息日期落在本月、创建时间在
+    # 月外的旧会话
+    try:
+        calendar_msg_end = (
+            datetime.strptime(end, "%Y-%m-%d").date()
+            + timedelta(days=1)
+        ).isoformat()
+        calendar_msg_sessions = await asyncio.to_thread(
+            store.sessions_with_messages_between,
+            start, calendar_msg_end, profile,
+        )
+    except Exception:
+        calendar_msg_sessions = []
+    calendar_known_ids = {
+        str(item.get("id") or "") for item in raw_sessions
+    }
+    for msg_session in calendar_msg_sessions:
+        sid = str(msg_session.get("id") or "")
+        if not sid or sid in calendar_known_ids:
+            continue
+        calendar_known_ids.add(sid)
+        last_at = str(msg_session.get("last_at") or "")
+        raw_sessions.append({
+            "id": sid,
+            "profile": msg_session.get("profile") or "",
+            "title": msg_session.get("title") or "",
+            "created_at": last_at,
+            "updated_at": last_at,
+            "message_count": int(msg_session.get("message_count") or 0),
+            "tags": msg_session.get("tags") or [],
+            "risk_text": msg_session.get("risk_text") or "",
+        })
     targets = await asyncio.to_thread(store.list_metric_targets, None)
     target_map = {
         (item.get("profile") or "", item.get("metric")): item
@@ -16066,6 +16137,58 @@ async def family_overview(days: int = 7):
         item for item in sessions
         if not is_deleted_profile_session(item.get("tags") or [])
     ]
+    # 第195轮 [14]：旧备份导入的会话 updated_at 可能停在旧日期而消息在
+    # 窗口内；与周报同口径按消息日期补入近期会诊，避免总览 count=0 与
+    # risk=high 自相矛盾、CSV 丢掉风险标注
+    try:
+        day_end = (
+            datetime.strptime(today, "%Y-%m-%d").date()
+            + timedelta(days=1)
+        ).strftime("%Y-%m-%d")
+    except (ValueError, TypeError):
+        day_end = f"{today}~"
+    message_sessions = await asyncio.to_thread(
+        store.sessions_with_messages_between, cutoff, day_end, None
+    )
+    known_session_ids = {
+        str(item.get("id") or "") for item in sessions
+    }
+    session_by_id = {
+        str(item.get("id") or ""): item for item in sessions
+    }
+    for msg_session in message_sessions:
+        sid = str(msg_session.get("id") or "")
+        last_at = str(msg_session.get("last_at") or "")
+        if not sid:
+            continue
+        if sid in known_session_ids:
+            # 第195轮复核二 [11]：已在窗口列表里的旧会话同样把最近活动
+            # 提升到窗口内最新消息时间，latest_at 不随 days 窗口反转
+            existing = session_by_id.get(sid)
+            if (
+                existing is not None
+                and last_at
+                and last_at[:10] <= today
+            ):
+                cur_at = str(
+                    existing.get("updated_at")
+                    or existing.get("created_at") or ""
+                )
+                if last_at > cur_at:
+                    existing["updated_at"] = last_at
+            continue
+        known_session_ids.add(sid)
+        sessions.append({
+            "id": sid,
+            "profile": msg_session.get("profile") or "",
+            "title": msg_session.get("title") or "",
+            "created_at": last_at,
+            "updated_at": last_at,
+            "message_count": int(msg_session.get("message_count") or 1),
+            "tags": msg_session.get("tags") or [],
+            # 第195轮复核二 [10]：与原始列表对象的 risk_text 契约一致
+            "risk_text": msg_session.get("risk_text") or "",
+        })
     # 「最近活动」不能只看窗口内列表：窗口外的症状/化验/会诊才是
     # 成员的真正最近记录
     latest_symptom_at: Dict[str, str] = {}
@@ -16103,6 +16226,21 @@ async def family_overview(days: int = 7):
             continue
         profile = item.get("profile") or ""
         at = str(item.get("updated_at") or item.get("created_at") or "")
+        if at[:10] > today:
+            continue
+        if at and at > latest_session_at.get(profile, ""):
+            latest_session_at[profile] = at
+    # 第195轮 [14]、复核二 [11]：最近活动按全历史消息时间补齐，
+    # 不随 days 窗口收窄而回退到旧 updated_at
+    try:
+        all_msg_sessions = await asyncio.to_thread(
+            store.sessions_with_messages_between, "", day_end, None
+        )
+    except Exception:
+        all_msg_sessions = []
+    for msg_session in all_msg_sessions:
+        profile = msg_session.get("profile") or ""
+        at = str(msg_session.get("last_at") or "")
         if at[:10] > today:
             continue
         if at and at > latest_session_at.get(profile, ""):
@@ -17823,8 +17961,13 @@ async def export_family_overview_csv(days: int = 7):
                         f"（近 {int(consultations.get('risk_window_days') or 30)}"
                         f" 天最近风险：{risk_label}）"
                         if risk_label
-                        and consultations.get("risk_in_period") is False
                         and consultations.get("risk_answered_at")
+                        and (
+                            consultations.get("risk_in_period") is False
+                            # 第195轮 [14]：窗口内有分级答复但计数为 0 时
+                            # 不能静默省略风险
+                            or int(consultations.get("count") or 0) <= 0
+                        )
                         else ""
                     )
                 )
@@ -20270,6 +20413,43 @@ async def export_health_dossier(
         item for item in sessions
         if not is_deleted_profile_session(item.get("tags") or [])
     ]
+    # 第195轮复核 [8]：与家庭总览/周报同口径，按消息日期补入旧会话，
+    # 避免档案同文出现「近 N 天会诊 1 次」与「暂无会诊记录」矛盾
+    try:
+        dossier_end = (
+            datetime.strptime(cutoff, "%Y-%m-%d").date()
+            + timedelta(days=days)
+        ).strftime("%Y-%m-%d")
+    except (ValueError, TypeError):
+        dossier_end = (
+            now.date() + timedelta(days=1)
+        ).strftime("%Y-%m-%d")
+    try:
+        dossier_msg_sessions = await asyncio.to_thread(
+            store.sessions_with_messages_between,
+            cutoff, dossier_end, profile_key,
+        )
+    except Exception:
+        dossier_msg_sessions = []
+    dossier_known_ids = {
+        str(item.get("id") or "") for item in sessions
+    }
+    for msg_session in dossier_msg_sessions:
+        sid = str(msg_session.get("id") or "")
+        if not sid or sid in dossier_known_ids:
+            continue
+        dossier_known_ids.add(sid)
+        last_at = str(msg_session.get("last_at") or "")
+        sessions.append({
+            "id": sid,
+            "profile": msg_session.get("profile") or "",
+            "title": msg_session.get("title") or "",
+            "created_at": last_at,
+            "updated_at": last_at,
+            "message_count": int(msg_session.get("message_count") or 1),
+            "tags": msg_session.get("tags") or [],
+            "risk_text": msg_session.get("risk_text") or "",
+        })
     streak = _streak_info(
         await asyncio.to_thread(store.recorded_days, profile_key, 3650)
     )
