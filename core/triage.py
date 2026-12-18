@@ -17,7 +17,8 @@ from core.medication_safety import (
     _AMBIGUOUS_SHORT_ALIASES,
     # 第195轮 [19]：与 medication_safety 共用英文习惯句条件正则，
     # 消除剂量/频次/时间状语与逗号槽位在两处的差异
-    _EN_NEVER_HABIT_CONDITION_RE,
+    # 第196轮 [8]：改用带后续独立分句守卫的判定函数
+    _en_never_habit_condition,
 )
 from core.medication_text import (
     BRAND_DRUG_NAME_RE as _BRAND_DRUG_NAME_RE,
@@ -966,7 +967,10 @@ _STROKE_VARIANT_RE = re.compile(
     # 连词句式在匹配循环中用 _stroke_conjunction_limb_skip 跳过
     r"一边手脚|一边手(?!机|术|洗|续|段|动(?!不了|弹不得|不动)|册|感|艺|表)|"
     r"一边脚|一边胳膊|一边手臂|一边腿|一边身子|一边身体|一边肢体|"
-    r"偏侧肢体|偏侧手脚|偏侧身体|偏侧身子|左边身体|右边身体)"
+    r"偏侧肢体|偏侧手脚|偏侧身体|偏侧身子|左边身体|右边身体|"
+    # 第196轮 [7]：「左/右侧身体」「一侧身体」等「侧」系单侧写法补齐
+    r"左侧身体|右侧身体|一侧身体|单侧身体|左半边身体|右半边身体|"
+    r"左侧身子|右侧身子)"
     r"(?P<limb_gap>[^，。；,.!?！？\n]{0,5}?)"
     # 口语描述词：无力/没力气/使不上劲/不听使唤（第一百七十轮 [1]）；
     # 「没有力气/不听使唤」自带否定字但这里是谓语而非间隔，不会被
@@ -1009,11 +1013,26 @@ def _stroke_gap_negated(gap: str) -> bool:
     ) is not None
 
 
+#: 第196轮 [1]：连词「一边」与当前「一边」之间出现的新起句/突发线索
+#: 第196轮复核 [6]：「结果」排除 检查/化验结果 等名词；「现在/目前」
+#: 后接「的」不算；补 然后/接着/之后/过了一会 等顺承词
+_STROKE_CONJUNCTION_NEW_EVENT_RE = re.compile(
+    r"突然|忽然|猛然|骤然|猛地|突然之间|忽然间|刚刚|刚才|"
+    r"这时|此时|那时|后来|现在(?!的)|目前(?!的)|随后|"
+    r"(?<!检查)(?<!化验)(?<!检测)(?<!报告)(?<!测试)(?<!筛查)(?<!体检)"
+    r"(?<!血检)(?<!孕检)(?<!产检)结果|"
+    r"然后|紧接着|接着|之后|过了一阵|过了一会儿|过了一会|"
+    r"没过多久|没多久|下一秒|不久后"
+)
+
+
 def _stroke_conjunction_limb_skip(text: str, variant, kind: str) -> bool:
     """第195轮复核 [5]：连词句式「一边…一边…」中的一侧不是单侧肢体。
 
     「一边吃饭一边腿发软」「一边看视频一边手发麻」命中的是后一个
     「一边」，同分句前面已有另一个「一边」时应跳过。
+    第196轮 [1]：前一个「一边」与当前「一边」之间出现突发/新的时间
+    线索（一边吃饭，突然一边手发麻）是新起句而非连词并列，不能跳过。
     """
     if kind != "limb":
         return False
@@ -1027,7 +1046,12 @@ def _stroke_conjunction_limb_skip(text: str, variant, kind: str) -> bool:
         (window.rfind(ch) for ch in "。！？!?\n"), default=-1
     )
     window = window[boundary + 1:]
-    return re.search(r"一边[^。！？!?]{0,20}$", window) is not None
+    match = re.search(r"一边[^。！？!?]{0,20}$", window)
+    if match is None:
+        return False
+    if _STROKE_CONJUNCTION_NEW_EVENT_RE.search(window[match.start():]):
+        return False
+    return True
 
 #: 胸部压榨感/闷痛的修饰变体（胸口像压了块石头）不在此处理：
 #: 只兜底「部位+修饰+疼/痛」，避免与其它规则混淆
@@ -2810,6 +2834,19 @@ _ENUM_PAIN_CONTINUATION_RE = re.compile(
     r"至今(?:仍|还)?(?:未|没有?)(?:明显)?(?:缓解|好转)|"
     r"(?:仍|还|均)(?:然)?(?:未|没有?|不)(?:明显)?(?:缓解|好转))"
 )
+#: 第196轮 [2]：省略「疼痛/疼」谓语的同症状病程变化与未缓解续句
+#: （无发热、胸痛，有明显加重/至今未缓解/现在未缓解）同样撤销枚举否定
+_ENUM_COURSE_CONTINUATION_RE = re.compile(
+    r"^(?:现在|目前|至今|如今|目前来看|一直|还|还是|仍|仍然|依然|"
+    r"均|尚|已|已经)*\s*"
+    r"(?:"
+    r"有(?:明显|持续)?(?:加重|加剧|恶化|缓解|好转)"
+    r"|(?:未|没有?|不)(?:明显)?(?:缓解|好转)"
+    r"|(?:明显|持续)?(?:加重|加剧|恶化)"
+    r")"
+    r"(?=$|[了啦呀啊呢吧嘛，。；、,.!?！？\s]|而|反|并|且|还|"
+    r"趋势|倾向|迹象|表现)"
+)
 _ENUM_PAIN_POSITIVE_RE = re.compile(
     r"(?:一直|持续|还|还是|仍然|仍|现在|目前|正在|在)\s*(?:在)?\s*"
     r"(?:疼|痛)"
@@ -2843,15 +2880,42 @@ _ENUM_SAME_PHRASE_EXTRA_RE = re.compile(
 )
 
 
+def _enum_tail_new_symptom(rest: str) -> bool:
+    """第196轮 [6]：片段剥掉嵌套修饰前导词后是否以新症状开头。"""
+    text = str(rest or "").lstrip(" \t，,、；;")
+    for _ in range(4):
+        if not text:
+            return False
+        if text.startswith(_ENUM_NEW_SYMPTOM_TERMS):
+            return True
+        matched = None
+        for lead in _ENUM_MODIFIER_FOLLOW_LEADS:
+            if text.startswith(lead):
+                matched = lead
+                break
+        if matched is None:
+            particle = re.match(r"^(?:了|的|啊|呀|呢|吧|嘛|啦|哦)+", text)
+            if particle:
+                text = text[particle.end():].lstrip(" \t，,、；;")
+                continue
+            return False
+        text = text[len(matched):].lstrip(" \t，,、；;")
+    return text.startswith(_ENUM_NEW_SYMPTOM_TERMS)
+
+
 def _enum_same_phrase_continuation(remainder: str) -> bool:
     """第195轮 [7]：前导修饰词后的片段是否仍是同一症状的续写。
 
     仅疼痛病程（持续疼痛两小时/剧烈疼痛）、程度续句（一直很厉害）、
     同词程度/时长续写或「发作」算同一短语；腰疼/寒战/耳鸣等其它
     症状一律视为下一分句。
+    第196轮 [6]：时长/前导词后紧跟新症状（持续两天腹泻/持续剧烈
+    咳嗽/反复三天低烧）属于下一分句，不能仅凭时长或前导词开头并回。
     """
     text = str(remainder or "").lstrip()
     if not text:
+        return True
+    if re.fullmatch(r"(?:了|的|啊|呀|呢|吧|嘛|啦|哦)+", text):
         return True
     if _ENUM_PAIN_CONTINUATION_RE.match(text):
         return True
@@ -2868,12 +2932,28 @@ def _enum_same_phrase_continuation(remainder: str) -> bool:
         if rest.startswith(_ENUM_NEW_SYMPTOM_TERMS):
             return False
         return _POST_DURATION_RE.match(rest) is not None
-    for lead in _ENUM_MODIFIER_FOLLOW_LEADS:
-        if text.startswith(lead):
-            return True
     if text.startswith(("发作", "发作性")):
         return True
-    return _POST_DURATION_RE.match(text) is not None
+    dur_match = _POST_DURATION_RE.match(text)
+    if dur_match:
+        rest = text[dur_match.end():].lstrip(" \t，,、；;")
+        if _enum_tail_new_symptom(rest):
+            return False
+        return _enum_same_phrase_continuation(rest)
+    for lead in _ENUM_MODIFIER_FOLLOW_LEADS:
+        if text.startswith(lead):
+            rest = text[len(lead):].lstrip(" \t，,、；;")
+            if not rest:
+                return True
+            if _enum_tail_new_symptom(rest):
+                return False
+            dur = _POST_DURATION_RE.match(rest)
+            if dur:
+                tail = rest[dur.end():].lstrip(" \t，,、；;")
+                if _enum_tail_new_symptom(tail):
+                    return False
+            return True
+    return False
 
 
 def _enum_modifier_continuation(rest: str) -> bool:
@@ -2885,12 +2965,17 @@ def _enum_modifier_continuation(rest: str) -> bool:
     # 先剥「还」变成「是疼」而漏判），再尝试剥前导词后匹配
     if _ENUM_PAIN_CONTINUATION_RE.match(text):
         return True
+    # 第196轮 [2]：省略疼痛谓语的病程变化/未缓解续句
+    if _ENUM_COURSE_CONTINUATION_RE.match(text):
+        return True
     stripped = text
     for prefix in ("已经", "还在", "仍然", "还是", "目前", "已", "还", "仍"):
         if stripped.startswith(prefix):
             stripped = stripped[len(prefix):].lstrip()
             break
     if _ENUM_PAIN_CONTINUATION_RE.match(stripped):
+        return True
+    if _ENUM_COURSE_CONTINUATION_RE.match(stripped):
         return True
     text = stripped
     matched_lead = None
@@ -3616,13 +3701,36 @@ _URGENT_HELP_FRAME_BEFORE_RE = re.compile(
     r"[^，。；,.!?！？\n]{0,10}$"
 )
 
+#: 第196轮 [3]：患者自述当下状态/不确定（胸痛现在是什么情况需要就医吗、
+#: 不知道什么情况需要就医吗、胸痛怎么样需要就医吗）不是科普定义框架
+_URGENT_HELP_PATIENT_STATE_RE = re.compile(
+    r"(?:现在|目前|此刻|这会儿|今天|刚才|刚刚|突然|一直|还是|到底|究竟)"
+    r"[^，。；,.!?！？\n]{0,4}(?:什么情况|什么病|怎么回事|怎么样|啥情况|咋回事|怎样)"
+    r"|(?:不知道|不知|不确定|不清楚|说不清|搞不清|分不清|没弄清|没搞清|"
+    r"说不好|不懂)"
+    r"[^，。；,.!?！？\n]{0,4}(?:什么|怎么|怎样|咋|啥|是怎么回事|回事)"
+    r"|怎么样\s*$"
+)
 
-def _urgent_help_positive(text: str) -> bool:
+
+#: 第196轮复核 [7]：科普/了解类前缀下的患者状态短语不推翻科普框架
+_POPULAR_SCIENCE_PREFIX_RE = re.compile(
+    r"^(?:请问(?:一下|下)?|(?:麻烦|能|可以|帮我)?科普(?:一下|下)|"
+    r"(?:我想|想|帮我)?了解(?:一下|下)?)"
+)
+
+
+def _urgent_help_positive(
+    text: str, allow_patient_state: bool = True
+) -> bool:
     """第193轮 [1]：文本是否含未被前置否定的求助语。
 
     「问一下咯血需要去医院吗」是明确求助；「科普一下咯血不需要去医院吗」
     中「需要去医院吗」被「不」否定，不算求助。
     第195轮复核 [4]：「什么情况需要就医」这类科普框架前的匹配不算求助。
+    第196轮 [3]：患者自述当下状态/不知道什么情况（胸痛现在是什么情况
+    需要就医吗）不是科普框架，仍按求助保留；第196轮复核 [7]：科普/
+    了解前缀下不启用该豁免。
     """
     source = str(text or "")
     for match in _URGENT_HELP_RE.finditer(source):
@@ -3630,7 +3738,13 @@ def _urgent_help_positive(text: str) -> bool:
         if _URGENT_HELP_NEGATED_PREFIX_RE.search(before):
             continue
         frame_before = source[max(0, match.start() - 16):match.start()]
-        if _URGENT_HELP_FRAME_BEFORE_RE.search(frame_before):
+        if (
+            _URGENT_HELP_FRAME_BEFORE_RE.search(frame_before)
+            and not (
+                allow_patient_state
+                and _URGENT_HELP_PATIENT_STATE_RE.search(frame_before)
+            )
+        ):
             continue
         return True
     return False
@@ -3929,6 +4043,7 @@ def _worry_follow_clause_has_symptom(clause: str) -> bool:
 def _definition_rest_keeps_patient(
     rest: str, patient_context_seen: bool = False,
     help_follows: bool = False, course_follows: bool = False,
+    educational_prefix: bool = False,
 ) -> bool:
     """第192轮 [8]：剥离科普/定义前缀后的剩余文本是否仍是真实主诉。
 
@@ -3958,7 +4073,10 @@ def _definition_rest_keeps_patient(
         # 第193轮 [1]：与全局求助语 _URGENT_HELP_RE 同口径（需要去医院吗/
         # 要不要去急诊/要叫救护车等），之前的窄正则漏掉「需要去医院吗」
         # 等求助，导致「问一下咯血需要去医院吗」整句被当科普丢弃
-        or _urgent_help_positive(text)
+        # 第196轮复核 [7]：科普/了解前缀下不启用患者状态豁免
+        or _urgent_help_positive(
+            text, allow_patient_state=not educational_prefix
+        )
         or any(
             word in text
             for word in (
@@ -4040,7 +4158,10 @@ def _clean_complaint_clause(
         if (
             _is_red_flag_text(rest)
             and not _definition_rest_keeps_patient(
-                rest, patient_context_seen, help_follows, course_follows
+                rest, patient_context_seen, help_follows, course_follows,
+                educational_prefix=bool(
+                    _POPULAR_SCIENCE_PREFIX_RE.match(clause)
+                ),
             )
         ):
             return ""
@@ -8323,9 +8444,7 @@ def _active_term_mention(text: str, term: str) -> bool:
                     )
                     and not (
                         _EN_NEVER_HABIT_PREFIX_RE.search(prefix) is not None
-                        and _EN_NEVER_HABIT_CONDITION_RE.search(
-                            after_term_window
-                        ) is not None
+                        and _en_never_habit_condition(after_term_window)
                     )
                 )
                 # 第193轮 [14]：took warfarin last year / a year ago

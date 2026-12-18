@@ -2010,6 +2010,79 @@ _RECENT_STOP_BACK_EN = re.compile(
     r"|(?:over|at|on)\s+the\s+weekend\b)",
     re.IGNORECASE,
 )
+#: 第196轮 [18]：far 窗口里 stopped…近期时长的宾语判定词表
+_EN_RECENT_STOP_TAKING_VERBS = frozenset((
+    "taking", "take", "took", "taken", "using", "use", "used",
+))
+_EN_RECENT_STOP_OBJECT_FILLERS = frozenset((
+    "the", "a", "an", "my", "of", "some", "any", "all", "his", "her",
+))
+_EN_RECENT_STOP_TIME_WORDS = frozenset((
+    "over", "at", "on", "in", "for", "since", "last", "this", "that",
+    "weekend", "weekends", "yesterday", "today", "tonight", "night",
+    "morning", "afternoon", "evening", "week", "weeks", "day", "days",
+    "ago", "back", "almost", "nearly", "monday", "tuesday",
+    "wednesday", "thursday", "friday", "saturday", "sunday",
+    "before", "few", "several", "couple", "fortnight", "fortnights",
+    # 第196轮复核 [2]：拼写数词是时长起点而非 stopped 的宾语
+    # （warfarin stopped two days ago）
+    "one", "two", "three", "four", "five", "six", "seven", "eight",
+    "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
+    "many", "half",
+))
+_EN_RECENT_STOP_ANAPHORS = frozenset((
+    "it", "them", "this", "that", "these", "those",
+    "drug", "drugs", "medication", "medications", "meds",
+    "medicine", "medicines", "tablet", "tablets", "pill", "pills",
+))
+
+
+def _recent_stop_far_targets_alias(
+    pattern, window: str, alias_lower: str, join_pos: int = -1
+) -> bool:
+    """第196轮 [18]：far 窗口里 stopped…近期时长分句的宾语是否本药。
+
+    「I stopped taking warfarin two years ago and stopped taking vitamins
+    over the weekend」里的 stopped 宾语是 vitamins（无关药品/活动），
+    不能把已停两年的华法林重新判为在用；宾语为药名、it/them/the drug
+    等回指，或分句直接紧跟药名（空宾语）时才算本药的近期停药。
+    join_pos 是 prefix+suffix / prefix+far_suffix 拼接窗口里药名所在的
+    边界位置：跨越该位置的分句就是「stopped … <药名> … 时长」。
+    """
+    source = str(window or "")
+    for match in pattern.finditer(source):
+        if join_pos >= 0 and match.start() < join_pos <= match.end():
+            return True
+        span = str(match.group(0) or "")
+        verb = re.match(
+            r"(?:stopped|discontinued|quit|ceased)\s+", span, re.I
+        )
+        body = span[verb.end():] if verb else span
+        object_words = []
+        for word in re.findall(r"[a-z']+", body.lower())[:5]:
+            if word in _EN_RECENT_STOP_TAKING_VERBS:
+                continue
+            if word in _EN_RECENT_STOP_OBJECT_FILLERS:
+                continue
+            if word in _EN_RECENT_STOP_TIME_WORDS:
+                break
+            object_words.append(word)
+        if not object_words:
+            # 空宾语（stopped two days ago / was stopped）：只有紧贴药名
+            # 或被动语态的 was/been stopped 分句才视为本药停药，前面另有
+            # 动作时（my brother stopped over the weekend）不算
+            before = source[:match.start()].strip(" \t,;.")
+            if not before or re.search(
+                r"\b(?:was|is|are|were|been|got|be)\s*$", before, re.I
+            ):
+                return True
+            continue
+        joined = " ".join(object_words)
+        if alias_lower and alias_lower in joined:
+            return True
+        if any(word in _EN_RECENT_STOP_ANAPHORS for word in object_words):
+            return True
+    return False
 #: 英文「off X for N days/until yesterday」：近期停药仍有抗凝作用
 _RECENT_STOP_OFF_EN = re.compile(
     r"\boff\s+(?:of\s+)?"
@@ -2133,6 +2206,55 @@ _EN_NEVER_HABIT_CONDITION_RE = re.compile(
     r"(?:without|unless|on\s+an\s+empty\s+stomach)\b",
     re.I,
 )
+#: 第196轮 [8]：条件短语后另起声明主句的主语代词（on an empty stomach
+#: I feel nauseous / without food I get dizzy）；疑问倒装（can I take…）
+#: 与 unless 引导的条件从句不算
+_EN_AFTER_CONDITION_CLAUSE_RE = re.compile(
+    r"(?<!\bcan )(?<!\bshould )(?<!\bdo )(?<!\bdid )(?<!\bmay )"
+    r"(?<!\bcould )(?<!\bwould )(?<!\bwill )(?<!\bhave )(?<!\bhas )"
+    r"(?<!\bhad )(?<!\bmust )(?<!\bnot )(?<!\bnever )"
+    r"\b(?:I|you|we|they|he|she)\s+"
+    r"(?:get|gets|got|feel|feels|felt|have|has|had|am|are|is|was|were|"
+    r"become|became|take|took|eat|ate|don't|didn't|doesn't|always|"
+    r"usually|often|sometimes|never)\b",
+    re.I,
+)
+
+
+#: 第196轮复核 [1]：because/but/and 等从属或并列引导词开头的分句不是
+#: 独立主句（on an empty stomach because I get dizzy 仍是服药条件）
+_EN_AFTER_CONDITION_SUBORDINATOR_RE = re.compile(
+    r"^\s*(?:because|since|if|when|whenever|while|although|though|"
+    r"even|but|and|so|or|yet|however|as|once|until|before|after|"
+    r"which|who|that)\b",
+    re.I,
+)
+
+
+def _en_never_habit_condition(text: str) -> bool:
+    """第196轮 [8]：英文 never/don't + 条件从句是否预设当前正在用药。
+
+    条件词之后另起声明主句（I never take warfarin, on an empty stomach
+    I feel nauseous / without food I get dizzy）时，该条件修饰的是下一个
+    独立分句，不是服药条件，不能把明确否认的 never 当作习惯性用药。
+    第196轮复核 [1]：because/but/and/since 等从属或并列引导的分句不算
+    独立主句，仍是服药条件。
+    """
+    source = str(text or "")
+    match = _EN_NEVER_HABIT_CONDITION_RE.match(source)
+    if match is None:
+        return False
+    if str(match.group(0) or "").strip().lower().endswith("unless"):
+        return True
+    rest = re.split(
+        r"[.。;；!?！？\n]", source[match.end():], maxsplit=1
+    )[0]
+    for segment in re.split(r"[,，]", rest):
+        if _EN_AFTER_CONDITION_SUBORDINATOR_RE.match(segment):
+            continue
+        if _EN_AFTER_CONDITION_CLAUSE_RE.search(segment):
+            return False
+    return True
 #: 英文否定用药后的近期时长：≤14 天/≤2 周、today/since yesterday
 #: 等仍在抗凝窗口（与 triage._EN_RECENT_STOP_WINDOW 同口径）
 #: （第一百六十五轮 [4][6]）
@@ -2877,18 +2999,45 @@ def _alias_matches(text: str, alias: str) -> bool:
                 or _RECENT_STOP_SUFFIX_EN.search(suffix)
                 or _RECENT_STOP_CONTEXT.search(prefix + suffix)
                 or _RECENT_NO_EAT_CONTEXT.search(prefix + suffix)
-                or _RECENT_STOP_CONTEXT_EN.search(prefix + suffix)
-                or _RECENT_STOP_BACK_EN.search(prefix + suffix)
+                # 第196轮 [18]：拼接窗口里 stopped 分句必须针对本药
+                # （跨越药名边界或宾语为本药/回指）
+                or _recent_stop_far_targets_alias(
+                    _RECENT_STOP_CONTEXT_EN,
+                    prefix + suffix,
+                    alias_lower,
+                    join_pos=len(prefix),
+                )
+                or _recent_stop_far_targets_alias(
+                    _RECENT_STOP_BACK_EN,
+                    prefix + suffix,
+                    alias_lower,
+                    join_pos=len(prefix),
+                )
                 or _RECENT_STOP_OFF_EN.search(off_span)
                 # 英文跨分句近期停药：I used to take warfarin,
                 # stopped yesterday 与中文「之前吃…昨天停药」同义
-                or _RECENT_STOP_CONTEXT_EN.search(far_suffix)
+                # 第196轮 [18]：far 窗口的 stopped 分句必须针对本药
+                or _recent_stop_far_targets_alias(
+                    _RECENT_STOP_CONTEXT_EN, far_suffix, alias_lower
+                )
                 # 第195轮 [8]：跨分句的 a week back 等近期口语时长
-                or _RECENT_STOP_BACK_EN.search(far_suffix)
+                or _recent_stop_far_targets_alias(
+                    _RECENT_STOP_BACK_EN, far_suffix, alias_lower
+                )
                 # 「1.5 weeks ago」的小数点会截断子句边界：把名称前的
                 # stopped 与远后缀拼接后再判一次（第一百三十八轮 [6]）
-                or _RECENT_STOP_CONTEXT_EN.search(prefix + far_suffix)
-                or _RECENT_STOP_BACK_EN.search(prefix + far_suffix)
+                or _recent_stop_far_targets_alias(
+                    _RECENT_STOP_CONTEXT_EN,
+                    prefix + far_suffix,
+                    alias_lower,
+                    join_pos=len(prefix),
+                )
+                or _recent_stop_far_targets_alias(
+                    _RECENT_STOP_BACK_EN,
+                    prefix + far_suffix,
+                    alias_lower,
+                    join_pos=len(prefix),
+                )
                 # 第184轮 [3]：停药动词与时长被逗号隔开
                 or _recent_stop_across_comma_en(prefix, suffix, far_suffix)
                 or _RECENT_STOP_OFF_EN.search(off_span)
@@ -2967,12 +3116,10 @@ def _alias_matches(text: str, alias: str) -> bool:
                     and _EN_RECENT_STOP_WINDOW.search(suffix) is None
                     # 第194轮 [7][8]：never take warfarin without food
                     # 这类带条件从句的习惯句预设正在服药，不是否认
+                    # 第196轮 [8]：用更宽窗口判断条件后是否另起独立分句
                     and not (
                         _EN_NEVER_HABIT_PREFIX_RE.search(prefix)
-                        and _EN_NEVER_HABIT_CONDITION_RE.search(
-                            long_suffix
-                        )
-                        is not None
+                        and _en_never_habit_condition(en_suffix)
                     )
                 )
             ):

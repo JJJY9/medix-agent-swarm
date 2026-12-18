@@ -3661,7 +3661,12 @@ async function startNewSession() {
     }
     // 期间用户可能打开了历史会话/提交了问题：晚到的响应不能顶掉
     // 用户刚打开的会话，也不能清空正在流式输出的会诊
-    if (seq !== openSessionSeq || busy) return false;
+    if (seq !== openSessionSeq || busy) {
+      // 第196轮 [19]：被作废/接管的新建没有真正落定新会话，等待中的
+      // 提交与复用分支必须拿到失败结果，不能 resolve 成成功
+      createFailed = true;
+      return false;
+    }
     // 先按旧会话清理待重置标记，再切换到新会话；否则旧会话的
     // medix.pendingReset.<id> 会永久残留，深链打开时误触发重置
     setPendingSessionReset(false);
@@ -6286,6 +6291,9 @@ const DRAFT_OVERFLOW_KEY = 'medix.draftOverflow';
 //: flushDraftNow/reassignDraftToCurrentSession 据此同步清理溢出槽
 //: （第一百六十二轮 [14]）
 let draftOverflowAbandoned = false;
+//: 第196轮 [15]：页面加载时头部草稿已占满输入框、溢出尾部未显示的
+//: 字数；未向用户展示过的尾部不能因清空输入被静默删除
+let draftOverflowHidden = 0;
 //: 放弃标记所属会话：在会话 B 清空输入不能导致切回会话 A 后
 //: pagehide 删掉 A 的溢出槽（第一百七十轮 [10]）
 let draftOverflowAbandonedSession = null;
@@ -6351,6 +6359,8 @@ function draftOverflowOwnedByCurrentSession() {
 
 function draftOverflowAbandonedHere() {
   // 放弃标记只对设置它的会话生效（第一百七十轮 [10]）
+  // 第196轮 [15]：从未向用户展示过的溢出尾部不算用户主动放弃
+  if (draftOverflowHidden) return false;
   return draftOverflowAbandoned
     && draftOverflowAbandonedSession === (sessionId || '');
 }
@@ -24380,6 +24390,20 @@ function setActiveProfile(name) {
   activeProfileName = (
     name && (profilesCache[name] || !cacheLoaded)
   ) ? name : '';
+  // 第196轮 [16]：历史抽屉刷新过档案缓存（其它标签页新建的档案）但
+  // 未重建主下拉时，按需补齐缺失选项，避免 select.value 变空导致
+  // 重命名/删除误报「请先选择档案」且无法再切回该档案
+  if (
+    els.profileSelect && activeProfileName
+    && !Array.from(els.profileSelect.options || []).some(
+      (option) => option.value === activeProfileName
+    )
+  ) {
+    const missingProfileOption = document.createElement('option');
+    missingProfileOption.value = activeProfileName;
+    missingProfileOption.textContent = activeProfileName;
+    els.profileSelect.appendChild(missingProfileOption);
+  }
   if (els.profileSelect) els.profileSelect.value = activeProfileName;
   try {
     if (activeProfileName) {
@@ -25362,7 +25386,13 @@ function saveDraft() {
         // 只有无归属或属于当前会话的尾部才能删
         // （第一百六十九轮 [8]）
         if (draftOverflowOwnedBySession(ownerSnapshot)) {
-          safeSessionRemove(DRAFT_OVERFLOW_KEY);
+          if (draftOverflowHidden) {
+            // 第196轮 [15]：页面加载后从未展示过的溢出尾部保留给下次
+            // 分段注入，清空输入不能把它静默删除
+            draftOverflowAbandoned = false;
+          } else {
+            safeSessionRemove(DRAFT_OVERFLOW_KEY);
+          }
         }
         if (!busy && !sendInFlight && !launchSendQueued) {
           // 用户已主动清空主诉：只丢弃属于当前会话的在途记录，
@@ -26596,6 +26626,7 @@ let deferredCrossOwnerDraft = null;
 
 function loadDraft() {
   try {
+    draftOverflowHidden = 0;
     const draft = safeSessionGet(DRAFT_KEY);
     const overflow = readDraftOverflow();
     if (
@@ -26625,6 +26656,9 @@ function loadDraft() {
             owner: String(overflow.owner || ''),
             profile: String(overflow.profile || ''),
           }));
+          // 第196轮复核 [12]：回写的剩余尾部同样尚未向用户展示，
+          // 登记为隐藏尾部，清空输入/关页不能把它静默删除
+          draftOverflowHidden = overflowRest.length;
         } catch {
           // 隐私模式忽略
         }
@@ -26653,7 +26687,12 @@ function loadDraft() {
       }
       draftProfileMemory = overflowDraftProfile;
       draftOverflowAbandoned = false;
-      setVitals('warn', '已恢复超出输入上限的草稿尾部');
+      setVitals(
+        'warn',
+        overflowRest
+          ? `已恢复超出输入上限的草稿头部，另有 ${overflowRest.length} 字尾部保存在本地`
+          : '已恢复超出输入上限的草稿尾部'
+      );
       return;
     }
     if (!draft) return;
@@ -26700,6 +26739,20 @@ function loadDraft() {
       safeSessionRemove(DRAFT_PROFILE_KEY);
       draftProfileMemory = null;
       return;
+    }
+    // 第196轮 [15]：头部草稿与同归属溢出尾部并存（合并草稿被截断）
+    // 时不能静默忽略尾部：提示用户还有未显示的尾部，并在尾部真正
+    // 展示前不因清空输入被删除
+    if (
+      overflow
+      && overflow.text
+      && (!overflow.owner || overflow.owner === (sessionId || ''))
+    ) {
+      draftOverflowHidden = overflow.text.length;
+      setVitals(
+        'warn',
+        `还有 ${overflow.text.length} 字草稿尾部超出单次上限未显示，发送当前内容后可继续恢复`
+      );
     }
     els.input.value = draft;
     draftProfileMemory = safeSessionGet(DRAFT_PROFILE_KEY);
