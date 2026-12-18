@@ -6293,7 +6293,10 @@ const DRAFT_OVERFLOW_KEY = 'medix.draftOverflow';
 let draftOverflowAbandoned = false;
 //: 第196轮 [15]：页面加载时头部草稿已占满输入框、溢出尾部未显示的
 //: 字数；未向用户展示过的尾部不能因清空输入被静默删除
+//: 第197轮 [18]：隐藏状态绑定到具体溢出槽内容（owner/profile/text 指纹），
+//: 槽被新草稿覆盖/删除后旧隐藏计数立即失效，不能永久保护后续新草稿
 let draftOverflowHidden = 0;
+let draftOverflowHiddenSignature = '';
 //: 放弃标记所属会话：在会话 B 清空输入不能导致切回会话 A 后
 //: pagehide 删掉 A 的溢出槽（第一百七十轮 [10]）
 let draftOverflowAbandonedSession = null;
@@ -6357,15 +6360,36 @@ function draftOverflowOwnedByCurrentSession() {
   );
 }
 
+function draftOverflowSlotSignature(overflow) {
+  // 第197轮 [18]：溢出槽内容指纹（内容或归属变化即不匹配）
+  // 第197轮复核 [6]：不含 profile——档案改名等元数据原地改写的槽
+  // 仍是同一份未展示尾部，不能因此让隐藏保护失效
+  if (!overflow || !overflow.text) return '';
+  return `${String(overflow.owner || '')}\u0000${overflow.text}`;
+}
+
+function draftOverflowHiddenStillActive() {
+  // 第197轮 [18]：只有当前溢出槽仍等于加载时登记的隐藏槽才算隐藏
+  if (!draftOverflowHidden) return false;
+  return draftOverflowSlotSignature(readDraftOverflow()) === draftOverflowHiddenSignature;
+}
+
 function draftOverflowAbandonedHere() {
   // 放弃标记只对设置它的会话生效（第一百七十轮 [10]）
   // 第196轮 [15]：从未向用户展示过的溢出尾部不算用户主动放弃
+  // 第197轮 [18]：槽已被新草稿覆盖/删除时旧隐藏计数立即失效
+  if (draftOverflowHidden && !draftOverflowHiddenStillActive()) {
+    draftOverflowHidden = 0;
+    draftOverflowHiddenSignature = '';
+  }
   if (draftOverflowHidden) return false;
   return draftOverflowAbandoned
     && draftOverflowAbandonedSession === (sessionId || '');
 }
 
 function appendDraftOverflow(overflowTail) {
+  // 第197轮复核 [6]：应用自身合并改写溢出槽前先记录隐藏状态是否有效
+  const hiddenActiveBefore = draftOverflowHiddenStillActive();
   const previous = readDraftOverflow();
   const previousText = previous && previous.text ? previous.text : '';
   const currentOwner = pendingSessionReset ? '' : (sessionId || '');
@@ -6401,6 +6425,14 @@ function appendDraftOverflow(overflowTail) {
     writeDraftOverflow(mergedText);
   }
   draftOverflowAbandoned = false;
+  // 第197轮复核 [6]：旧的未展示隐藏尾部被合并保留在新槽里，仍未向
+  // 用户展示：刷新隐藏指纹，清空输入不能静默删除这段尾部
+  if (hiddenActiveBefore && sameOwner && previousText) {
+    draftOverflowHidden = mergedText.length;
+    draftOverflowHiddenSignature = draftOverflowSlotSignature(
+      readDraftOverflow()
+    );
+  }
 }
 
 function restoreDeletedDraftTexts(drafts) {
@@ -6483,6 +6515,8 @@ function restoreDeletedDraftTexts(drafts) {
         ? '__mixed_draft__'
         : (targetProfile || '');
       const overflowOwner = pendingSessionReset ? '' : (sessionId || '');
+      // 第197轮复核 [6]：应用自身合并旧尾部时保留隐藏保护
+      const hiddenActiveBefore = draftOverflowHiddenStillActive();
       const previous = readDraftOverflow();
       // 同属主（当前会话自己）的旧尾部一并保留：混合归属时也不能
       // 丢掉同会话早先保存的尾部（第一百七十六轮 [13]）
@@ -6501,16 +6535,23 @@ function restoreDeletedDraftTexts(drafts) {
         previousText
         && previousOverflowProfile !== String(overflowProfile || '')
       ) ? '__mixed_draft__' : overflowProfile;
+      const writtenOverflowText = previousText
+        ? previousText + '\n\n' + overflowTail
+        : overflowTail;
       safeSessionSet(DRAFT_OVERFLOW_KEY, JSON.stringify({
-        text: previousText
-          ? previousText + '\n\n' + overflowTail
-          : overflowTail,
+        text: writtenOverflowText,
         owner: overflowOwner,
         profile: writtenOverflowProfile,
       }));
       // 恢复流程写入的槽位不能继续沿用「已放弃」标记，否则
       // pagehide 时会被当作用户放弃而删除（第一百七十六轮 [8][10]）
       draftOverflowAbandoned = false;
+      if (hiddenActiveBefore && previousText) {
+        draftOverflowHidden = writtenOverflowText.length;
+        draftOverflowHiddenSignature = draftOverflowSlotSignature(
+          readDraftOverflow()
+        );
+      }
     } catch {
       // 隐私模式忽略
     }
@@ -10656,6 +10697,11 @@ function renderHomeGlance(
     const streakDays = Number(
       weekly.streak ? weekly.streak.current : 0
     ) || 0;
+    // 第197轮 [24]：家庭范围 streak.current 是单个最长成员的连续天数，
+    // 必须标明归属成员（空串为未指定档案），不能当成全家连续记录展示
+    const streakMember = weekly.streak
+      ? String(weekly.streak.member || '')
+      : '';
     els.homeGlanceSummary.hidden = false;
     els.homeGlanceSummary.replaceChildren(
       ...homeGlanceLine(
@@ -10663,7 +10709,9 @@ function renderHomeGlance(
         `近 ${days} 天：指标 ${metricCount} 条`,
         `全部档案 · 症状 ${symptomCount} 条 · 打卡 ${doseCount} 次`
           + (consultCount ? ` · 会诊 ${consultCount} 次` : '')
-          + (streakDays >= 2 ? ` · 连续记录 ${streakDays} 天` : '')
+          + (streakDays >= 2
+            ? ` · ${streakMember || '未指定档案'} 连续记录 ${streakDays} 天`
+            : '')
       )
     );
   } else {
@@ -23991,7 +24039,42 @@ const CONTEXT_CLEARED_KEY = 'medix.contextCleared';
 const SINGLE_MODE_KEY = 'medix.singleMode';
 const PROFILES_STORAGE_KEY = 'medix.profiles';
 const PROFILE_STORAGE_KEY = 'medix.activeProfile';
+//: 第197轮复核 [12]：当前选择档案的创建时间基线（刷新/重连后比对，
+//: 同名档案被删后重建为另一位患者时清空旧患者补充信息）
+const PROFILE_BASELINE_KEY = 'medix.profileBaseline';
 let profilesCache = Object.create(null);
+
+function readProfileBaseline() {
+  try {
+    const raw = safeSessionGet(PROFILE_BASELINE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.name) {
+      return {
+        name: String(parsed.name),
+        created_at: String(parsed.created_at || ''),
+      };
+    }
+  } catch {
+    // 损坏/隐私模式忽略
+  }
+  return null;
+}
+
+function writeProfileBaseline(name, createdAt) {
+  try {
+    if (name) {
+      safeSessionSet(PROFILE_BASELINE_KEY, JSON.stringify({
+        name: String(name),
+        created_at: String(createdAt || ''),
+      }));
+    } else {
+      safeSessionRemove(PROFILE_BASELINE_KEY);
+    }
+  } catch {
+    // 隐私模式忽略
+  }
+}
 // 重命名后待刷新的新档案名：refreshProfileOptions 无参调用时优先
 // 使用它，避免把刚改名的档案当成已删除而清空补充信息
 // （第一百二十九轮 [12]）
@@ -24405,6 +24488,14 @@ function setActiveProfile(name) {
     els.profileSelect.appendChild(missingProfileOption);
   }
   if (els.profileSelect) els.profileSelect.value = activeProfileName;
+  // 第197轮复核 [12]：记录当前档案创建时间基线供刷新/重连后比对
+  if (activeProfileName && profilesCache[activeProfileName]) {
+    writeProfileBaseline(
+      activeProfileName, profilesCache[activeProfileName].created_at
+    );
+  } else if (!activeProfileName) {
+    writeProfileBaseline('', '');
+  }
   try {
     if (activeProfileName) {
       safeSessionSet(PROFILE_STORAGE_KEY, activeProfileName);
@@ -24416,23 +24507,111 @@ function setActiveProfile(name) {
   }
 }
 
+async function resolveRenamedProfileForReconcile(currentName, nextProfiles) {
+  // 第197轮复核 [5]：判定为删档前先确认是否只是改名（服务端改名
+  // 保持 created_at 不变，本地缓存表现为旧名消失、新名新增）
+  if (!currentName || !nextProfiles) return '';
+  if (pendingRenamedProfile && nextProfiles[pendingRenamedProfile]) {
+    return pendingRenamedProfile;
+  }
+  const aliased = resolveProfileAliasName(currentName);
+  if (aliased && aliased !== currentName && nextProfiles[aliased]) {
+    return aliased;
+  }
+  try {
+    const res = await fetch(
+      `/api/profiles/resolve?name=${encodeURIComponent(currentName)}`
+    );
+    if (res && res.ok) {
+      const data = await res.json().catch(() => null);
+      const resolved = data && typeof data.name === 'string'
+        ? data.name : '';
+      if (resolved && resolved !== currentName && nextProfiles[resolved]) {
+        return resolved;
+      }
+    }
+  } catch {
+    // 离线/请求失败：无法确认改名，按原删档流程保守处理
+  }
+  return '';
+}
+
+async function reconcileActiveProfileAfterCacheRefresh(previousProfiles, nextProfiles) {
+  // 第197轮 [17]：历史/指标/提醒抽屉经 fetchUsedProfileNames 刷新缓存后，
+  // 与 refreshProfileOptions 同口径校准主档案：其它标签页删档或同名重建
+  // 为另一位患者时，清空旧患者补充信息并脱离旧会话，不能继续按旧档案/旧
+  // 上下文发送
+  // 第197轮复核 [5]：先解析跨标签页改名，不能把改名误判为删档
+  if (!previousProfiles || !nextProfiles) return;
+  const currentName = (els.profileSelect && els.profileSelect.value)
+    || activeProfileName || readStoredProfile() || '';
+  if (!currentName) return;
+  const previous = previousProfiles[currentName];
+  if (!previous) return; // 缓存此前未加载过该档案，没有可校准的基线
+  const next = nextProfiles[currentName];
+  if (!next) {
+    const renamedTo = await resolveRenamedProfileForReconcile(
+      currentName, nextProfiles
+    );
+    if (renamedTo && renamedTo !== currentName) {
+      // 只是改名：草稿/在途主诉跟随新名字，保留补充信息与会话
+      updateDraftProfile(currentName, renamedTo);
+      updateInflightQuestionProfile(currentName, renamedTo);
+      setActiveProfile(renamedTo);
+      return;
+    }
+  }
+  const previousCreated = String(previous.created_at || '');
+  const nextCreated = next ? String(next.created_at || '') : '';
+  const rebuilt = Boolean(
+    next && previousCreated && nextCreated && previousCreated !== nextCreated
+  );
+  if (next && !rebuilt) return;
+  updateDraftProfile(currentName, '');
+  updateInflightQuestionProfile(currentName, '');
+  applyPatientContext({});
+  markContextCleared();
+  if (!next) {
+    setVitals('warn', '所选档案已不存在，已清空补充信息，请重新选择档案');
+    setActiveProfile('');
+  } else {
+    setVitals('warn', '所选档案已重新创建，已清空补充信息，请确认当前档案');
+    setActiveProfile(currentName);
+  }
+  if (sessionId && !pendingSessionReset && !deepLinkedSession) {
+    void detachSessionForProfileChange();
+  }
+}
+
+let profilesRefreshSeq = 0;
+
 async function fetchUsedProfileNames() {
   const names = new Set();
+  // 第197轮复核 [11]：请求发起前快照基线并记录代际；晚到的旧响应
+  // 不得覆盖期间新建/保存的档案，也不能据此把当前档案误判为已删除
+  const requestSeq = ++profilesRefreshSeq;
+  const previousProfilesCache = profilesCache;
   try {
     const [namesRes, profilesRes] = await Promise.all([
       fetch('/api/profile-names'),
       fetch('/api/profiles'),
     ]);
-    if (profilesRes.ok) {
+    if (profilesRes.ok && requestSeq === profilesRefreshSeq) {
       const data = await profilesRes.json();
-      setProfiles(data.profiles || []);
-      // 真实档案名集合同步：旧名被新档案复用的别名失效保护同样
-      // 覆盖历史/指标/提醒抽屉的档案刷新路径（第一百六十七轮 [9]）
-      realProfileNames.clear();
-      for (const profileName of Object.keys(readProfiles())) {
-        realProfileNames.add(String(profileName));
-        if (profileAliasPairs[String(profileName)]) {
-          delete profileAliasPairs[String(profileName)];
+      if (requestSeq === profilesRefreshSeq) {
+        setProfiles(data.profiles || []);
+        // 第197轮 [17]：缓存放回后立即校准主档案选择/上下文
+        await reconcileActiveProfileAfterCacheRefresh(
+          previousProfilesCache, profilesCache
+        );
+        // 真实档案名集合同步：旧名被新档案复用的别名失效保护同样
+        // 覆盖历史/指标/提醒抽屉的档案刷新路径（第一百六十七轮 [9]）
+        realProfileNames.clear();
+        for (const profileName of Object.keys(readProfiles())) {
+          realProfileNames.add(String(profileName));
+          if (profileAliasPairs[String(profileName)]) {
+            delete profileAliasPairs[String(profileName)];
+          }
         }
       }
     }
@@ -24520,6 +24699,27 @@ function refreshProfileOptions(selected = undefined) {
     const aliasedCurrent = resolveProfileAliasName(current);
     if (aliasedCurrent && profiles[aliasedCurrent]) {
       current = aliasedCurrent;
+    }
+  }
+  // 第197轮复核 [12]：刷新/离线重连时与持久化的创建时间基线比对，
+  // 同名档案被删后重建为另一位患者时清空旧患者补充信息并脱离旧会话
+  if (desired === undefined && current && profiles[current]) {
+    const baseline = readProfileBaseline();
+    const baselineCreated = baseline && baseline.name === current
+      ? String(baseline.created_at || '') : '';
+    const currentCreated = String(profiles[current].created_at || '');
+    if (
+      baselineCreated && currentCreated
+      && baselineCreated !== currentCreated
+    ) {
+      updateDraftProfile(current, '');
+      updateInflightQuestionProfile(current, '');
+      applyPatientContext({});
+      markContextCleared();
+      setVitals('warn', '所选档案已重新创建，已清空补充信息，请确认当前档案');
+      if (sessionId && !pendingSessionReset && !deepLinkedSession) {
+        void detachSessionForProfileChange();
+      }
     }
   }
 
@@ -25389,7 +25589,15 @@ function saveDraft() {
           if (draftOverflowHidden) {
             // 第196轮 [15]：页面加载后从未展示过的溢出尾部保留给下次
             // 分段注入，清空输入不能把它静默删除
-            draftOverflowAbandoned = false;
+            // 第197轮 [18]：槽已被新草稿覆盖/删除时隐藏状态失效，按
+            // 普通清空删除，不能永久保护后续新写入的溢出草稿
+            if (draftOverflowHiddenStillActive()) {
+              draftOverflowAbandoned = false;
+            } else {
+              safeSessionRemove(DRAFT_OVERFLOW_KEY);
+              draftOverflowHidden = 0;
+              draftOverflowHiddenSignature = '';
+            }
           } else {
             safeSessionRemove(DRAFT_OVERFLOW_KEY);
           }
@@ -26627,6 +26835,7 @@ let deferredCrossOwnerDraft = null;
 function loadDraft() {
   try {
     draftOverflowHidden = 0;
+    draftOverflowHiddenSignature = '';
     const draft = safeSessionGet(DRAFT_KEY);
     const overflow = readDraftOverflow();
     if (
@@ -26658,7 +26867,11 @@ function loadDraft() {
           }));
           // 第196轮复核 [12]：回写的剩余尾部同样尚未向用户展示，
           // 登记为隐藏尾部，清空输入/关页不能把它静默删除
+          // 第197轮 [18]：只对这份具体的剩余尾部生效
           draftOverflowHidden = overflowRest.length;
+          draftOverflowHiddenSignature = draftOverflowSlotSignature(
+            readDraftOverflow()
+          );
         } catch {
           // 隐私模式忽略
         }
@@ -26749,6 +26962,7 @@ function loadDraft() {
       && (!overflow.owner || overflow.owner === (sessionId || ''))
     ) {
       draftOverflowHidden = overflow.text.length;
+      draftOverflowHiddenSignature = draftOverflowSlotSignature(overflow);
       setVitals(
         'warn',
         `还有 ${overflow.text.length} 字草稿尾部超出单次上限未显示，发送当前内容后可继续恢复`

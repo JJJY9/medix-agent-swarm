@@ -200,10 +200,18 @@ class _AccessLogQueryFilter(logging.Filter):
     _SENSITIVE_PATH_RE = re.compile(
         r"(/api/(?:profiles|knowledge/documents)/)[^/?\s]+"
     )
+    #: 第197轮 [20]、复核 [13]：会话 ID 可由客户端自定义（可能含患者可
+    #: 识别信息），/api/sessions/<id>/... 的路径段同样整体脱敏；固定
+    #: 端点 import/export/export.csv 不是会话 ID，保持原样便于排障
+    _SESSION_PATH_RE = re.compile(
+        r"(/api/sessions/)(?!(?:import|export(?:\.csv)?)(?:/|\?|\s|$))"
+        r"[^/?\s]+"
+    )
 
     @classmethod
     def _redact_path(cls, path: str) -> str:
         redacted = cls._SENSITIVE_PATH_RE.sub(r"\1<redacted>", path)
+        redacted = cls._SESSION_PATH_RE.sub(r"\1<redacted>", redacted)
         if "?" in redacted:
             redacted = redacted.split("?", 1)[0] + "?<redacted>"
         return redacted

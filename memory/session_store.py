@@ -24,6 +24,7 @@ from loguru import logger
 from core.serialization import sanitize_json
 from core.lab_values import lab_critical_alerts
 from core.fs_permissions import restrict_permissions
+from core.risk_level import parse_risk_level, _risk_tag_level
 from core.backup import (
     MAX_BACKUP_FILE_BYTES,
     MAX_BACKUP_MESSAGE_CHARS,
@@ -360,6 +361,47 @@ _REMINDER_RENAME_SUFFIX_SEPARATORS = (
 )
 
 
+def _bounded_auto_reminder_rename(
+    reminder_title: Any, appt_title: Any, raw: Any = None
+) -> bool:
+    """第197轮 [13][21] 及复核 [9]：系统「复诊：/就诊：」提醒与预约标题
+    是否为改名关系。
+
+    任一为另一的有界前缀且续接字符属于改名分隔符（改长与缩短都算）：
+    「复诊：高血压」↔「复诊：高血压（调整）」；无边界子串与手工
+    「复诊：带医保卡」等不匹配。
+    第197轮复核 [9]：提醒标题更长（预约标题是裸前缀，如
+    「复诊：高血压 带医保卡」）时必须有严格系统文案证据，否则手工说明
+    会被误判为自动复诊提醒并被墓碑/取消预约吞掉。
+    """
+    r_title = str(reminder_title or "").strip()
+    a_title = str(appt_title or "").strip()
+    if not (
+        r_title.startswith(("复诊：", "就诊："))
+        and a_title.startswith(("复诊：", "就诊："))
+    ):
+        return False
+    bare_r = _bare_auto_reminder_title(r_title)
+    bare_a = _bare_auto_reminder_title(a_title)
+    if not bare_r or not bare_a or bare_r == bare_a:
+        return False
+    shorter, longer = (
+        (bare_r, bare_a) if len(bare_r) <= len(bare_a) else (bare_a, bare_r)
+    )
+    if len(shorter) < 2 or not longer.startswith(shorter):
+        return False
+    if (
+        len(bare_r) > len(bare_a)
+        and raw is not None
+        and not _system_followup_reminder(raw)
+    ):
+        return False
+    return (
+        longer[len(shorter):len(shorter) + 1]
+        in _REMINDER_RENAME_SUFFIX_SEPARATORS
+    )
+
+
 def _reminder_auto_for_appointment(
     raw: Any, appt_title: Any, backup_appt_title: Any = ""
 ) -> bool:
@@ -396,18 +438,16 @@ def _reminder_auto_for_appointment(
             # 是预约新标题的有界前缀（高血压 → 高血压（调整））时，按
             # 同一自动提醒处理。第196轮复核 [10]：不能做无边界子串
             # 包含（手工「复诊：血压」「复诊：带医保卡」会被吞掉）
+            # 第197轮 [13][21]：改名后缀分支改为对称的有界前缀判断
+            # （「高血压（调整）」缩回「高血压」与反向改长同样算改名），
+            # 且不再要求备注仍为系统格式——备注被用户改写的自动复诊提醒
+            # 在预约改名后同样受墓碑/已取消预约拦截；无边界子串与手工
+            # 「复诊：带医保卡」等 lookalike 仍被拒绝
             if (
                 not str(backup_appt_title or "").strip()
                 and appt.startswith(("复诊：", "就诊："))
-                and _system_followup_reminder(raw)
                 and len(bare_title) >= 2
-                and any(
-                    bare.startswith(bare_title)
-                    and bare[len(bare_title):len(bare_title) + 1]
-                    in _REMINDER_RENAME_SUFFIX_SEPARATORS
-                    for bare in appt_bares
-                    if bare and bare != bare_title
-                )
+                and _bounded_auto_reminder_rename(title, appt, raw)
             ):
                 return True
             return False
@@ -824,6 +864,44 @@ def _is_future_timestamp(value: str) -> bool:
     except ValueError:
         return False
     return parsed > datetime.now() + FUTURE_TIME_TOLERANCE
+
+
+#: 第197轮 [19]：删档未续聊会话的截止哨兵：严格大于任何按秒规范化的
+#: 合法时间戳，不能让 9999-12-31T23:59:59.999 之类小数秒消息越过
+_DELETED_PROFILE_FUTURE_CUTOFF = "9999-12-31T23:59:59.999999"
+
+
+def _parse_import_time(value: Any) -> Optional[datetime]:
+    """第197轮 [19]：解析导入时间（带时区按本地 naive，去掉小数秒）。"""
+    text = _normalize_datetime_text(value)
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        local = _to_local_naive(parsed)
+        if local is None:
+            return None
+        parsed = local
+    return parsed.replace(microsecond=0)
+
+
+def _import_normalized_time(value: Any, fallback: str) -> str:
+    """第197轮 [19] 及复核 [3]：导入时间统一规范化。
+
+    消息、会话与删档续聊截止时间一律解析为本地 naive、去小数秒并输出
+    秒级 ISO 文本，保证 `>=` 字符串比较口径一致（空格/纯日期/带时区
+    写法混合也不会把删除后消息误过滤）；解析不了的按 fallback 处理。
+    """
+    raw = str(value or "").strip()[:40]
+    if not raw:
+        return fallback
+    parsed = _parse_import_time(raw)
+    if parsed is None:
+        return fallback
+    return parsed.isoformat(timespec="seconds")
 
 
 def _normalize_metric(
@@ -3252,37 +3330,42 @@ def _validate_export_payload(payload: Dict[str, Any]) -> None:
         )
 
 
-#: 第196轮复核 [8][9]：parse_risk_level 可解析的风险分级词形（SQL 预过滤）。
-#: 不用裸「风险/危」：普通「降低复发风险/危险症状」答复会挤占候选窗口。
-_RISK_ANSWER_KEYWORDS = (
-    "风险等级", "风险程度", "风险评级", "综合风险", "整体风险",
-    "高风险", "高度风险", "中风险", "中等风险", "低风险",
-    "风险较低", "风险不高", "风险：", "风险:",
-    "高危", "中危", "低危", "紧急",
-)
+def _sql_parse_risk_level(content: Any) -> str:
+    """第197轮 [9][16]：SQL 侧风险解析（与 parse_risk_level 完全同口径）。"""
+    try:
+        return parse_risk_level(str(content or ""))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _sql_risk_tag_level(content: Any) -> str:
+    try:
+        return _risk_tag_level(str(content or ""))
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def _risk_answer_keyword_sql(alias: str) -> str:
-    """风险候选答复的关键词 SQL 预过滤片段。"""
-    return "(" + " OR ".join(
-        f"{alias}.content LIKE '%{keyword}%'"
-        for keyword in _RISK_ANSWER_KEYWORDS
-    ) + ")"
+    """风险候选答复的 SQL 预过滤片段。
+
+    第197轮 [9][16]：改为直接调用与 parse_risk_level 相同的解析函数。
+    关键词 LIKE 与解析器口径总有缝隙：综合评估风险为高、空白/零宽分隔
+    的裸等级词会被漏掉，不可解析的宽关键词答复会挤占候选窗口。只有
+    解析得出等级的答复才进入候选，候选排序再由 _risk_tag_rank_sql 决定。
+    """
+    return f"(medix_parse_risk_level({alias}.content) != '')"
 
 
 def _risk_tag_rank_sql(alias: str) -> str:
-    """第196轮复核 [3]：显式「风险等级」且带等级词的答复优先。
+    """第197轮 [9]：显式「风险等级：X/综合风险：X」标签的分级优先。
 
-    仅提及「风险等级」但无等级词的不可解析答复（风险等级需结合检查
-    判断）不能盖掉更新的可解析分级。
+    可解析候选里显式标签分级排在「目前属于高风险」等关键词分级之前
+    （第195/196轮同口径）；不可解析文本已被预过滤排除，不再依赖宽
+    LIKE 排序，普通「请紧急就医」也不会盖掉真正的风险分级。
     """
-    level_like = " OR ".join(
-        f"{alias}.content LIKE '%{word}%'"
-        for word in ("高", "中", "低", "紧急")
-    )
     return (
-        f"(CASE WHEN {alias}.content LIKE '%风险等级%'"
-        f" AND ({level_like}) THEN 0 ELSE 1 END)"
+        f"(CASE WHEN medix_risk_tag_level({alias}.content) != ''"
+        f" THEN 0 ELSE 1 END)"
     )
 
 
@@ -3295,6 +3378,15 @@ class SessionStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # 第197轮 [9][16]：风险等级 SQL 判定函数，与解析器同口径
+        self._conn.create_function(
+            "medix_parse_risk_level", 1, _sql_parse_risk_level,
+            deterministic=True,
+        )
+        self._conn.create_function(
+            "medix_risk_tag_level", 1, _sql_risk_tag_level,
+            deterministic=True,
+        )
         # 已删除会话的墓碑：阻止进行中的会诊在删除后把会话写回来
         self._deleted_sessions: Dict[str, None] = {}
         self._max_deleted_sessions = 4096
@@ -4207,10 +4299,11 @@ class SessionStore:
             if DELETED_PROFILE_SESSION_TAG not in tags:
                 return None
             if DELETED_PROFILE_SESSION_ACTIVE_TAG not in tags:
-                return "9999-12-31T23:59:59"
+                # 第197轮 [19]：哨兵带小数秒，严格晚于任何秒级消息时间
+                return _DELETED_PROFILE_FUTURE_CUTOFF
         cutoff = self.deleted_profile_message_cutoff(session_id)
         if cutoff is None:
-            return "9999-12-31T23:59:59"
+            return _DELETED_PROFILE_FUTURE_CUTOFF
         return cutoff
 
     def set_app_state(self, key: str, value: str) -> None:
@@ -7531,13 +7624,12 @@ class SessionStore:
                         and stored_src == current_scope
                         and stored_raw == str(raw_id)
                     )
-                    if (
-                        not cache_hit
-                        and current_scope
-                        and stored_src != current_scope
-                    ):
+                    if not cache_hit and current_scope:
                         # 第196轮 [9]：已有其它来源侧车不覆盖，但为本来源
                         # 追加行级 raw 映射，重导本来源备份仍可认领
+                        # 第197轮 [11]：同来源 raw 主键漂移（恢复备份换新
+                        # id 后再次导出）同样追加新 raw 映射，保留旧映射
+                        # 使新旧备份都可认领（主侧车不覆盖）
                         self._append_import_row_origin_alias(
                             table, candidate, raw_id, current_scope
                         )
@@ -7628,6 +7720,7 @@ class SessionStore:
                                                 table,
                                                 local_key,
                                                 current_source,
+                                                backup_ids,
                                             )
                                             if current_source else None
                                         )
@@ -7662,6 +7755,24 @@ class SessionStore:
                                         and local_key in backup_ids
                                     ):
                                         raw_text = str(local_key)
+                                    elif (
+                                        backup_ids
+                                        and stored_raw_int
+                                        not in backup_ids
+                                    ):
+                                        # 第197轮 [11]：同来源 raw 主键漂移
+                                        # （外部来源恢复换新 id 再导出）：按
+                                        # 多来源映射中属于当前备份的那条认领
+                                        extra_raw = (
+                                            self._extra_import_row_origin(
+                                                table,
+                                                local_key,
+                                                current_source,
+                                                backup_ids,
+                                            )
+                                        )
+                                        if extra_raw in backup_ids:
+                                            raw_text = str(extra_raw)
                             else:
                                 # 第一百五十一轮写入的纯数字侧车：
                                 # 仅当该行的导入来源包含当前备份源，且
@@ -7890,6 +8001,13 @@ class SessionStore:
                         not backup_softs
                         or backup_softs.get(other_id)
                         == backup_softs.get(raw_id)
+                    )
+                    # 第197轮 [4]：属主备份行的尾字段（备注等）必须与候选
+                    # 完全一致；否则另一成员未编辑的本地行会被吞掉
+                    and (
+                        not backup_tails
+                        or _tail_match_score(candidate, other_id)
+                        == len(backup_tails.get(other_id) or [])
                     )
                     and (
                         not backup_created
@@ -10393,7 +10511,9 @@ class SessionStore:
             if _candidate_has_import_origin(candidate):
                 return False
             # 备注与备份行完全一致且内容命中：只是标题/状态被本地
-            # 编辑，按漂移存活行认领（round36 契约）
+            # 编辑，按漂移存活行认领（round36 契约）；跨成员改挂行
+            # 也依赖此豁免（第185轮 [8]），跨成员孪生误认领改由
+            # _cross_profile_twin_candidate 校验属主尾字段拦截
             local_note = _local_note_key(candidate)
             if (
                 local_note is not None
@@ -15756,6 +15876,9 @@ class SessionStore:
                     parsed = []
                 if isinstance(parsed, list):
                     entries = [str(x) for x in parsed if x]
+            # 第197轮 [12]：同一来源可保留多个历史 raw 映射（新旧备份
+            # 都可认领）；读取时由 _extra_import_row_origin 按当前备份
+            # raw 集合优先匹配，避免旧条目先被取到导致补插旧副本
             if entry not in entries:
                 entries.append(entry)
             self._conn.execute(
@@ -15767,9 +15890,17 @@ class SessionStore:
             pass
 
     def _extra_import_row_origin(
-        self, table: str, local_id: Any, source: str
+        self,
+        table: str,
+        local_id: Any,
+        source: str,
+        backup_ids: Optional[set] = None,
     ) -> Optional[int]:
-        """第196轮 [9]：读取多来源映射里属于 source 的原始主键。"""
+        """第196轮 [9]、第197轮 [12]：读取多来源映射里属于 source 的原始主键。
+
+        同来源存在多个历史 raw 映射时，优先返回属于当前备份 raw 集合的
+        那条，其次取最新追加的一条。
+        """
         src = str(source or "").strip()
         if not src:
             return None
@@ -15792,14 +15923,19 @@ class SessionStore:
             return None
         if not isinstance(parsed, list):
             return None
-        for item in parsed:
+        candidates: List[int] = []
+        for item in reversed(parsed):
             stored_src, sep, stored_raw = str(item or "").rpartition(":")
             if sep and stored_src == src:
                 try:
-                    return int(stored_raw)
+                    candidates.append(int(stored_raw))
                 except (TypeError, ValueError):
                     continue
-        return None
+        if backup_ids:
+            for raw_candidate in candidates:
+                if raw_candidate in backup_ids:
+                    return raw_candidate
+        return candidates[0] if candidates else None
 
     def _record_import_row_origin(
         self, table: str, local_id: Any, raw_id: Any
@@ -16451,7 +16587,9 @@ class SessionStore:
                         ensure_ascii=False,
                         allow_nan=False,
                     )
-                    created_at = str(message.get("created_at") or now)[:40]
+                    created_at = _import_normalized_time(
+                        message.get("created_at"), now
+                    )
                     prepared.append((
                         role,
                         content,
@@ -16467,8 +16605,13 @@ class SessionStore:
                     str(raw.get("title") or "").strip()[:MAX_TITLE_LENGTH]
                     or self._make_title(prepared[0][1])
                 )
-                created_at = str(raw.get("created_at") or now)[:40]
-                updated_at = str(raw.get("updated_at") or created_at)[:40]
+                # 第197轮复核 [3]：会话时间与消息同一规范化口径
+                created_at = _import_normalized_time(
+                    raw.get("created_at"), now
+                )
+                updated_at = _import_normalized_time(
+                    raw.get("updated_at"), created_at
+                )
                 # 第194轮 [15]：会话 updated_at 不能早于其最后一条消息时间
                 # （旧备份缺/旧 updated_at 时回填为最晚消息时间，避免家庭
                 # 总览/健康提示把近期会诊计到旧日期）
@@ -16552,9 +16695,33 @@ class SessionStore:
                 # 往返；旧备份缺少该字段时 fail closed，以会话最后更新
                 # 时间为回退截止时间，删档前消息不再重新计入统计
                 if DELETED_PROFILE_SESSION_ACTIVE_TAG in tags:
-                    live_at_value = str(
+                    raw_live_at = str(
                         raw.get("deleted_live_at") or ""
                     ).strip()[:40]
+                    live_at_value = ""
+                    if raw_live_at:
+                        # 第197轮 [19]、复核 [3]：备份自带的续聊截止时间必须
+                        # 可解析且不早于会话最早消息（首次续聊消息时间即截止
+                        # 时间），并与消息同一规范化口径；伪造的过早截止会
+                        # 放过删档前旧消息，按哨兵 fail closed
+                        live_parsed = _parse_import_time(raw_live_at)
+                        earliest_message = None
+                        for _item in prepared:
+                            message_parsed = _parse_import_time(_item[3])
+                            if message_parsed is not None and (
+                                earliest_message is None
+                                or message_parsed < earliest_message
+                            ):
+                                earliest_message = message_parsed
+                        if live_parsed is None or (
+                            earliest_message is not None
+                            and live_parsed < earliest_message
+                        ):
+                            live_at_value = _DELETED_PROFILE_FUTURE_CUTOFF
+                        else:
+                            live_at_value = live_parsed.isoformat(
+                                timespec="seconds"
+                            )
                     if not live_at_value:
                         live_at_value = updated_at or created_at
                     if live_at_value:
@@ -19749,6 +19916,35 @@ class SessionStore:
                         preferred_owner_appointment.setdefault(
                             raw_key, int(_link_appt)
                         )
+                # 第197轮 [5]：旧备份未链接复诊预约时，优先把归属/备注恢复
+                # 给与就诊当前复诊日一致的那条自动预约，避免旧日期预约
+                # 顶替当前预约并在安排复诊后留下两条同日重复预约
+                for _appt_key, _raw_owner in appointment_owner_raw.items():
+                    _raw_key = _safe_db_id(_raw_owner)
+                    if not _raw_key or _raw_key in preferred_owner_appointment:
+                        continue
+                    _owner_day = raw_visit_days.get(_raw_key, "")
+                    if not _owner_day:
+                        continue
+                    try:
+                        _appt_day_row = self._conn.execute(
+                            "SELECT scheduled_at FROM appointments"
+                            " WHERE id = ?",
+                            (int(_appt_key),),
+                        ).fetchone()
+                    except (sqlite3.Error, TypeError, ValueError):
+                        _appt_day_row = None
+                    if (
+                        _appt_day_row is not None
+                        and appointment_raw_status.get(
+                            _appt_key, "upcoming"
+                        ) == "upcoming"
+                        and str(_appt_day_row["scheduled_at"] or "")[:10]
+                        == _owner_day
+                    ):
+                        preferred_owner_appointment[_raw_key] = int(
+                            _appt_key
+                        )
                 claimed_owner_upcoming: Dict[int, set] = {}
                 for appointment_key, raw_owner in (
                     appointment_owner_raw.items()
@@ -20521,11 +20717,20 @@ class SessionStore:
                                     and str(
                                         appt_row["title"] or ""
                                     ).strip()
-                                    and _bare_auto_reminder_title(
-                                        appt_row["title"]
-                                    )
-                                    == _bare_auto_reminder_title(
-                                        raw.get("title")
+                                    and (
+                                        _bare_auto_reminder_title(
+                                            appt_row["title"]
+                                        )
+                                        == _bare_auto_reminder_title(
+                                            raw.get("title")
+                                        )
+                                        # 第197轮 [13][21]：预约改名后旧
+                                        # 自动提醒按有界前缀仍是同一提醒
+                                        or _bounded_auto_reminder_rename(
+                                            raw.get("title"),
+                                            appt_row["title"],
+                                            raw,
+                                        )
                                     )
                                     # 计划日与本地预约日矛盾且预约从未
                                     # 改期：标题相同也可能只是跨安装撞号
@@ -20613,6 +20818,13 @@ class SessionStore:
                                     )
                                     == _bare_auto_reminder_title(
                                         appt_title
+                                    )
+                                    # 第197轮 [13][21]：预约改名后旧自动
+                                    # 提醒（含备注被改写的）仍按有界前缀
+                                    # 识别为同一预约的提醒，交由墓碑/取消
+                                    # 预约守卫拦截
+                                    or _bounded_auto_reminder_rename(
+                                        reminder_title, appt_title, raw
                                     )
                                 )
                             )
@@ -22869,19 +23081,33 @@ class SessionStore:
                     if len(marker_rows) <= 1:
                         continue
                     marker_link_row = self._conn.execute(
-                        "SELECT followup_appointment_id FROM visit_records"
-                        " WHERE id = ?",
+                        "SELECT followup_appointment_id, next_followup_date"
+                        " FROM visit_records WHERE id = ?",
                         (int(marker_vid),),
                     ).fetchone()
                     marker_linked = (
                         int(marker_link_row["followup_appointment_id"] or 0)
                         if marker_link_row is not None else 0
                     )
+                    marker_followup_day = (
+                        str(marker_link_row["next_followup_date"] or "")[:10]
+                        if marker_link_row is not None else ""
+                    )
                     keeper = None
                     for marker_row in marker_rows:
                         if int(marker_row["id"]) == marker_linked:
                             keeper = marker_row
                             break
+                    if keeper is None and marker_followup_day:
+                        # 第197轮 [5]：优先保留与就诊当前复诊日一致的
+                        # 预约，旧日期副本被清理而不是反过来删掉当前提醒
+                        for marker_row in marker_rows:
+                            if (
+                                str(marker_row["scheduled_at"] or "")[:10]
+                                == marker_followup_day
+                            ):
+                                keeper = marker_row
+                                break
                     if keeper is None:
                         for marker_row in marker_rows:
                             if int(marker_row["owner_visit_id"] or 0) == (
@@ -32521,18 +32747,6 @@ class SessionStore:
                 int(reminder_row["appointment_id"] or 0)
                 if reminder_row is not None else 0
             )
-            if linked_appointment:
-                # 系统恢复该预约的待办：与 add_reminder/ensure_reminder
-                # 同口径撤销墓碑，否则取消→恢复待就诊会把它当成
-                # 用户 opt-out 跳过重建（第一百五十二轮 [13]）
-                self._conn.execute(
-                    "DELETE FROM app_state WHERE key = ?",
-                    (f"reminder_deleted_{linked_appointment}",),
-                )
-                self._conn.execute(
-                    "DELETE FROM app_state WHERE key = ?",
-                    (f"reminder_deleted_plan_{linked_appointment}",),
-                )
             chain_rows = self._conn.execute(
                 """
                 WITH RECURSIVE chain(id) AS (
@@ -32574,6 +32788,19 @@ class SessionStore:
                         (reminder_id,),
                     )
                 else:
+                    # 第197轮 [14]：只有重开后的提醒确实仍挂在该预约上，
+                    # 才撤销删除墓碑（与 add_reminder/ensure_reminder 同
+                    # 口径，取消→恢复待就诊不把系统提醒当用户 opt-out）；
+                    # 命中重复待办被脱钩时保留墓碑，后续排程不能无视
+                    # 用户之前删除自动提醒的选择再新建一条
+                    self._conn.execute(
+                        "DELETE FROM app_state WHERE key = ?",
+                        (f"reminder_deleted_{linked_appointment}",),
+                    )
+                    self._conn.execute(
+                        "DELETE FROM app_state WHERE key = ?",
+                        (f"reminder_deleted_plan_{linked_appointment}",),
+                    )
                     # 预约仍在待就诊且没有新的待办：按预约当前日期
                     # 重算 due 与自动文案，旧计划日期不能带到改期后
                     # 的预约上（第一百二十七轮 [12]）

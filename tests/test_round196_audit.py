@@ -506,6 +506,14 @@ def test_round196_gate_unprovable_counts_ipv6_global_budget(
         api_server, "auth_failure_limiter_ipv6_global",
         SlidingWindowLimiter(15, window=300),
     )
+    # 第197轮 [6]：不可证明来源的单源贡献上限（默认 ceil(15/5)→10 次）
+    # 改按可证明的代理对端计；本用例只验证全局预算记账与比较前置拦截，
+    # 这里把单源额度放大到与全局阈值相同以隔离该维度
+    source_budget = SlidingWindowLimiter(15, window=300)
+    monkeypatch.setattr(
+        api_server, "_ipv6_source_budget_limiter",
+        lambda *args, **kwargs: source_budget,
+    )
     monkeypatch.setattr(api_server, "_AUTH_COMPARE_GATE_SECONDS", 0)
     api_server._known_token_proofs.clear()
     calls = {"n": 0}
