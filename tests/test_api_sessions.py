@@ -373,6 +373,11 @@ def test_audit_log_api_records_session_actions(tmp_path, monkeypatch):
             "/api/sessions/s2/archive", json={"archived": True}
         )
         audit = client.get("/api/audit")
+        # 第197轮 [20]：会话审计目标记录带盐哈希而非原始会话 ID
+        expected_targets = (
+            api_server._session_audit_key("s2"),
+            api_server._session_audit_key("s1"),
+        )
     finally:
         store.close()
 
@@ -382,8 +387,10 @@ def test_audit_log_api_records_session_actions(tmp_path, monkeypatch):
     assert [item["action"] for item in actions] == [
         "session.archive", "session.delete",
     ]
-    assert actions[0]["target"] == "s2"
-    assert actions[1]["target"] == "s1"
+    assert actions[0]["target"] == expected_targets[0]
+    assert actions[1]["target"] == expected_targets[1]
+    assert "s1" not in actions[1]["target"]
+    assert "s2" not in actions[0]["target"]
 
 
 def test_auto_archive_sessions_archives_old(monkeypatch, tmp_path):

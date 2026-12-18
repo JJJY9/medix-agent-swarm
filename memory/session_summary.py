@@ -423,7 +423,14 @@ class SessionSummaryManager:
             except OSError:
                 pass
         if deleted:
-            logger.info(f"Deleted session summary: {session_id}")
+            # 第197轮 [20]、复核 [14]：会话 ID 可能由客户端自定义含可识别
+            # 信息，日志只记录短哈希（loguru 用 {} 占位符）
+            logger.info(
+                "Deleted session summary: {}",
+                hashlib.sha256(
+                    str(session_id).encode("utf-8")
+                ).hexdigest()[:10],
+            )
         return deleted
 
     def save_summary(self, summary: SessionSummary):
@@ -439,7 +446,12 @@ class SessionSummaryManager:
             temp_path.write_text(content, encoding="utf-8")
             temp_path.replace(summary_path)
             restrict_permissions(summary_path, 0o600)
-            logger.info(f"Saved session summary: {summary.session_id}")
+            logger.info(
+                "Saved session summary: {}",
+                hashlib.sha256(
+                    str(summary.session_id).encode("utf-8")
+                ).hexdigest()[:10],
+            )
         except Exception as e:
             if temp_path is not None:
                 try:

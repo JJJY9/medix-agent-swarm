@@ -1016,14 +1016,46 @@ def _stroke_gap_negated(gap: str) -> bool:
 #: 第196轮 [1]：连词「一边」与当前「一边」之间出现的新起句/突发线索
 #: 第196轮复核 [6]：「结果」排除 检查/化验结果 等名词；「现在/目前」
 #: 后接「的」不算；补 然后/接着/之后/过了一会 等顺承词
+#: 第197轮 [22]：「结果」移出本正则，改由 _stroke_conjunction_new_event
+#: 判断是否为句间转折（等结果/复查结果/CT结果 等名词短语不算新起句）
 _STROKE_CONJUNCTION_NEW_EVENT_RE = re.compile(
     r"突然|忽然|猛然|骤然|猛地|突然之间|忽然间|刚刚|刚才|"
     r"这时|此时|那时|后来|现在(?!的)|目前(?!的)|随后|"
-    r"(?<!检查)(?<!化验)(?<!检测)(?<!报告)(?<!测试)(?<!筛查)(?<!体检)"
-    r"(?<!血检)(?<!孕检)(?<!产检)结果|"
     r"然后|紧接着|接着|之后|过了一阵|过了一会儿|过了一会|"
     r"没过多久|没多久|下一秒|不久后"
 )
+#: 第197轮 [22]：「结果」前紧邻的名词修饰（等结果/复查结果/CT结果/出结果）
+#: 第197轮复核 [7]：补 说/讲（听医生说结果等转述修饰）
+_STROKE_RESULT_NOUN_PREFIX_RE = re.compile(
+    r"(?:等|看|出|查|取|拿|测|验|检|听|问|说|讲|复查|检查|化验|"
+    r"检测|报告|测试|筛查|体检|血检|孕检|产检|CT|ct|核磁|彩超|B超|"
+    r"b超|心电图|胃镜|肠镜|胸片|血常规|尿常规|影像|病理|穿刺|基因|"
+    r"结果)[^，。；,.!?！？\n]{0,2}$"
+)
+
+
+def _stroke_conjunction_new_event(segment: str) -> bool:
+    """第197轮 [22]、复核 [7]：连词句段内是否出现新起句/突发线索。
+
+    「结果」只在作句间转折顺承（前面不是 等/看/复查/CT 等名词修饰）
+    时才算新事件；「一边等结果一边腿发软」是普通名词短语。
+    扫描后续「结果」时前缀不跨过上一个「结果」：连续「等结果结果」
+    的第二个「结果」按句间转折处理。
+    """
+    text = str(segment or "")
+    if _STROKE_CONJUNCTION_NEW_EVENT_RE.search(text):
+        return True
+    start = 0
+    last_end = 0
+    while True:
+        idx = text.find("结果", start)
+        if idx == -1:
+            return False
+        prefix = text[max(last_end, idx - 6):idx]
+        if _STROKE_RESULT_NOUN_PREFIX_RE.search(prefix) is None:
+            return True
+        last_end = idx + 2
+        start = idx + 2
 
 
 def _stroke_conjunction_limb_skip(text: str, variant, kind: str) -> bool:
@@ -1049,7 +1081,7 @@ def _stroke_conjunction_limb_skip(text: str, variant, kind: str) -> bool:
     match = re.search(r"一边[^。！？!?]{0,20}$", window)
     if match is None:
         return False
-    if _STROKE_CONJUNCTION_NEW_EVENT_RE.search(window[match.start():]):
+    if _stroke_conjunction_new_event(window[match.start():]):
         return False
     return True
 
@@ -1505,7 +1537,9 @@ _WIPE_SITE_WORDS = (
     r"破皮|擦破|伤口|伤(?!心)|眼角|耳垂|手背|嘴巴|颧骨|太阳穴|"
     r"鼻梁|眉骨|头皮|指甲|脚踝|脚背|脚趾|后跟|臀部|锁骨|肋骨|"
     r"左手|右手|手部|手肘|手心|脚心|颈部|脖颈|腹部|肚脐|肩部|"
-    r"面部|脸部|腋下|眼皮|鼻翼|鼻头|膝盖窝|腿根|腋窝"
+    r"面部|脸部|腋下|眼皮|鼻翼|鼻头|膝盖窝|腿根|腋窝|屁股|"
+    # 第197轮复核 [8]：屁股/纸尿裤等婴童护理部位
+    r"臀部|屁屁"
 )
 _WIPE_SITE_WINDOW_EXEMPT = (
     r"(?:不(?:疼|痛|痒|酸|胀|麻|肿|难受)"
@@ -1561,6 +1595,33 @@ _COMPLAINT_DISCHARGE_RE = re.compile(
     r"薯|烧|肿|斑|疹|酒|包|旗|茶|牛|霉|花|景))"
     r"(?:的)?(?=$|[，。；;、！!？?\s]|分泌物|白带|血丝|了)"
 )
+
+
+#: 第197轮复核 [8]：近期产后/剖宫产门单独触发时，宝宝护理主体
+#: （给宝宝擦屁股/宝宝纸尿裤）不是产妇孕产期出血
+_BABY_CARE_DISCHARGE_RE = re.compile(
+    r"宝宝|婴儿|孩子|娃|闺女|儿子|女儿|大宝|二宝|纸尿裤|尿不湿|尿布|"
+    r"换尿片|屁屁"
+)
+_OWN_DISCHARGE_CONTEXT_RE = re.compile(
+    r"阴道|恶露|内裤|护垫|卫生巾|下面|下身|私处|我擦|我自己|我下面"
+)
+
+
+def _baby_care_discharge_context(text: str, start: int, end: int) -> bool:
+    clause_start = max(
+        (text.rfind(ch, 0, start) for ch in "，。；;,.!?！？\n"), default=-1
+    ) + 1
+    stops = [
+        pos for pos in (
+            text.find(ch, end) for ch in "，。；;,.!?！？\n"
+        ) if pos != -1
+    ]
+    clause_end = min(stops) if stops else len(text)
+    clause = text[clause_start:clause_end]
+    return bool(_BABY_CARE_DISCHARGE_RE.search(clause)) and not (
+        _OWN_DISCHARGE_CONTEXT_RE.search(clause)
+    )
 
 
 def _wipe_pre_site_excluded(text: str, start: int, span: str) -> bool:
@@ -1773,7 +1834,26 @@ def _has_pregnancy_bleeding(text: str) -> bool:
         # 在这类早孕/宫外孕场景同样是急症（第一百五十四轮 [1]）
         or _recent_amenorrhea_positive(text)
         or _pregnancy_evidence(text)
+        # 第197轮 [3]：近期剖宫产/顺产/坐月子同样是产科语境（与
+        # detect_red_flags 的 pregnancy_mentioned 同口径），色素分泌物
+        # 主诉不能因缺「孕/产后」字样漏报；远期年数仍被正则排除
+        or _CAESAREAN_RECENT_RE.search(text) is not None
+        or _postpartum_recent_positive(text)
     ):
+        # 第197轮复核 [8]：仅由近期产后/剖宫产病史触发时，宝宝护理场景
+        # （给宝宝擦屁股有点红/宝宝纸尿裤上有点粉色）不算产妇出血
+        postpartum_only_gate = (
+            _CAESAREAN_RECENT_RE.search(text) is not None
+            or _postpartum_recent_positive(text)
+        ) and not (
+            PREGNANCY_WEEK_PATTERN.search(text)
+            or any(
+                _pregnancy_term_positive(text, term)
+                for term in PREGNANCY_TERMS
+            )
+            or _recent_amenorrhea_positive(text)
+            or _pregnancy_evidence(text)
+        )
         for discharge_pattern in (
             r"(?:褐色|粉色|咖啡色|暗红色|血性|粉红色|鲜红色|淡粉色|"
             r"淡红色|红色)(?:的)?(?:分泌物|白带)",
@@ -1838,6 +1918,11 @@ def _has_pregnancy_bleeding(text: str) -> bool:
                 # [2]、复核 [7]）：「腰酸内裤有点粉色」里「腰酸」是独立
                 # 症状词，不是擦拭对象，不能被部位表截断
                 if _wipe_pre_site_excluded(text, match.start(), span):
+                    continue
+                if postpartum_only_gate and _baby_care_discharge_context(
+                    text, match.start(), match.end()
+                ):
+                    # 第197轮复核 [8]：宝宝红屁股/纸尿裤颜色不是产妇出血
                     continue
                 # 否定只作用于颜色谓语本身：「没有血，但有点粉色」是
                 # 阳性；「有没有粉色」是不确定阳性；「不是/没有粉色」
@@ -2836,9 +2921,28 @@ _ENUM_PAIN_CONTINUATION_RE = re.compile(
 )
 #: 第196轮 [2]：省略「疼痛/疼」谓语的同症状病程变化与未缓解续句
 #: （无发热、胸痛，有明显加重/至今未缓解/现在未缓解）同样撤销枚举否定
+#: 第197轮复核 [1]：与 _enum_negated 新分句时间词表同源的时间词
+_ENUM_COURSE_TIME_PREFIXES = (
+    "昨天晚上", "昨天早上", "今天早上", "今天上午", "今天中午",
+    "今天下午", "今天晚上", "今天早晨", "今天傍晚", "一大早",
+    "过了一会儿", "过了会儿", "过了一阵", "这段时间", "这阵子",
+    "今天", "今日", "今儿", "今早", "今晨", "今夜", "今晚",
+    "昨夜", "昨晚", "昨儿", "昨天", "前天", "刚才", "刚刚", "现在",
+    "目前", "最近", "这两天", "这几天", "前两天", "前几天",
+    "前些天", "上个月", "上周", "这周", "后来", "之后", "此后",
+    "随后", "然后", "接着", "早上", "早晨", "清晨", "上午", "中午",
+    "下午", "晚上", "傍晚", "半夜", "夜里", "深夜", "凌晨", "白天",
+    "每天", "每晚", "每早", "当天", "当晚",
+)
 _ENUM_COURSE_CONTINUATION_RE = re.compile(
     r"^(?:现在|目前|至今|如今|目前来看|一直|还|还是|仍|仍然|依然|"
-    r"均|尚|已|已经)*\s*"
+    r"均|尚|已|已经|"
+    # 第197轮 [1] 及复核 [1]：病程续句前的时间词（持续两天，今天加重了/
+    # 今晚未缓解）与 _enum_negated 词表同步
+    + "|".join(
+        sorted(_ENUM_COURSE_TIME_PREFIXES, key=len, reverse=True)
+    )
+    + r")*\s*"
     r"(?:"
     r"有(?:明显|持续)?(?:加重|加剧|恶化|缓解|好转)"
     r"|(?:未|没有?|不)(?:明显)?(?:缓解|好转)"
@@ -2883,9 +2987,18 @@ _ENUM_SAME_PHRASE_EXTRA_RE = re.compile(
 def _enum_tail_new_symptom(rest: str) -> bool:
     """第196轮 [6]：片段剥掉嵌套修饰前导词后是否以新症状开头。"""
     text = str(rest or "").lstrip(" \t，,、；;")
-    for _ in range(4):
+    for _ in range(6):
         if not text:
             return False
+        # 第197轮 [1]：先剥前导时间词（持续两天，今天腹泻了仍是新症状）
+        stripped_time = False
+        for time_word in _ENUM_COURSE_TIME_PREFIXES:
+            if text.startswith(time_word):
+                text = text[len(time_word):].lstrip(" \t，,、；;")
+                stripped_time = True
+                break
+        if stripped_time:
+            continue
         if text.startswith(_ENUM_NEW_SYMPTOM_TERMS):
             return True
         matched = None
@@ -2917,6 +3030,9 @@ def _enum_same_phrase_continuation(remainder: str) -> bool:
         return True
     if re.fullmatch(r"(?:了|的|啊|呀|呢|吧|嘛|啦|哦)+", text):
         return True
+    # 第197轮 [1]：递归回来的片段仍是同症状病程续句（今天加重了/现在未缓解）
+    if _ENUM_COURSE_CONTINUATION_RE.match(text):
+        return True
     if _ENUM_PAIN_CONTINUATION_RE.match(text):
         return True
     extra_match = _ENUM_SAME_PHRASE_EXTRA_RE.match(text)
@@ -2937,6 +3053,10 @@ def _enum_same_phrase_continuation(remainder: str) -> bool:
     dur_match = _POST_DURATION_RE.match(text)
     if dur_match:
         rest = text[dur_match.end():].lstrip(" \t，,、；;")
+        # 第197轮 [1]：时长后接时间词+病程变化/未缓解仍属同一短语续句
+        # （持续两天，今天加重了/现在未缓解/至今未缓解不能吞掉胸痛）
+        if _ENUM_COURSE_CONTINUATION_RE.match(rest):
+            return True
         if _enum_tail_new_symptom(rest):
             return False
         return _enum_same_phrase_continuation(rest)
@@ -2944,6 +3064,8 @@ def _enum_same_phrase_continuation(remainder: str) -> bool:
         if text.startswith(lead):
             rest = text[len(lead):].lstrip(" \t，,、；;")
             if not rest:
+                return True
+            if _ENUM_COURSE_CONTINUATION_RE.match(rest):
                 return True
             if _enum_tail_new_symptom(rest):
                 return False
@@ -3714,8 +3836,10 @@ _URGENT_HELP_PATIENT_STATE_RE = re.compile(
 
 
 #: 第196轮复核 [7]：科普/了解类前缀下的患者状态短语不推翻科普框架
+#: 第197轮 [8][10]：「请问/请问一下」只是礼貌前缀，不等于科普/了解，
+#: 不能据此关闭患者状态豁免（请问胸痛现在是什么情况需要就医吗仍是急症）
 _POPULAR_SCIENCE_PREFIX_RE = re.compile(
-    r"^(?:请问(?:一下|下)?|(?:麻烦|能|可以|帮我)?科普(?:一下|下)|"
+    r"^(?:(?:麻烦|能|可以|帮我)?科普(?:一下|下)|"
     r"(?:我想|想|帮我)?了解(?:一下|下)?)"
 )
 
@@ -7852,7 +7976,9 @@ _RESTART_TEXT_RE = re.compile(
     # 「最近吃上了」会被「最近吃」先吃掉后半句。「一直在」
     # 与 近期/这几天/这些天 等词形同样收录（第一百零五轮 [5]）
     r"|(?:现在|最近|目前|当前)(?:吃上|用上|服上)(?:了)?"
-    r"|(?:最近|近来|近期|这段时间|这阵子|这几天|这些天|前段时间|前阵子)"
+    r"|(?:最近|近来|近期|这段时间|这阵子|这几天|这些天|前段时间|前阵子|"
+    # 第197轮 [2]：前几天/几天前/前两天同样算近期续用
+    r"前几天|几天前|前两天)"
     r"(?:一直在|在|一直)?(?:"
     r"吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
     r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|服|用)"
@@ -7876,6 +8002,7 @@ _RESTART_TEXT_RE = re.compile(
     r"(?:[0-9一二两三四五六七八九十半]+(?:\.[0-9]+)?\s*"
     r"(?:mg|毫克|g|克|片|粒|单位|iu|ug)|一片半?|半片|一片)"
     r"|(?:上个月|上月|去年|今年|后来|出院后|术后|那之后|之后|"
+    r"前几天|几天前|前两天|"
     r"现在|目前|最近|今天|今日|昨天|前天|昨晚|昨天晚上|今晚|今夜|"
     r"今晨|今早|今天早上|今天上午|今天中午|今天下午|今天晚上|"
     r"昨天早上|刚才|刚刚|刚|上周|"
@@ -7900,8 +8027,10 @@ _RESTART_TEXT_RE = re.compile(
     # 「昨天吃上了/昨天才开始吃」：近期时间词 + 吃上（第一百二十四轮 [1]）
     # 第186轮 [3]：补 昨晚/今天晚上/今天早上/刚才/刚刚/刚 等近期时间词，
     # 时间词后可接 刚/才/就 副词（今晚刚吃了一片、刚才吃了一片）
+    # 第197轮 [2]：补 前几天/几天前/前两天
     r"|(?:今天|今日|昨天|前天|昨晚|昨天晚上|今晚|今夜|今晨|今早|"
     r"今天早上|今天上午|今天中午|今天下午|今天晚上|昨天早上|"
+    r"前几天|几天前|前两天|"
     r"刚才|刚刚|刚|上周|这周|本周|"
     r"周[一二三四五六日天]|礼拜[一二三四五六日天]?|"
     r"(?:[0-9一二两三四五六七八九十]+)\s*天前)(?:才|就|刚)?"
@@ -7941,7 +8070,9 @@ _RESTART_OBJECT_RE = re.compile(
     # 最近在吃/现在吃上了：宾语同样参与他药归属（第一百零四轮 [1]）；
     # 「吃上」分支必须在前，否则宾语会从「上了…」开始截取
     r"|(?:现在|最近|目前|当前)(?:吃上|用上|服上)"
-    r"|(?:最近|近来|近期|这段时间|这阵子|这几天|这些天|前段时间|前阵子)"
+    # 第197轮 [2]：补 前几天/几天前/前两天
+    r"|(?:最近|近来|近期|这段时间|这阵子|这几天|这些天|前段时间|前阵子|"
+    r"前几天|几天前|前两天)"
     r"(?:一直在|在|一直)?(?:"
     r"吃(?!饭|菜|东西|水果|早餐|午餐|晚餐|零食|面包|鸡蛋|汤|粥|面|"
     r"零|点|些|口|(?:两|几|一|半)[口块碗])|服用|口服|服|用)"
@@ -7960,8 +8091,10 @@ _RESTART_OBJECT_RE = re.compile(
     # （第一百二十五轮 [3][12]）
     # 第186轮复核 [2]：时间词/副词必须与 _RESTART_TEXT_RE 同步，
     # 否则新时间词命中的他药/食物宾语取不到对象而被当本药复活
+    # 第197轮 [2]：补 前几天/几天前/前两天
     r"|(?:今天|今日|昨天|前天|昨晚|昨天晚上|今晚|今夜|今晨|今早|"
     r"今天早上|今天上午|今天中午|今天下午|今天晚上|昨天早上|"
+    r"前几天|几天前|前两天|"
     r"刚才|刚刚|刚|上周|这周|本周|"
     r"周[一二三四五六日天]|礼拜[一二三四五六日天]?|"
     r"(?:[0-9一二两三四五六七八九十]+)\s*天前)(?:才|就|刚)?"
@@ -8059,6 +8192,25 @@ def _strip_restart_dose_prefix(obj: str) -> str:
     return obj
 
 
+#: 第197轮复核 [2]：宾语前的口语量词/完成体（吃了点水果/吃了些药）
+_RESTART_OBJECT_LEAD_RE = re.compile(
+    r"^(?:了|一点儿|一点|一些|点儿|点|些)+"
+)
+#: 第197轮复核 [2]：明确的非药物单字/多字宾语（吃了饭/吃了点水果）
+_RESTART_OBJECT_NON_MED = (
+    "饭", "菜", "汤", "粥", "面", "奶", "肉", "鱼", "果", "茶", "酒",
+    "水", "蛋", "米", "糖", "烟", "药膳", "素食", "食疗", "素菜",
+    "水果", "早餐", "午餐", "晚餐", "早饭", "午饭", "晚饭", "海鲜",
+    "火锅", "烧烤", "零食", "米饭", "面条", "馒头", "包子", "咖啡",
+    "饮料", "瓜子", "糖果", "蔬菜", "点心", "甜品", "蛋糕", "牛奶",
+)
+
+
+def _strip_restart_object_lead(obj: str) -> str:
+    """第197轮复核 [2]：剥掉宾语前的「了/点/些/一点」等口语前缀。"""
+    return _RESTART_OBJECT_LEAD_RE.sub("", str(obj or "")).strip()
+
+
 def _restart_names_other_medication(follow: str, clause: str) -> bool:
     """续用分句是否在说另一种药（「还在吃阿司匹林」）。
 
@@ -8116,7 +8268,19 @@ def _restart_names_other_medication(follow: str, clause: str) -> bool:
     obj = re.sub(
         r"(?:起来|下去|上来|下来|上去|上|下)$", "", obj
     ).strip()
-    if not obj or len(obj) < 2:
+    # 第197轮复核 [2]：「吃了点阿司匹林/吃了点水果」先剥掉量词前缀，
+    # 否则「点阿司匹林」被 startswith('点') 当成本药自指
+    obj = _strip_restart_object_lead(obj)
+    if not obj:
+        return False
+    if len(obj) < 2:
+        if obj in _RESTART_OBJECT_IGNORE or obj in _RESTART_SELF_PRONOUNS:
+            return False
+        if obj in _RESTART_OBJECT_NON_MED or _GENERIC_DRUG_NAME_RE.search(
+            obj
+        ):
+            return True
+        # 其余单字宾语（服用的「用」/吃的「吃」等动词残字）按自指
         return False
     if any(obj.startswith(word) for word in _RESTART_OBJECT_IGNORE):
         return False
@@ -8147,6 +8311,10 @@ def _restart_object_non_medication(follow: str, clause: str) -> bool:
     obj = re.sub(
         r"(?:起来|下去|上来|下来|上去|上|下)$", "", obj
     ).strip()
+    # 第197轮复核 [2]：剥掉「点/些/一点」量词前缀再判非药物对象
+    obj = _strip_restart_object_lead(obj)
+    if obj in _RESTART_OBJECT_NON_MED:
+        return True
     if obj in ("素", "斋") or obj.startswith(
         ("药膳", "素食", "食疗", "素菜")
     ):

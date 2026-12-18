@@ -65,6 +65,26 @@ function offlineResponse(request) {
   });
 }
 
+const SHELL_PATHS = new Set(SHELL);
+
+// 第197轮 [7]：浏览器 url.pathname 保留百分号编码（/%61pi/...、
+// /api%2Fsessions%2Fexport），服务端解码后仍命中 /api/ 路由；
+// 先反复解码再判定 /api/，且只缓存外壳白名单静态资源
+function decodeShellPath(pathname) {
+  let decoded = String(pathname || '');
+  for (let i = 0; i < 3; i++) {
+    let next;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch (error) {
+      return null;
+    }
+    if (next === decoded) break;
+    decoded = next;
+  }
+  return decoded.replace(/\/{2,}/g, '/');
+}
+
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (request.method !== 'GET') return;
@@ -72,6 +92,12 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
+  const shellPath = decodeShellPath(url.pathname);
+  if (shellPath === null) return;
+  if (shellPath.startsWith('/api/') || shellPath === '/api') return;
+  // 第197轮 [7]：只拦截并缓存静态外壳白名单，其余同源请求交还浏览器
+  // 网络栈，杜绝任何数据响应被 cache.put 写入持久 Cache Storage
+  if (!SHELL_PATHS.has(shellPath)) return;
 
   event.respondWith((async () => {
     // 外壳优先用当前缓存代，保证 HTML/JS/CSS 来自同一版本；
